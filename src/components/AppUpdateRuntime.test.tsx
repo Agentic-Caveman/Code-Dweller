@@ -6,7 +6,10 @@ const mocks = vi.hoisted(() => ({
   check: vi.fn(),
   getVersion: vi.fn(async () => "0.1.0"),
   relaunch: vi.fn(async () => undefined),
+  checkRuntime: vi.fn(),
+  openRuntime: vi.fn(),
 }));
+vi.mock("../ipc/deps", () => ({ checkDependencyUpdate: mocks.checkRuntime }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: mocks.getVersion }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: mocks.check }));
@@ -33,6 +36,8 @@ beforeEach(() => {
   vi.stubGlobal("document", fakeDocument);
   vi.stubGlobal("navigator", { userAgent: "Windows" });
   mocks.check.mockReset().mockResolvedValue(null);
+  mocks.checkRuntime.mockReset().mockResolvedValue({ status: "not-installed" });
+  mocks.openRuntime.mockClear();
   mocks.getVersion.mockClear();
   useAppUpdateStore.setState({
     phase: "idle", currentVersion: null, availableVersion: null,
@@ -53,7 +58,7 @@ afterEach(async () => {
 
 async function mount() {
   await act(async () => {
-    renderer = TestRenderer.create(<StrictMode><AppUpdateRuntime /></StrictMode>);
+    renderer = TestRenderer.create(<StrictMode><AppUpdateRuntime onOpenRuntime={mocks.openRuntime} /></StrictMode>);
   });
 }
 
@@ -142,6 +147,19 @@ describe("automatic app update checks", () => {
     expect(mocks.check).toHaveBeenCalledTimes(2);
     expect(install).not.toHaveBeenCalled();
     expect(useAppUpdateStore.getState().phase).toBe("available");
+  });
+
+  it("recommends a separate runtime update on startup only when applicable", async () => {
+    mocks.checkRuntime.mockResolvedValue({ status: "update-available", installedVersion: "old", availableVersion: "new", resolvedLane: "cuda" });
+    await mount();
+    expect(mocks.checkRuntime).toHaveBeenCalledWith("llama-runtime");
+    expect(renderer?.root.findAllByProps({ "data-runtime-update-recommendation": true })).toHaveLength(1);
+    await act(async () => renderer?.root.findByProps({ "data-runtime-update-open": true }).props.onClick());
+    expect(mocks.openRuntime).toHaveBeenCalledTimes(1);
+    expect(renderer?.root.findAllByProps({ "data-runtime-update-recommendation": true })).toHaveLength(0);
+    mocks.checkRuntime.mockResolvedValue({ status: "current" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(APP_UPDATE_CHECK_INTERVAL_MS); });
+    expect(renderer?.root.findAllByProps({ "data-runtime-update-recommendation": true })).toHaveLength(0);
   });
 
   it("removes the timer and wake listeners when the runtime unmounts", async () => {

@@ -2270,6 +2270,20 @@ pub(crate) fn sandbox_ordinary_access_has_record_for_path(
     Ok(ledger.records.iter().any(|record| record.path == key))
 }
 
+/// Empty cache cleanup must not invalidate a durable ACL holder's path
+/// identity, including a holder on an ancestor or descendant of the cache.
+pub(crate) fn sandbox_ordinary_access_overlaps_path(
+    data_root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<bool, String> {
+    let key = sandbox_ordinary_access_path_key(&path.to_string_lossy())?;
+    let _guard = sandbox_ordinary_access_ledger_lock()?;
+    let ledger = load_sandbox_ordinary_access_ledger_unlocked(data_root)?;
+    Ok(ledger.records.iter().any(|record| {
+        crate::path_safety::is_within(&record.path, &key) || crate::path_safety::is_within(&key, &record.path)
+    }))
+}
+
 pub(crate) fn acquire_sandbox_ordinary_access(
     paths: &crate::paths::CodeDwellerPaths,
     account_sid: &str,

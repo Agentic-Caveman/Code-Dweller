@@ -47,8 +47,9 @@ import { useTts } from "../hooks/useTts";
 import { useTtsPlaybackStore } from "../stores/ttsPlaybackStore";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
 import { buildVramMeterRows, vramPanelCopy, isComponentizedPlacement } from "./modelVramProjection";
-import { effectiveAdaptiveRamMode, MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, parseSpecTypes, resolveKvContext, serializeSpecTypes, SPEC_NGRAM_MOD_DEFAULTS, SPEC_TYPE_LABELS, SPEC_TYPE_NGRAM_MOD, SPEC_TYPE_SELECTABLE } from "./modelControlSettings";
+import { disabledSplitModes, effectiveAdaptiveRamMode, effectiveSplitMode, MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, parseSpecTypes, resolveKvContext, serializeSpecTypes, SPEC_NGRAM_MOD_DEFAULTS, SPEC_TYPE_LABELS, SPEC_TYPE_NGRAM_MOD, SPEC_TYPE_SELECTABLE } from "./modelControlSettings";
 import { OptimizationPanel, RuntimePlacementDetails } from "./mcc/OptimizationPanel";
+import { LlamaMonitorButton } from "./mcc/LlamaServerMonitor";
 import { currentPlacementEvidence, placementLoadLabel, PlacementLoadStatus } from "./mcc/PlacementLoadStatus";
 import { residentProfileNeedsReload } from "./mcc/residentProfile";
 import { placementEvidence, requestPlacementRecalibration, type PlacementEvidence } from "../ipc/placementOptimization";
@@ -1459,6 +1460,7 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
                     Delete
                   </SmallButton>
                 )}
+              <LlamaMonitorButton />
               {loading && (
                 <SmallButton tone="amber" onClick={() => void cancelLoad()} data-model-load-cancel>
                   Cancel
@@ -1566,6 +1568,7 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
                               {ownerCount} resident {ownerCount === 1 ? "owner" : "owners"}{currentOwner ? " · ACTIVE" : ""}
                             </span>
                             <span className="ml-auto" />
+                            <LlamaMonitorButton serverId={server.serverId} />
                             <SmallButton tone="amber" onClick={() => void ejectServer(server.serverId, false)} disabled={server.unloadFailed}>
                               Eject
                             </SmallButton>
@@ -1692,18 +1695,24 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
                 <div className="grid grid-cols-2 gap-3">
                   <SelectRow
                     label="Split Mode"
-                    value={profile.splitMode ?? "layer"}
+                    value={effectiveSplitMode(profile)}
                     options={["layer", "row", "tensor", "none"]}
                     labels={["Layer", "Row", "Tensor (experimental)", "None (single GPU)"]}
-                    onChange={(splitMode) => updateProfile({ splitMode: splitMode as ModelProfile["splitMode"] })}
+                    disabledOptions={disabledSplitModes(profile)}
+                    onChange={(splitMode) => {
+                      if (!adaptivePlacement) updateProfile({ splitMode: splitMode as ModelProfile["splitMode"] });
+                    }}
                     dataKey="split-mode"
                   />
                   <SelectRow
                     label="Main GPU"
-                    value={String(profile.mainGpu ?? 0)}
-                    options={mainGpuOptions}
-                    labels={mainGpuLabels}
-                    onChange={(mainGpu) => updateProfile({ mainGpu: normalizeOptionalInteger(Number(mainGpu), 0) })}
+                    value={adaptivePlacement ? "adaptive" : String(profile.mainGpu ?? 0)}
+                    options={adaptivePlacement ? ["adaptive"] : mainGpuOptions}
+                    labels={adaptivePlacement ? ["Automatic (adaptive)"] : mainGpuLabels}
+                    disabled={adaptivePlacement}
+                    onChange={(mainGpu) => {
+                      if (!adaptivePlacement) updateProfile({ mainGpu: normalizeOptionalInteger(Number(mainGpu), 0) });
+                    }}
                     dataKey="main-gpu"
                   />
                 </div>
@@ -1797,7 +1806,7 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
                 )}
                 <SelectRow
                   label="Pipeline parallelism"
-                  value={profile.pipelineParallelism == null ? "auto" : profile.pipelineParallelism ? "enabled" : "disabled"}
+                  value={profile.pipelineParallelism === null ? "auto" : profile.pipelineParallelism ? "enabled" : "disabled"}
                   options={["auto", "enabled", "disabled"]}
                   labels={["Auto", "Enabled", "Disabled"]}
                   onChange={(value) => updateProfile({ pipelineParallelism: value === "auto" ? null : value === "enabled" })}
@@ -1919,7 +1928,7 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
                       <ToggleRow label="Prompt Cache" checked={Boolean(profile.cachePrompt ?? true)} onChange={(cachePrompt) => updateProfile({ cachePrompt })} />
                       <FieldNumber label="Cache Reuse Min Chunk" value={Number(profile.cacheReuse ?? 0)} min={0} max={8192} step={16} onChange={(cacheReuse) => updateProfile({ cacheReuse: normalizeOptionalInteger(cacheReuse, 0) })} />
                       <FieldNumber label="Cache RAM (MiB)" value={Number(profile.cacheRam ?? 8192)} min={-1} max={1048576} step={256} onChange={(cacheRam) => updateProfile({ cacheRam: normalizeOptionalInteger(cacheRam, -1) })} />
-                      <ToggleRow label="mmap" checked={Boolean(profile.mmap ?? true)} onChange={(mmap) => updateProfile({ mmap })} />
+                      <ToggleRow label="mmap" checked={Boolean(profile.mmap ?? false)} onChange={(mmap) => updateProfile({ mmap })} />
                       <ToggleRow label="Keep in memory" checked={Boolean(profile.mlock)} onChange={(mlock) => updateProfile({ mlock })} />
                     </div>
                   </div>
@@ -5164,7 +5173,7 @@ export function PlacementRecoveryDialog({ modelName, profile, nearMiss, onClose,
   type RamMode = NonNullable<ModelProfile["adaptiveRamMode"]>;
   const originalRam: RamMode = effectiveAdaptiveRamMode(profile);
   const [ram, setRam] = useState<RamMode>(originalRam);
-  const originalMmap = profile.mmap ?? true;
+  const originalMmap = profile.mmap ?? false;
   const [mmap, setMmap] = useState(originalMmap);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -5496,7 +5505,7 @@ function CollapsibleRow({ label, open, onToggle }: { label: string; open: boolea
   );
 }
 
-function SelectRow({ label, value, options, labels, onChange, dataKey }: { label: string; value: string; options: string[]; labels?: string[]; onChange: (value: string) => void; dataKey?: string }) {
+function SelectRow({ label, value, options, labels, onChange, dataKey, disabled, disabledOptions }: { label: string; value: string; options: string[]; labels?: string[]; onChange: (value: string) => void; dataKey?: string; disabled?: boolean; disabledOptions?: readonly string[] }) {
   return (
     <label className="block">
       <span className="mono mb-1.5 block text-meta font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">{label}</span>
@@ -5506,7 +5515,8 @@ function SelectRow({ label, value, options, labels, onChange, dataKey }: { label
           value={value}
           onChange={onChange}
           triggerClassName="h-9 rounded-panel px-3 text-body"
-          options={options.map((option, index) => ({ value: option, label: labels?.[index] ?? option }))}
+          disabled={disabled}
+          options={options.map((option, index) => ({ value: option, label: labels?.[index] ?? option, disabled: disabledOptions?.includes(option) }))}
         />
       </div>
     </label>
@@ -6054,7 +6064,7 @@ function measuredPlacementForProfile(
 // mirror the backend guard in plan_fit_print so the UI never issues a request
 // that is guaranteed to fail.
 function fitPrintPreloadUnsupportedReason(profile: ModelProfile): string | null {
-  if ((profile.splitMode ?? "layer") === "tensor") {
+  if (effectiveSplitMode(profile) === "tensor") {
     return "Pre-load planning unavailable: llama.cpp fit-params does not support tensor split mode. Fit is unverified.";
   }
   if (profile.specType && profile.specType !== "disabled") {
@@ -6081,8 +6091,8 @@ function placementProfileKey(profile: ModelProfile) {
     adaptiveRamMode: effectiveAdaptiveRamMode(profile),
     contextMode: profile.contextMode ?? "custom",
     tensorSplit: profile.tensorSplit ?? null,
-    splitMode: profile.splitMode ?? "layer",
-    mainGpu: Number(profile.mainGpu ?? 0),
+    splitMode: effectiveSplitMode(profile),
+    mainGpu: profile.gpuLayersMode === "adaptive" ? 0 : Number(profile.mainGpu ?? 0),
     ctxSize: Number(profile.ctxSize ?? 4096),
     cacheTypeK: profile.cacheTypeK ?? "f16",
     cacheTypeV: profile.cacheTypeV ?? "f16",
@@ -6094,7 +6104,7 @@ function placementProfileKey(profile: ModelProfile) {
     flashAttention: Boolean(profile.flashAttention ?? true),
     fit: Boolean(profile.fit ?? true),
     fitTarget: profile.gpuLayersMode === "adaptive" ? 0 : Number(profile.fitTarget ?? 0),
-    pipelineParallelism: profile.pipelineParallelism ?? null,
+    pipelineParallelism: profile.pipelineParallelism === undefined ? false : profile.pipelineParallelism,
     mmproj: profile.mmproj ?? null,
     embeddingModelId: profile.embeddingModelId ?? null,
     embeddingMode: Boolean(profile.embeddingMode ?? false),

@@ -5,12 +5,12 @@ import type { PlacementEvidence } from "../../ipc/placementOptimization";
 
 const evidence: PlacementEvidence = {
   attempt: { id: "attempt-fixture", modelId: "local:fixture", status: "cache_reused", context: 8192,
-    workload: [4096, 128], baseline: [15, 10], selected: [25, 0],
+    workload: [4096, 128], baseline: [15, 10], selected: [25, 0], selectedPipeline: false,
     selectionSource: "measured", fitSeconds: 1.2, ready: true, updatedAt: 1 },
   calibration: { prompt_tokens: 4096, generated_tokens: 128, expanded: true, calibration_seconds: 34,
     rows: [
-      { split: [15, 10], prefill_tps: 100, decode_tps: 20, samples: 3 },
-      { split: [25, 0], prefill_tps: 125, decode_tps: 18, samples: 3 },
+      { context: 8192, pipeline_parallelism: false, qualified: false, conditions: { shape: [256, 64] }, split: [15, 10], prefill_tps: 100, decode_tps: 20, samples: 3 },
+      { context: 8192, pipeline_parallelism: false, qualified: true, conditions: { shape: [256, 64] }, split: [25, 0], prefill_tps: 125, decode_tps: 18, samples: 3 },
     ] },
   history: null, estimatedWorkload: null, recalibrationRequested: false,
 };
@@ -57,6 +57,8 @@ describe("Optimization placement evidence", () => {
   it("reports measured gains and regressions relative to stock, not hypothetical rates", () => {
     const html = renderToStaticMarkup(<PlacementMeasurements evidence={evidence} />);
     expect(html).toContain("125.00");
+    expect(html).toContain("256 prompt / 64 generated tokens per sample");
+    expect(html).toContain("ranking workload 4,096 / 128");
     expect(html).toContain("+25.0%");
     expect(html).toContain("-10.0%");
     expect(html).toContain("Selected by fitter");
@@ -76,7 +78,7 @@ describe("Optimization placement evidence", () => {
       attempt: { ...evidence.attempt!, selectionSource: "measured_ram", selected: [14, 8], selectedLoadMode: "none" },
       calibration: { ...evidence.calibration!, rows: [
         { split: [14, 8], prefill_tps: 500, decode_tps: 40, samples: 1 },
-        { split: [14, 8], prefill_tps: 900, decode_tps: 45, samples: 1, load_mode: "none", host_required_bytes: 8 * 1024 ** 3 },
+        { context: 8192, pipeline_parallelism: false, qualified: true, split: [14, 8], prefill_tps: 900, decode_tps: 45, samples: 1, load_mode: "none", host_required_bytes: 8 * 1024 ** 3 },
       ] },
     }} />);
     expect(html).toContain("mmap off");

@@ -104,6 +104,9 @@ const TERMINAL_TOOL_STATUSES = new Set([
   "blocked",
   "cancelled",
   "repaired",
+  "lost",
+  "review",
+  "redirect",
 ]);
 
 function mergeToolCall(held: ToolCallValue, incoming: ToolCallValue): ToolCallValue {
@@ -302,11 +305,13 @@ function adoptDurableTurnRecord(
     ? mergeToolTimelines(held.toolTimeline, onDisk.toolTimeline)
     : undefined;
   const timelineChanged = toolTimeline !== held.toolTimeline;
+  const stoppedChanged = onDisk.status === "stopped" && held.status !== "stopped";
   if (
     !contentChanged
     && !reasoningChanged
     && !answerStartedChanged
     && !timelineChanged
+    && !stoppedChanged
     && !hasAdoptableFields(held, onDisk)
   ) {
     return held;
@@ -317,6 +322,7 @@ function adoptDurableTurnRecord(
       content,
       reasoningContent: reasoningChanged ? adoptedReasoning : heldReasoning,
       answerStarted,
+      ...(stoppedChanged ? { status: onDisk.status } : {}),
       ...(timelineChanged ? { toolTimeline } : {}),
     },
     onDisk,
@@ -542,7 +548,7 @@ export async function convergeWorkerTranscript(
       activeTakeoverRunId: durableSession.activeTakeoverRunId ?? null,
     };
   }
-  if (store.getState().sessionId !== sessionId) return;
+  if (store.getState().sessionId !== sessionId || (store.getState().sessionRevision ?? 0) > revision) return;
   const restoredRaw = (durableRaw as ChatTimelineMessage[]).map(restoreSessionMessage);
   // The registry must match the backend's own positions, so it is seeded from
   // the UNFILTERED restored array (restoreSessionMessage is 1:1). A delta
@@ -569,7 +575,7 @@ export async function convergeWorkerTranscript(
   const durable = restored.length > 0
     ? await hydrateSessionImageAttachments(sessionId, restored)
     : restored;
-  if (store.getState().sessionId !== sessionId) return;
+  if (store.getState().sessionId !== sessionId || (store.getState().sessionRevision ?? 0) > revision) return;
   const merged = mergeWorkerTranscriptIncrementally({
     held: store.getState().messages,
     durable,

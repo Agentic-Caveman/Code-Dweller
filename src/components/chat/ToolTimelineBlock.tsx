@@ -1310,6 +1310,14 @@ export function ToolTimelineBlock({
                 <p className="mt-2 whitespace-pre-wrap text-xs">{item.message}</p>
                 {item.reason && <p className="mt-1 text-xs">Reason: {item.reason}</p>}
                 {item.toolNames?.length ? <p className="mt-1 text-xs">Tools: {item.toolNames.join(", ")}</p> : null}
+                {item.triggers?.length ? <div className="mt-2 space-y-2 text-xs">
+                  {item.triggers.map((trigger, index) => <div key={`${trigger.toolCallId}-${index}`} className="break-all">
+                    <button type="button" className="underline" onClick={() => scrollToToolCall(trigger.toolCallId)}>{trigger.toolName} · {trigger.toolCallId}</button>
+                    {trigger.ranges.map((range, rangeIndex) => <p key={rangeIndex} className="mt-0.5 font-mono">
+                      {range.path}{range.startLine !== undefined && range.endLine !== undefined ? `:${range.startLine}-${range.endLine}` : range.startByte !== undefined && range.endByte !== undefined ? ` · bytes [${range.startByte}, ${range.endByte})` : ""}
+                    </p>)}
+                  </div>)}
+                </div> : null}
               </details>
             </div>
           );

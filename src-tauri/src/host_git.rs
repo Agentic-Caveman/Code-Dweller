@@ -245,8 +245,9 @@ fn discover_git_admin(repo: &Path) -> Result<GitAdmin, String> {
 
 fn allowed_config_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    // Repository fsmonitor commands are inert here: every host Git invocation
-    // supplies `core.fsmonitor=false` through `base_command`.
+    // Repository hooks and fsmonitor commands are inert here: base_command
+    // overrides core.hooksPath with the null device and core.fsmonitor with false.
+    // The repository's own configuration stays untouched.
     if matches!(
         key.as_str(),
         "core.repositoryformatversion"
@@ -267,6 +268,7 @@ fn allowed_config_key(key: &str) -> bool {
             | "core.untrackedcache"
             | "core.compression"
             | "core.fsmonitor"
+            | "core.hookspath"
             | "commit.gpgsign"
             | "user.name"
             | "user.email"

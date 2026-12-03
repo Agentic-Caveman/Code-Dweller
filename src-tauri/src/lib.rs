@@ -144,6 +144,7 @@ mod sessions;
 mod session_inbox;
 mod session_loops;
 mod sidecar;
+mod server_monitor;
 mod skills;
 mod command_templates;
 mod plugin_packages;
@@ -373,6 +374,7 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .manage(sidecar::LlamaSidecarState::default())
+        .manage(server_monitor::ServerMonitorState::default())
         .manage(sidecar::EmbeddingSidecarState::default())
         .manage(inference::InferenceState::default())
         .manage(background_commands::BackgroundCommandState::default())
@@ -491,6 +493,7 @@ pub fn run() {
             sidecar::unload_model,
             sidecar::eject_server,
             sidecar::sidecar_get_status,
+            server_monitor::llama_monitor_snapshot,
             sidecar::plan_fit_print,
             sidecar::load_embedding_model,
             sidecar::unload_embedding_model,
@@ -968,6 +971,19 @@ pub fn run() {
             // for an orphan.
             if let Err(error) = turn_edits::reconcile_startup(&paths) {
                 eprintln!("[turn-edits] startup reconciliation deferred: {error}");
+            }
+            sessions::recover_delegated_run_deletions_after_restart(&paths);
+            // Do not relocate legacy stores while durable execution owners
+            // are unsettled. A failed migration leaves the original layout
+            // available for both accounting and recovery on the next boot.
+            match worker_execution::has_unresolved_quarantined_owner_evidence(&paths) {
+                Ok(false) => match worker_results::migrate_empty_legacy_result_storage(&paths) {
+                    Ok(count) if count > 0 => eprintln!("[worker-results] migrated {count} empty legacy result stores"),
+                    Ok(_) => {},
+                    Err(error) => eprintln!("[worker-results] legacy history migration deferred: {error}"),
+                },
+                Ok(true) => {},
+                Err(error) => eprintln!("[worker-results] legacy history migration ownership check deferred: {error}"),
             }
             // Keep durable Code Mode snapshots that are still referenced by the
             // applied-diff ledger, and sweep only unreachable snapshot dirs.

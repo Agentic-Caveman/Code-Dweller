@@ -2,6 +2,14 @@ import { create } from "zustand";
 
 export type SessionRuntimeStatus = "idle" | "allocating" | "streaming" | "waiting_provider" | "finalizing";
 
+export type ProviderRecoveryResult = "retrying" | "waiting" | "resuming" | "recovered" | "exhausted" | "cancelled";
+
+export interface ProviderRecoveryProgress {
+  result: ProviderRecoveryResult;
+  attempt?: number;
+  limit?: number;
+}
+
 export interface OwnedRunProjection {
   requestId: string;
   status: SessionRuntimeStatus;
@@ -12,6 +20,7 @@ export interface SessionRuntimeProjection {
   status: SessionRuntimeStatus;
   streamingMessageId: string | null;
   backgroundRuns: Record<string, OwnedRunProjection>;
+  providerRecovery?: ProviderRecoveryProgress;
 }
 
 export interface SessionRuntimeState {
@@ -85,6 +94,7 @@ export function applySessionRuntimeEvent(
     streamingMessageId: event.streamingMessageId ?? current.streamingMessageId,
   };
   if (event.status === "idle") next.streamingMessageId = null;
+  if (current.foregroundRequestId !== requestId) delete next.providerRecovery;
   return { ...state, bySession: { ...state.bySession, [sessionId]: next } };
 }
 
@@ -94,14 +104,16 @@ export function applyProviderRecoveryEvent(
   state: SessionRuntimeState,
   requestId: string,
   waiting: boolean,
+  progress?: ProviderRecoveryProgress,
 ): SessionRuntimeState {
   for (const [sessionId, current] of Object.entries(state.bySession)) {
     if (current.foregroundRequestId !== requestId) continue;
     const nextStatus = waiting ? "waiting_provider" : "streaming";
-    if (current.status === nextStatus) return state;
+    const previous = current.providerRecovery;
+    if (current.status === nextStatus && (!progress || (previous?.result === progress.result && previous?.attempt === progress.attempt && previous?.limit === progress.limit))) return state;
     return {
       ...state,
-      bySession: { ...state.bySession, [sessionId]: { ...current, status: nextStatus } },
+      bySession: { ...state.bySession, [sessionId]: { ...current, status: nextStatus, ...(progress ? { providerRecovery: progress } : {}) } },
     };
   }
   return state;
@@ -145,13 +157,14 @@ export function adoptDelegatedRun(
         streamingMessageId: streamingMessageId ?? current.streamingMessageId,
       }
     : { ...current, foregroundRequestId: null, status: "idle", streamingMessageId: null };
+  if (current.foregroundRequestId !== normalizedRequest && normalizedRequest !== null) delete next.providerRecovery;
   return { ...state, bySession: { ...state.bySession, [normalizedSession]: next } };
 }
 
 interface SessionRuntimeStore extends SessionRuntimeState {
   setDisplayedSessionId: (sessionId: string | null) => void;
   applyEvent: (event: SessionRuntimeEvent) => void;
-  recordProviderRecovery: (requestId: string, waiting: boolean) => void;
+  recordProviderRecovery: (requestId: string, waiting: boolean, progress?: ProviderRecoveryProgress) => void;
   adoptDelegatedRun: (
     sessionId: string,
     requestId: string | null,
@@ -165,8 +178,8 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
   ...emptySessionRuntimeState(),
   setDisplayedSessionId: (sessionId) => set({ displayedSessionId: sessionId }),
   applyEvent: (event) => set((state) => applySessionRuntimeEvent(state, event)),
-  recordProviderRecovery: (requestId, waiting) =>
-    set((state) => applyProviderRecoveryEvent(state, requestId, waiting)),
+  recordProviderRecovery: (requestId, waiting, progress) =>
+    set((state) => applyProviderRecoveryEvent(state, requestId, waiting, progress)),
   adoptDelegatedRun: (sessionId, requestId, streamingMessageId) =>
     set((state) => adoptDelegatedRun(state, sessionId, requestId, streamingMessageId)),
   resetSession: (sessionId) => set((state) => {

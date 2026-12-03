@@ -17,7 +17,7 @@ use crate::{
     paths::CodeDwellerPaths,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{Read, Write}, path::{Path, PathBuf}};
+use std::{fs, io::Write, path::{Path, PathBuf}};
 use tauri::{AppHandle, Manager, State};
 
 fn skill_err(message: String) -> CommandError {
@@ -91,18 +91,9 @@ pub struct SkillUpdateInput {
 
 
 
-const MAX_SKILL_BYTES: usize = 256 * 1024;
-
 fn read_package_content(path: &Path) -> Result<String, String> {
-    let file = fs::File::open(path).map_err(|error| error.to_string())?;
-    let metadata = file.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_SKILL_BYTES as u64 {
-        return Err("SKILL.md must be a regular file of at most 256 KiB".into());
-    }
-    let mut content = String::new();
-    file.take((MAX_SKILL_BYTES + 1) as u64).read_to_string(&mut content).map_err(|error| error.to_string())?;
-    if content.len() > MAX_SKILL_BYTES { return Err("SKILL.md exceeds 256 KiB".into()); }
-    Ok(content)
+    String::from_utf8(crate::plugin_packages::read_package_file(path)?)
+        .map_err(|error| format!("SKILL.md is not UTF-8: {error}"))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -122,7 +113,6 @@ fn decode_frontmatter_value(raw: &str) -> Result<String, String> {
 }
 
 pub(crate) fn package_metadata(raw: &str) -> Result<SkillFrontmatter, String> {
-    if raw.len() > MAX_SKILL_BYTES { return Err("SKILL.md exceeds 256 KiB".into()); }
     let mut lines = raw.lines();
     if lines.next().map(str::trim) != Some("---") { return Err("SKILL.md requires YAML frontmatter".into()); }
     let mut name = None;
@@ -463,16 +453,17 @@ mod tests {
     }
 
     #[test]
-    fn oversized_packages_remain_visible_but_cannot_load() {
+    fn large_skill_packages_remain_visible_and_loadable() {
         let root = tempfile::tempdir().unwrap();
         let paths = CodeDwellerPaths::for_data_root(root.path().into());
         let package = paths.skills.join("large");
         fs::create_dir_all(&package).unwrap();
-        fs::write(package.join("SKILL.md"), vec![b'x'; MAX_SKILL_BYTES + 1]).unwrap();
+        let content = format!("---\nname: large\ndescription: Large skill\n---\n{}", "x".repeat(300 * 1024));
+        fs::write(package.join("SKILL.md"), &content).unwrap();
         let entries = list_inner(&paths).unwrap();
         assert_eq!(entries.len(), 1);
-        assert!(entries[0].validation_error.as_ref().unwrap().contains("256 KiB"));
-        assert!(read_inner(&paths, "large").is_err());
+        assert!(entries[0].validation_error.is_none());
+        assert!(read_inner(&paths, "large").is_ok());
     }
 
     #[test]

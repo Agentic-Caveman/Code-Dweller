@@ -99,13 +99,14 @@ struct ProjectState {
     project: CanonicalProjectIdentity,
     host: Arc<dyn SemanticProjectHost>,
     enabled: AtomicBool,
-    restored: AtomicBool,
     selected: Mutex<BTreeSet<LanguageKey>>,
     sessions: Mutex<BTreeMap<LanguageKey, SessionEntry>>,
     tools: Mutex<SymbolToolEngine>,
     mutations: Mutex<broadcast::Receiver<Arc<WorkspaceMutationEventV2>>>,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    operation: Mutex<()>,
+    // Serialize lazy restoration with explicit activation/deactivation.
+    // Publish the result only after restoration has finished.
+    operation: Mutex<Option<Result<(), SymbolError>>>,
 }
 
 impl Drop for ProjectState {
@@ -125,10 +126,10 @@ impl ProjectSymbols {
     pub fn new(project: CanonicalProjectIdentity, host: Arc<dyn SemanticProjectHost>) -> Self {
         let mutations = host.subscribe_mutations();
         Self { state: Arc::new(ProjectState {
-            project, host, enabled: AtomicBool::new(false), restored: AtomicBool::new(false),
+            project, host, enabled: AtomicBool::new(false),
             selected: Mutex::new(BTreeSet::new()), sessions: Mutex::new(BTreeMap::new()),
             tools: Mutex::new(SymbolToolEngine::new()), mutations: Mutex::new(mutations),
-            watcher: Mutex::new(None), operation: Mutex::new(()),
+            watcher: Mutex::new(None), operation: Mutex::new(None),
         }) }
     }
 
@@ -239,14 +240,21 @@ impl ProjectSymbols {
 
 impl ProjectState {
     async fn restore_if_needed(&self) -> Result<(), SymbolError> {
-        if self.restored.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return Ok(());
+        let mut operation = self.operation.lock().await;
+        if let Some(result) = operation.as_ref() {
+            return result.clone();
         }
+        let result = self.restore_locked().await;
+        *operation = Some(result.clone());
+        result
+    }
+
+    async fn restore_locked(&self) -> Result<(), SymbolError> {
         if let Some(record) = self.host.read_activation().await? {
             if record.schema_version != 1 || record.project_id != self.project.project_id {
                 return Err(SymbolError::new(SymbolErrorCode::InternalError, "activation record identity mismatch"));
             }
-            if record.enabled { self.activate(record.languages).await?; }
+            if record.enabled { self.activate_locked(record.languages).await?; }
         }
         Ok(())
     }
@@ -264,8 +272,13 @@ impl ProjectState {
     }
 
     async fn activate(&self, languages: Vec<LanguageKey>) -> Result<(), SymbolError> {
-        self.restored.store(true, Ordering::Release);
-        let _operation = self.operation.lock().await;
+        let mut operation = self.operation.lock().await;
+        let result = self.activate_locked(languages).await;
+        *operation = Some(Ok(()));
+        result
+    }
+
+    async fn activate_locked(&self, languages: Vec<LanguageKey>) -> Result<(), SymbolError> {
         if !self.host.is_trusted(&self.project).await {
             return Err(SymbolError::new(SymbolErrorCode::ToolsDisabled,
                 "project is not trusted for symbol activation"));
@@ -309,10 +322,11 @@ impl ProjectState {
     }
 
     async fn deactivate(&self) -> Result<(), SymbolError> {
-        self.restored.store(true, Ordering::Release);
-        let _operation = self.operation.lock().await;
+        let mut operation = self.operation.lock().await;
         self.deactivate_locked().await;
-        self.persist_activation(false).await
+        let result = self.persist_activation(false).await;
+        *operation = Some(Ok(()));
+        result
     }
 
     async fn deactivate_locked(&self) {
@@ -336,7 +350,12 @@ impl ProjectState {
     async fn status(&self) -> Result<SymbolsStatus, SymbolError> {
         self.drain_mutations().await?;
         let selected_languages = self.selected.lock().await.iter().copied().collect();
-        let sessions = self.sessions.lock().await;
+        let mut sessions = self.sessions.lock().await;
+        for entry in sessions.values_mut() {
+            if let SessionEntry::Running(session) = entry {
+                session.refresh_readiness().await?;
+            }
+        }
         let languages = sessions.iter().map(|(language, entry)| match entry {
             SessionEntry::Running(session) => LanguageRuntimeStatus {
                 language: *language, state: session.state(), error: None,

@@ -280,7 +280,7 @@ describe("AgentRunOperationalPanel", () => {
       }),
     );
     expect(markup).toContain("Unresolved command fallout");
-    expect(markup).toContain("cleanup cannot safely proceed");
+    expect(markup).toContain("outlive a released private workspace");
     expect(markup).toContain("Worker Result r1");
     expect(markup).toContain("Mark fallout resolved");
   });

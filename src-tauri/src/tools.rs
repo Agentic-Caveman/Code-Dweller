@@ -4108,7 +4108,7 @@ fn structured_failure_next_step(parts: &ToolResultParts, status: &str) -> String
             return "Reread the file to obtain a fresh baseToken before preparing a new edit.".to_string();
         }
         Some("base_token_required" | "invalid_base_token") => {
-            return "Reread the target with read_file and use the returned baseToken for this exact file.".to_string();
+            return "Reread the target with a file read tool and use the returned baseToken for this exact file.".to_string();
         }
         Some("base_target_missing") => {
             return "The target does not exist, so there is no base to match and rereading cannot help. Retry the same write with expectedBase omitted to create it.".to_string();
@@ -8631,6 +8631,7 @@ async fn run_tool(
             let snapshot = if tool_name == "extension_install" {
                 crate::extension_lifecycle::install(
                     app, paths, registry.inner(), &source, revision.as_deref(), &expected_digest,
+                    args.get("integrated").and_then(Value::as_bool).unwrap_or(false),
                 )
                 .await
             } else {
@@ -8706,7 +8707,7 @@ async fn run_tool(
             let result = apply_patch_tool(paths, args, metadata)?;
             Ok(result)
         }
-        "list_directory" => list_directory_with_host(args, &NativeReadHost { paths, metadata }),
+        "list_directory" => list_directory_with_host(args, &NativeReadHost { paths, metadata, registry_pool: None }),
         "search_files" => search_files(app, paths, args, metadata),
         "tracked_folders_list" => tracked_folders_list_tool(paths, metadata),
         "tracked_folder_list_directory" => {
@@ -8788,8 +8789,8 @@ async fn run_tool(
         "plan_resume_validate" => plan_resume_validate(app, paths, args, metadata),
         "run_process_check" => crate::local_probes::run_process_check(args),
         "http_request" => crate::local_probes::http_request(args).await,
-        "watch_file" => crate::local_probes::watch_file(args, paths, &NativeReadHost { paths, metadata }),
-        "watch_directory" => crate::local_probes::watch_directory(args, paths, &NativeReadHost { paths, metadata }),
+        "watch_file" => crate::local_probes::watch_file(args, paths, &NativeReadHost { paths, metadata, registry_pool: None }),
+        "watch_directory" => crate::local_probes::watch_directory(args, paths, &NativeReadHost { paths, metadata, registry_pool: None }),
         "create_image" => {
             crate::image_generation::execute_create_image(
                 app,
@@ -10204,6 +10205,7 @@ fn extension_plugin_model_view(
         "version": crate::secret_sanitizer::redact_detected(&record.manifest.version),
         "description": crate::secret_sanitizer::redact_detected(&record.manifest.description),
         "sourceUri": crate::secret_sanitizer::redact_detected(&record.source_uri),
+        "integrated": record.integrated,
         "sourceRevision": record.source_revision,
         "digest": record.digest,
         "enabled": record.enabled,
@@ -15774,6 +15776,7 @@ pub(crate) struct NativeReadGrant {
 struct NativeReadHost<'a> {
     paths: &'a CodeDwellerPaths,
     metadata: &'a ToolExecutionMetadata,
+    registry_pool: Option<&'a crate::workspace_assignment::WorkspaceRegistryReadPool>,
 }
 
 impl crate::flint::host::FlintHost for NativeReadHost<'_> {
@@ -15788,22 +15791,26 @@ impl crate::flint::host::FlintHost for NativeReadHost<'_> {
             return Ok(()); // Internal helper callers have no agent authority; model dispatch requires an owner.
         }
         let session = execution_owner_session_id(self.metadata).map_err(std::io::Error::other)?;
-        let classification = crate::protected_boundary::classify_action("read_file",
-            &BTreeMap::from([("path".to_string(), json!(identity))]), self.paths);
-        let data_root = crate::path_safety::resolve_for_containment(&self.paths.data_root);
-        let protected = self.metadata.native_read_grants.iter().any(|grant|
-            crate::path_safety::is_within(identity, &grant.root)
-            && grant.boundary == classification.matched_boundary
-            && (!crate::path_safety::is_within(identity, &data_root)
-                || crate::path_safety::is_within(&grant.root, &data_root)));
-        crate::flint_host::authorize_session_runtime_read_with_protected_permission(
-            self.paths, &session, self.metadata.containment, identity, logical, protected,
+        let protected = if self.metadata.native_read_grants.is_empty() {
+            false
+        } else {
+            let classification = crate::protected_boundary::classify_action("read_file",
+                &BTreeMap::from([("path".to_string(), json!(identity))]), self.paths);
+            let data_root = crate::path_safety::resolve_for_containment(&self.paths.data_root);
+            self.metadata.native_read_grants.iter().any(|grant|
+                crate::path_safety::is_within(identity, &grant.root)
+                && grant.boundary == classification.matched_boundary
+                && (!crate::path_safety::is_within(identity, &data_root)
+                    || crate::path_safety::is_within(&grant.root, &data_root)))
+        };
+        crate::flint_host::authorize_session_runtime_read_with_registry_pool(
+            self.paths, &session, self.metadata.containment, identity, logical, protected, self.registry_pool,
         )
     }
 }
 
 fn open_native_read(paths: &CodeDwellerPaths, metadata: &ToolExecutionMetadata, path: &Path) -> Result<fs::File, String> {
-    let host = NativeReadHost { paths, metadata };
+    let host = NativeReadHost { paths, metadata, registry_pool: None };
     crate::flint::search::open_read(&host, path).map_err(|error| error.message)
 }
 
@@ -16697,7 +16704,12 @@ fn read_file_range_result_with_budget(
     let key = file_cache_key("read_file_range", paths, &cache_args, &path, &identity, metadata, None);
     if let Some((value, cache)) = crate::tool_loop::cache_lookup(&key, &tool_loop_session_key(metadata)) {
         crate::tool_loop::record_cache_hit(&tool_loop_session_key(metadata));
-        return Ok(crate::tool_loop::value_with_cache_metadata(value, cache));
+        // Cache data is reusable; session-bound edit tokens are not. Mint a
+        // fresh token from the currently validated file identity on every hit.
+        let mut result = crate::tool_loop::value_with_cache_metadata(value, cache);
+        result["identity"] = json!(identity);
+        attach_read_base_token(&mut result, metadata)?;
+        return Ok(result);
     }
     let is_binary = is_binary_handle(&mut file).map_err(|error| format!("read file: {error}"))?;
     if is_binary {
@@ -16843,7 +16855,11 @@ fn read_file_range_result_with_budget(
         result["flintEquivalent"] = json!(equivalent);
     }
     let cache = crate::tool_loop::cache_store(&key, &result, metadata.attempt_id.clone());
-    Ok(crate::tool_loop::value_with_cache_metadata(result, cache))
+    // Attach after caching: multi-range and read-around-match use this same
+    // path, and a cached response must never contain another session's token.
+    let mut result = crate::tool_loop::value_with_cache_metadata(result, cache);
+    attach_read_base_token(&mut result, metadata)?;
+    Ok(result)
 }
 
 fn read_file_range<R: tauri::Runtime>(
@@ -17508,7 +17524,7 @@ fn edit_file_with_metadata(
     };
     if expected_base.is_none() {
         return Err(crate::tool_loop::ToolLoopError::new("base_token_required", Some(&path), true)
-            .detail("reason", "edit_file requires baseToken from a current read_file result")
+            .detail("reason", "edit_file requires baseToken from a current file read result")
             .to_string());
     }
     let occurrence = args
@@ -17650,7 +17666,7 @@ fn parse_apply_patch_args(
             )
             .detail(
                 "reason",
-                "every apply_patch entry requires baseToken from a current read_file result",
+                "every apply_patch entry requires baseToken from a current file read result",
             )
             .to_string());
         };
@@ -18325,7 +18341,8 @@ fn search_files_result(
     args: &BTreeMap<String, Value>,
     metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
-    let host = NativeReadHost { paths, metadata };
+    let pool = crate::workspace_assignment::WorkspaceRegistryReadPool::new();
+    let host = NativeReadHost { paths, metadata, registry_pool: pool.as_ref() };
     search_files_result_with_host(paths, args, metadata, &host)
 }
 
@@ -18661,7 +18678,8 @@ fn search_files(
     metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
     // Tree-cache fingerprints reopen paths without the read broker; search only verified handles.
-    let host = NativeReadHost { paths, metadata };
+    let pool = crate::workspace_assignment::WorkspaceRegistryReadPool::new();
+    let host = NativeReadHost { paths, metadata, registry_pool: pool.as_ref() };
     let result = search_files_result_with_host(paths, args, metadata, &host)?;
     if let Some(coverage) = result_coverage(&result) {
         emit_incomplete_coverage(app, paths, metadata, "search_files", &coverage, true);
@@ -18690,7 +18708,7 @@ async fn search_large_file_result(
     args: &BTreeMap<String, Value>,
     metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
-    let host = NativeReadHost { paths, metadata };
+    let host = NativeReadHost { paths, metadata, registry_pool: None };
     search_large_file_result_with_host(args, &host).await
 }
 
@@ -18815,7 +18833,7 @@ async fn search_large_file_inner(
     args: &BTreeMap<String, Value>,
     metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
-    let host = NativeReadHost { paths, metadata };
+    let host = NativeReadHost { paths, metadata, registry_pool: None };
     let result = search_large_file_result_with_host(args, &host).await?;
     if let Some(coverage) = result_coverage(&result) {
         emit_incomplete_coverage(app, paths, metadata, "search_large_file", &coverage, true);
@@ -18856,7 +18874,7 @@ async fn read_large_file_range_result(
     }
     let identity = streaming_file_identity_from_handle(&mut file)?;
     let source_identity = crate::tool_evidence::EvidenceSourceIdentity {
-        sha256: identity.sha256, byte_length: identity.byte_length, modified_at: identity.modified_at,
+        sha256: identity.sha256.clone(), byte_length: identity.byte_length, modified_at: identity.modified_at.clone(),
     };
     let has_bytes = args.contains_key("startByte");
     if has_bytes {
@@ -18922,6 +18940,7 @@ async fn read_large_file_range_result(
 
         let mut result = json!({
             "path": path,
+            "identity": identity,
             "startByte": start_byte,
             "endByte": start_byte + n as u64,
             "content": content,
@@ -18953,6 +18972,7 @@ async fn read_large_file_range_result(
         .with_content_type("text/plain")
         .with_source_identity(source_identity);
         attach_evidence_view(&mut result, evidence);
+        attach_read_base_token(&mut result, metadata)?;
         return Ok(result);
     }
 
@@ -19030,6 +19050,7 @@ async fn read_large_file_range_result(
 
     let mut result = json!({
         "path": path,
+        "identity": identity,
         "startLine": start_line,
         "endLine": actual_end,
         "content": window.content,
@@ -19065,6 +19086,7 @@ async fn read_large_file_range_result(
     .with_content_type("text/plain")
     .with_source_identity(source_identity);
     attach_evidence_view(&mut result, evidence);
+    attach_read_base_token(&mut result, metadata)?;
     Ok(result)
 }
 
@@ -20096,7 +20118,7 @@ fn tool_description(name: &str) -> String {
         "extension_list" => "List installed extensions and registered skill/command contributions from the shared registry. Metadata only; use the extension manager to inspect packages before installation. This tool does not enable, install, or execute anything.".to_string(),
         "extension_search" => "Search installed extension, skill, command, and plugin metadata by name or description. Results are bounded metadata only.".to_string(),
         "extension_inspect" => "Inspect a local package directory or HTTPS Git source without installing it. Remote sources require Network Access permission. This reads declarations and risks only; it never executes package code.".to_string(),
-        "extension_install" => "Install a validated package through the managed extension lifecycle. Provide the exact expectedDigest from inspection and, for HTTPS Git, the exact full sourceRevision commit ID. New packages install disabled; package code is not executed by installation.".to_string(),
+        "extension_install" => "Register a validated package. Set integrated=true only when the user requests using an existing local installation without copying files; otherwise install a managed copy. Provide the exact expectedDigest from inspection and, for HTTPS Git, the exact full sourceRevision commit ID. New packages install disabled; package code is not executed by installation.".to_string(),
         "extension_update" => "Update an installed package through the managed extension lifecycle. Provide the exact expectedDigest and, for HTTPS Git, the exact full sourceRevision commit ID from inspection. Updates may affect enabled owned MCP services and are permission-gated.".to_string(),
         "extension_verify" => "Verify an installed package against its recorded whole-package digest and source revision. Pass the expectedDigest and expectedSourceRevision from extension_list so stale state is reported.".to_string(),
         "mcp_server_list" => "List configured MCP server ids, names, enabled states, transports, connection statuses, and discovered tool counts. Never exposes server environment secrets. Use before changing an existing MCP server.".to_string(),
@@ -20376,7 +20398,18 @@ fn tool_definition(name: &str) -> ToolDefinition {
             "medium",
             true,
         ),
-        "extension_install" | "extension_update" => (
+        "extension_install" => (
+            vec!["source", "expectedDigest"],
+            vec![
+                ("source", "string", "Local package directory or HTTPS Git repository URL."),
+                ("expectedDigest", "string", "Exact 64-character SHA-256 package digest returned by extension_inspect."),
+                ("sourceRevision", "string", "Exact full Git commit ID from inspection for HTTPS Git; omit for local sources."),
+                ("integrated", "boolean", "Use an existing local folder directly, without copying files. Only when requested by the user; defaults to false."),
+            ],
+            "high",
+            false,
+        ),
+        "extension_update" => (
             vec!["source", "expectedDigest"],
             vec![
                 ("source", "string", "Local package directory or HTTPS Git repository URL."),
@@ -20597,7 +20630,7 @@ fn tool_definition(name: &str) -> ToolDefinition {
             vec![(
                 "ranges",
                 "array",
-                "One to 64 independently labeled { path, startLine, endLine } reads. Each successful result includes a file identity for later optimistic edits; sibling errors do not erase successes.",
+                "One to 64 independently labeled { path, startLine, endLine } reads. Each successful text read returns its own baseToken for optimistic edits; sibling errors do not erase successes.",
             )],
             "low",
             false,
@@ -20709,7 +20742,7 @@ fn tool_definition(name: &str) -> ToolDefinition {
                 (
                     "baseToken",
                     "string",
-                    "Opaque Code Dweller file-version handle returned by read_file. This is not a credential or secret: copy the returned baseToken verbatim. It is bound to this session, this path, and the exact file identity that was read. A changed file still fails stale_base before mutation. Successful edits return the next baseToken.",
+                    "Opaque Code Dweller file-version handle returned by read_file, read_file_range, read_around_match, multi_range_read or read_large_file_range. This is not a credential or secret: copy the returned baseToken verbatim. It is bound to this session, this path, and the exact file identity that was read. A changed file still fails stale_base before mutation. Successful edits return the next baseToken.",
                 ),
                 (
                     "occurrence",
@@ -20725,7 +20758,7 @@ fn tool_definition(name: &str) -> ToolDefinition {
             vec![(
                 "patches",
                 "array",
-                "Staged multi-file commit with verified rollback. Each entry is { path, baseToken, hunks: [{ oldText, newText, occurrence? }] }. baseToken is Code Dweller's non-secret file-version handle from read_file for that exact path; copy it verbatim. All tokens and hunks validate before the durable transaction begins. Successful file results return the next baseToken.",
+                "Staged multi-file commit with verified rollback. Each entry is { path, baseToken, hunks: [{ oldText, newText, occurrence? }] }. baseToken is Code Dweller's non-secret file-version handle from a current file read (including a range read) for that exact path; copy it verbatim. All tokens and hunks validate before the durable transaction begins. Successful file results return the next baseToken.",
             )],
             "medium",
             false,
@@ -21187,7 +21220,7 @@ Unsupported shell control flow, functions, arrays, here-documents, process subst
             vec![(
                 "run_id",
                 "string",
-                "A ReadyForReview, stopped or failed run whose retained work you inspected and decided to abandon. ReadyForReview uses the Workspace UI's Dismiss review / Discard private result transaction; stopped/failed uses its separate cleanup transaction. Transcript and history remain readable, the verified private workspace or shared membership is released, and nothing is integrated into Main. It refuses a run that is still active and is not a substitute for takeover when useful work must be recovered.",
+                "A ReadyForReview, stopped or failed run whose retained work you inspected and decided to abandon. ReadyForReview uses the Workspace UI's Dismiss review / Discard private result transaction; stopped/failed uses its separate cleanup transaction. Transcript and history remain readable, the verified private workspace or shared membership is released, and nothing is integrated into Main. A proven empty failure before workspace assignment and inference can also be discarded without a checkout. It refuses a run that is still active and is not a substitute for takeover when useful work must be recovered.",
             )],
             "medium",
             false,
@@ -23180,6 +23213,28 @@ mod tests {
     }
 
     #[test]
+    fn native_search_refuses_detached_shared_membership() {
+        let (_temp, paths, _parent, run_id) = shared_authority_fixture("native-search-detached");
+        let repo = paths.data_root.parent().unwrap().join("repo");
+        let metadata = ToolExecutionMetadata {
+            session_id: Some(run_id.clone()),
+            trusted_execution: Some(TrustedToolExecutionContext::new(Some(run_id.clone()), "detached-search")),
+            containment: Some(crate::execution_containment::ContainmentMode::Host),
+            ..Default::default()
+        };
+        let args = BTreeMap::from([("path".to_string(), json!(repo.to_string_lossy())), ("keyword".to_string(), json!("x"))]);
+        assert!(search_files_result(&paths, &args, &metadata).is_ok());
+        assert!(crate::workspace_assignment::detach_shared_membership(&paths, &run_id).unwrap());
+        let pool = crate::workspace_assignment::WorkspaceRegistryReadPool::new();
+        let host = NativeReadHost { paths: &paths, metadata: &metadata, registry_pool: pool.as_ref() };
+        let identity = crate::path_safety::resolve_for_containment(&repo);
+        let error = crate::flint::host::FlintHost::authorize_runtime_read(&host, &identity, &repo).unwrap_err();
+        assert!(error.get_ref().is_some_and(|cause| cause.is::<crate::flint::host::ReadAuthorityUnavailable>()));
+        let failure = search_files_result_with_host(&paths, &args, &metadata, &host).unwrap_err();
+        assert!(failure.contains("boundary=execution-assignment"), "{failure}");
+    }
+
+    #[test]
     fn native_read_authority_matches_main_and_delegated_scopes() {
         let _additional_roots = crate::path_authority::additional_roots_test_guard();
         crate::path_authority::reset_additional_roots_for_tests();
@@ -23261,7 +23316,7 @@ mod tests {
                 let prepared = prepare_native_read_args(&paths, tool, &args, &metadata);
                 if allowed { assert!(prepared.unwrap().is_some(), "watch snapshots need brokered read preparation"); }
                 else { assert!(prepared.is_err(), "{tool} must enforce the selected read scope for {owner}"); }
-                let host = NativeReadHost { paths: &paths, metadata: &metadata };
+                let host = NativeReadHost { paths: &paths, metadata: &metadata, registry_pool: None };
                 let snapshot = if tool == "watch_file" {
                     crate::local_probes::watch_file(&args, &paths, &host)
                 } else {
@@ -23554,7 +23609,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             assert!(runtime.block_on(read_large_file_range_result(&paths, &bytes_args, &metadata)).is_err());
             let directory_args = BTreeMap::from([("path".into(), json!(inside))]);
-            assert!(list_directory_with_host(&directory_args, &NativeReadHost { paths: &paths, metadata: &metadata }).is_err());
+            assert!(list_directory_with_host(&directory_args, &NativeReadHost { paths: &paths, metadata: &metadata, registry_pool: None }).is_err());
             fs::remove_dir(&inside).unwrap();
         }
     }
@@ -23653,12 +23708,12 @@ mod tests {
             native_read_grants: vec![NativeReadGrant { root: crate::path_safety::resolve_for_containment(paths.data_root.parent().unwrap()), boundary: None }],
             ..Default::default()
         };
-        assert!(NativeReadHost { paths: &paths, metadata: &metadata }.authorize_runtime_read(&identity, &protected).is_err());
+        assert!(NativeReadHost { paths: &paths, metadata: &metadata, registry_pool: None }.authorize_runtime_read(&identity, &protected).is_err());
         let classification = crate::protected_boundary::classify_action("read_file", &BTreeMap::from([("path".to_string(), json!(identity))]), &paths);
         metadata.native_read_grants = vec![NativeReadGrant { root: identity.clone(), boundary: classification.matched_boundary }];
-        assert!(NativeReadHost { paths: &paths, metadata: &metadata }.authorize_runtime_read(&identity, &protected).is_ok());
+        assert!(NativeReadHost { paths: &paths, metadata: &metadata, registry_pool: None }.authorize_runtime_read(&identity, &protected).is_ok());
         metadata.containment = Some(crate::execution_containment::ContainmentMode::Contained);
-        assert!(NativeReadHost { paths: &paths, metadata: &metadata }.authorize_runtime_read(&identity, &protected).is_err());
+        assert!(NativeReadHost { paths: &paths, metadata: &metadata, registry_pool: None }.authorize_runtime_read(&identity, &protected).is_err());
     }
 
     #[test]
@@ -24937,6 +24992,65 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ranged_read_base_tokens_round_trip_and_cache_hits_reissue_for_the_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.clone());
+        paths.ensure_directories().unwrap();
+        let file = root.join("range.txt");
+        fs::write(&file, "first\nbefore\nlast\n").unwrap();
+        let reader = |name: &str| ToolExecutionMetadata { session_id: Some(name.to_string()), ..Default::default() };
+        let main = reader("range-main");
+        let worker = reader("range-worker");
+        let args = BTreeMap::from([
+            ("path".to_string(), json!(file)),
+            ("startLine".to_string(), json!(2)),
+            ("endLine".to_string(), json!(2)),
+        ]);
+        let initial = read_file_range_result(&paths, &args, &main).unwrap();
+        let cached = read_file_range_result(&paths, &args, &main).unwrap();
+        assert_eq!(cached["cache"]["hit"], true);
+        assert_ne!(initial["baseToken"], cached["baseToken"]);
+        let other = read_file_range_result(&paths, &args, &worker).unwrap();
+        let token = other["baseToken"].as_str().unwrap();
+        assert!(crate::tool_loop::resolve_file_base_token(&tool_loop_session_key(&main), &file, token).is_err());
+        assert_eq!(crate::tool_loop::resolve_file_base_token(&tool_loop_session_key(&worker), &file, token).unwrap(), crate::tool_loop::file_identity(&file).unwrap());
+        let mut edit = BTreeMap::from([
+            ("path".to_string(), json!(file)),
+            ("old_string".to_string(), json!("before")),
+            ("new_string".to_string(), json!("after")),
+            ("baseToken".to_string(), cached["baseToken"].clone()),
+        ]);
+        edit_file_with_metadata(&paths, &edit, &main).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first\nafter\nlast\n");
+        edit.insert("old_string".into(), json!("after"));
+        edit.insert("new_string".into(), json!("again"));
+        let stale = edit_file_with_metadata(&paths, &edit, &main).unwrap_err();
+        assert_eq!(crate::tool_loop::typed_error_payload(&stale).unwrap()["code"], "stale_base");
+        let multi_args = BTreeMap::from([("ranges".into(), json!([{"path": file, "startLine": 2, "endLine": 2}]))]);
+        let multi = multi_range_read_result(&paths, &multi_args, &worker).unwrap();
+        let token = multi["results"][0]["result"]["baseToken"].as_str().unwrap();
+        assert_eq!(crate::tool_loop::resolve_file_base_token(&tool_loop_session_key(&worker), &file, token).unwrap(), crate::tool_loop::file_identity(&file).unwrap());
+    }
+
+    #[tokio::test]
+    async fn large_file_range_base_tokens_cover_byte_and_line_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.clone());
+        paths.ensure_directories().unwrap();
+        let file = root.join("large.txt");
+        fs::write(&file, "first\nsecond\n").unwrap();
+        let metadata = ToolExecutionMetadata::default();
+        for (start, end) in [("startLine", "endLine"), ("startByte", "endByte")] {
+            let args = BTreeMap::from([("path".into(), json!(file)), (start.into(), json!(1)), (end.into(), json!(2))]);
+            let result = read_large_file_range_result(&paths, &args, &metadata).await.unwrap();
+            let token = result["baseToken"].as_str().unwrap();
+            assert_eq!(crate::tool_loop::resolve_file_base_token(&tool_loop_session_key(&metadata), &file, token).unwrap(), crate::tool_loop::file_identity(&file).unwrap());
+        }
     }
 
     #[test]
@@ -31014,7 +31128,8 @@ mod tests {
         };
         assert_eq!(metadata_working_root(&paths, &metadata), assigned_root);
 
-        let pending_root = paths.data_root.join("worker-results").join(&run_id).join("pending");
+        let store = crate::worker_results::PendingArtifactStore::open(&paths, &run_id).unwrap();
+        let pending_root = store.pending_root().to_path_buf();
         let routed = delegated_artifact_execution_metadata(&metadata, &pending_root);
         assert_eq!(metadata_working_root(&paths, &routed), pending_root);
         assert_eq!(metadata_working_root(&paths, &metadata), assigned_root);

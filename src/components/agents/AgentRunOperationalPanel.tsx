@@ -36,6 +36,7 @@ const WORKSPACE_LABELS: Record<RunWorkspaceKind, string> = {
   shared_takeover_workspace_read_write: "Main's taken-over workspace · read-write",
   private_worker: "Private worker workspace",
   private_worker_taken_over: "Private workspace · taken over",
+  initialization_discarded: "Initialization discarded - no workspace created",
   workspace_unavailable: "Workspace unavailable",
 };
 
@@ -331,13 +332,13 @@ export function AgentRunOperationalPanel({
           className="mb-2 rounded-control border border-[rgba(201,76,76,0.5)] bg-[rgba(120,32,32,0.28)] px-2.5 py-2"
         >
           <div className="text-ui font-semibold text-[var(--status-red)]">
-            Unresolved command fallout — destructive cleanup cannot safely
-            proceed (Worker Result r{run.fallout?.resultRevision}).
+            Unresolved command fallout (Worker Result r{run.fallout?.resultRevision}).
           </div>
           <div className="mt-0.5 text-label text-[var(--text-secondary)]">
-            The private workspace is retained until the fallout receives an
-            explicit disposition. Resolving it is your assertion that the
-            command fallout has been accounted for.
+            Command effects have not been fully accounted for. This record can
+            outlive a released private workspace. Live execution, unsettled
+            source or artifacts, and unverified ownership still block release.
+            Resolving fallout acknowledges the historical effects.
           </div>
         </div>
       )}

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } fr
 import { Check, Copy, PackagePlus, Plug, RefreshCw, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import { invoke } from "../diagnostics/transitionInstrumentation";
 import { describeError } from "../lib/describeError";
+import { copyableWorkspacePath } from "../lib/workspacePathIdentity";
 import { pluginAiSetupPrompt, type PluginSourceKind } from "../lib/pluginAiSetupPrompt";
 import type { ExtensionRegistrySnapshot } from "../ipc/extensions";
 import { useOptionalChatHistoryStore } from "../stores/chatHistoryContext";
@@ -24,6 +25,7 @@ type PluginRecordView = {
   manifest: PluginManifestView;
   sourceUri: string;
   sourceRevision: string | null;
+  integrated: boolean;
   digest: string;
   enabled: boolean;
   diagnostics: string[];
@@ -87,6 +89,7 @@ type InspectionPurpose = { kind: "install" } | { kind: "update" | "enable"; plug
 type Inspection = {
   source: string;
   purpose: InspectionPurpose;
+  integrated: boolean;
   result: ExtensionInspection;
 };
 
@@ -108,6 +111,7 @@ function pluginRecord(value: unknown): PluginRecordView | null {
     sourceUri: record.sourceUri,
     sourceRevision: typeof record.sourceRevision === "string" ? record.sourceRevision : null,
     digest: record.digest,
+    integrated: record.integrated === true,
     enabled: record.enabled,
     diagnostics: Array.isArray(record.diagnostics) ? record.diagnostics.filter((entry): entry is string => typeof entry === "string") : [],
   };
@@ -144,7 +148,7 @@ function redactSensitiveText(value: string): string {
 function displayArgv(argv: string[]): string {
   return argv.map((part, index) => {
     if (index > 0 && /(?:token|secret|password|passwd|api[_-]?key|credential|authorization|auth)/i.test(argv[index - 1])) return "[redacted]";
-    return redactSensitiveText(part);
+    return redactSensitiveText(copyableWorkspacePath(part));
   }).join(" ");
 }
 
@@ -225,6 +229,7 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
   const sessionId = useSurfaceSessionId();
   const [source, setSource] = useState("");
   const [sourceKind, setSourceKind] = useState<PluginSourceKind>("github");
+  const [integrateLocal, setIntegrateLocal] = useState(true);
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const [selectedSkillNames, setSelectedSkillNames] = useState<string[]>([]);
@@ -243,6 +248,7 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
     })
     .sort((left, right) => left.id.localeCompare(right.id)), [snapshot]);
   const selectedPlugin = plugins.find((plugin) => plugin.id === selectedPluginId) ?? null;
+  const integrationIssue = selectedPlugin ? snapshot?.integrationIssues?.[selectedPlugin.id] : undefined;
 
   useEffect(() => {
     void useExtensionsStore.getState().start().catch(() => undefined);
@@ -269,11 +275,11 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
     }
   }
 
-  function inspectSource(value: string, purpose: InspectionPurpose) {
+  function inspectSource(value: string, purpose: InspectionPurpose, integrated = sourceKind === "directory" && integrateLocal) {
     const trimmedSource = value.trim();
     if (!trimmedSource) return;
     void runAction("inspect", () => invoke<ExtensionInspection>("extensions_inspect", { source: trimmedSource }), (result) => {
-      setInspection({ source: trimmedSource, purpose, result });
+      setInspection({ source: trimmedSource, purpose, integrated, result });
       if (purpose.kind === "install") setSelectedSkillNames(result.skills);
       if (result.manifest.id) setReviewedPackages((current) => ({ ...current, [result.manifest.id]: result }));
     });
@@ -286,11 +292,11 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
     setNotice(null);
   }
 
-  async function copyAiSetupRequest(value: string, kind: PluginSourceKind, pluginId?: string, installed = false) {
+  async function copyAiSetupRequest(value: string, kind: PluginSourceKind, pluginId?: string, installed = false, integrated = kind === "directory" && integrateLocal) {
     setActionError(null);
     setNotice(null);
     try {
-      const prompt = pluginAiSetupPrompt({ source: redactSensitiveText(value), kind, pluginId, installed });
+      const prompt = pluginAiSetupPrompt({ source: redactSensitiveText(value), kind, pluginId, installed, integrated });
       if (!navigator.clipboard?.writeText) throw new Error("Clipboard access is unavailable. Allow clipboard access and try again.");
       await navigator.clipboard.writeText(prompt);
       setNotice("AI setup request copied. Paste it into any Code Dweller chat session. That session's selected model will handle the request.");
@@ -306,6 +312,7 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
     setInspection(null);
     setSource(plugin.record.sourceUri);
     setSourceKind(plugin.record.sourceUri.startsWith("https://") ? "git" : "directory");
+    setIntegrateLocal(plugin.record.integrated);
     if (purpose === "enable") {
       // Reinspect the installed, digest-pinned package. The remote repository
       // may have moved since installation and must not control activation.
@@ -313,15 +320,15 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
         if (result.manifest.id !== id || result.digest.toLowerCase() !== plugin.record.digest.toLowerCase()) {
           throw new Error("Installed plugin changed since installation; verify or reinstall it first.");
         }
-        setInspection({ source: plugin.record.sourceUri, purpose: { kind: "enable", pluginId: id }, result });
+        setInspection({ source: plugin.record.sourceUri, purpose: { kind: "enable", pluginId: id }, integrated: plugin.record.integrated, result });
         setReviewedPackages((current) => ({ ...current, [id]: result }));
       });
     } else {
-      inspectSource(plugin.record.sourceUri, { kind: purpose, pluginId: id });
+      inspectSource(plugin.record.sourceUri, { kind: purpose, pluginId: id }, plugin.record.integrated);
     }
   }
 
-  function mutateRegistry(command: "extensions_install" | "extensions_update" | "extensions_plugin_set_enabled" | "extensions_uninstall", args: Record<string, unknown>, expectedId: string, expectedDigest?: string, expectedEnabled?: boolean) {
+  function mutateRegistry(command: "extensions_install" | "extensions_update" | "extensions_plugin_set_enabled" | "extensions_uninstall", args: Record<string, unknown>, expectedId: string, expectedDigest?: string, expectedEnabled?: boolean, expectedIntegrated?: boolean) {
     void runAction(command, () => invoke<ExtensionsManagerSnapshot>(command, args), (next) => {
       setReviewedHooks((previous) => { const updated = { ...previous }; delete updated[expectedId]; return updated; });
       const updated = currentPlugin(next, expectedId);
@@ -331,11 +338,12 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
         setSelectedPluginId(null);
         setConfirmUninstallId(null);
         setInspection(null);
-        setNotice(`Uninstalled ${expectedId}.`);
+        setNotice(selectedPlugin?.record.integrated ? `Removed integration ${expectedId}. Original files were left unchanged.` : `Uninstalled ${expectedId}.`);
         return;
       }
       if (!updated || (expectedDigest && updated.digest.toLowerCase() !== expectedDigest.toLowerCase()) ||
-        (expectedEnabled !== undefined && updated.enabled !== expectedEnabled)) {
+        (expectedEnabled !== undefined && updated.enabled !== expectedEnabled) ||
+        (expectedIntegrated !== undefined && updated.integrated !== expectedIntegrated)) {
         throw new Error(`The backend response did not confirm the requested state for ${expectedId}.`);
       }
       applySnapshot(next);
@@ -343,16 +351,17 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
       setInspection(null);
       setConfirmUninstallId(null);
       setNotice(command === "extensions_install"
-        ? `Installed ${expectedId}. It's off until you select Review & Enable. Nothing from this plugin can run yet.`
+        ? `${updated.integrated ? "Integrated" : "Installed"} ${expectedId}. It's off until you select Review & Enable. Nothing from this plugin can run yet.`
         : command === "extensions_update"
-          ? `Updated ${expectedId} to the inspected digest.`
+          ? updated.integrated ? `Registered the reviewed local files for ${expectedId}.${updated.enabled ? "" : " Enable the plugin when ready."}` : `Updated ${expectedId} to the inspected digest.`
           : `${expectedId} is ${updated.enabled ? "on and ready to use" : "turned off"}.`);
     });
   }
 
   function installInspected(enableAfterInstall = false) {
     if (!inspection || inspection.purpose.kind !== "install" || inspection.result.errors.length) return;
-    const { result, source: inspectedSource } = inspection;
+    const { result, source: inspectedSource, integrated } = inspection;
+    const setupMode = integrated ? { integrated: true } : {};
     const installSelection = selectedSkillNames.length === result.skills.length ? {} : { selectedSkills: selectedSkillNames };
     if (enableAfterInstall) {
       // This shortcut is only for packages without executable hooks or MCP
@@ -361,10 +370,10 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
       if (result.requiresAuthorization) return;
       void runAction("install-and-enable", async () => {
         const installed = await invoke<ExtensionsManagerSnapshot>("extensions_install", {
-          source: inspectedSource, revision: result.sourceRevision, expectedDigest: result.digest, ...installSelection,
+          source: inspectedSource, revision: result.sourceRevision, expectedDigest: result.digest, ...setupMode, ...installSelection,
         });
         const installedRecord = currentPlugin(installed, result.manifest.id);
-        if (!installedRecord || installedRecord.enabled || installedRecord.digest.toLowerCase() !== result.digest.toLowerCase()) {
+        if (!installedRecord || installedRecord.enabled || installedRecord.integrated !== integrated || installedRecord.digest.toLowerCase() !== result.digest.toLowerCase()) {
           throw new Error("Installation did not confirm the inspected plugin. Activation was not attempted.");
         }
         // If activation fails, still show the accurately installed-but-off
@@ -375,12 +384,12 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
         return invoke<ExtensionsManagerSnapshot>("extensions_plugin_set_enabled", { id: result.manifest.id, enabled: true });
       }, (activated) => {
         const current = currentPlugin(activated, result.manifest.id);
-        if (!current?.enabled || current.digest.toLowerCase() !== result.digest.toLowerCase()) {
+        if (!current?.enabled || current.integrated !== integrated || current.digest.toLowerCase() !== result.digest.toLowerCase()) {
           throw new Error("Activation was not confirmed by the backend. Check the plugin status before using it.");
         }
         applySnapshot(activated);
         setSelectedPluginId(result.manifest.id);
-        setNotice(`Installed and turned on ${result.manifest.id}. Its skills are ready to use.`);
+        setNotice(`${integrated ? "Integrated" : "Installed"} and turned on ${result.manifest.id}. Its skills are ready to use.`);
       });
       return;
     }
@@ -388,19 +397,22 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
       source: inspectedSource,
       revision: result.sourceRevision,
       expectedDigest: result.digest,
+      ...setupMode,
       ...installSelection,
-    }, result.manifest.id, result.digest, false);
+    }, result.manifest.id, result.digest, false, integrated);
   }
 
   function updateInspected() {
     if (!inspection || inspection.purpose.kind !== "update" || inspection.result.errors.length) return;
     const { result, source: inspectedSource, purpose } = inspection;
     if (result.manifest.id !== purpose.pluginId) return;
+    const installed = snapshot ? currentPlugin(snapshot, purpose.pluginId) : null;
+    const changedIntegration = inspection.integrated && installed?.digest.toLowerCase() !== result.digest.toLowerCase();
     mutateRegistry("extensions_update", {
       source: inspectedSource,
       revision: result.sourceRevision,
       expectedDigest: result.digest,
-    }, purpose.pluginId, result.digest);
+    }, purpose.pluginId, result.digest, changedIntegration ? false : undefined, inspection.integrated);
   }
 
   function enableInspected() {
@@ -498,7 +510,7 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
               id="extension-source-kind"
               aria-label="Extension source type"
               value={sourceKind}
-              onChange={(event) => { setSourceKind(event.target.value as typeof sourceKind); setInspection(null); }}
+              onChange={(event) => { setSourceKind(event.target.value as typeof sourceKind); setIntegrateLocal(true); setInspection(null); }}
               className="mb-2 w-full rounded-control border border-[var(--glass-border-hi)] bg-[var(--bg-raised)] px-2.5 py-2 text-ui text-[var(--text-primary)]"
             >
               <option value="github">GitHub</option>
@@ -509,13 +521,26 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
             <input
               id="extension-source"
               aria-label="Extension source"
-              value={source}
+              value={sourceKind === "directory" ? copyableWorkspacePath(source) : source}
               onChange={(event) => updateSource(event.target.value)}
               placeholder={sourceKind === "directory" ? "C:\\path\\to\\extension" : "https://github.com/owner/repository"}
               className="w-full rounded-control border border-[var(--glass-border-hi)] bg-[var(--bg-raised)] px-2.5 py-2 text-ui text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               autoComplete="off"
               spellCheck={false}
             />
+            {sourceKind === "directory" && (
+              <fieldset className="mb-3 space-y-2 text-meta text-[var(--text-secondary)]">
+                <legend className="mb-1 font-semibold">Setup method</legend>
+                <label className="flex cursor-pointer items-start gap-2 rounded-control border border-[var(--glass-border)] p-2">
+                  <input type="radio" name="extension-setup-method" aria-label="Integrate existing installation" checked={integrateLocal} onChange={() => { setIntegrateLocal(true); setInspection(null); }} />
+                  <span><strong>Integrate existing installation</strong><span className="mt-1 block text-[var(--text-muted)]">Use the existing folder directly. No duplicate files or dependency installation. External changes require review.</span></span>
+                </label>
+                <label className="flex cursor-pointer items-start gap-2 rounded-control border border-[var(--glass-border)] p-2">
+                  <input type="radio" name="extension-setup-method" aria-label="Install a managed copy" checked={!integrateLocal} onChange={() => { setIntegrateLocal(false); setInspection(null); }} />
+                  <span><strong>Install a managed copy</strong><span className="mt-1 block text-[var(--text-muted)]">Copy the package and its existing dependencies into Code Dweller's managed storage.</span></span>
+                </label>
+              </fieldset>
+            )}
             <div className="flex flex-wrap gap-2">
               <ActionButton aria-label="Inspect source" disabled={!source.trim() || busyAction !== null} onClick={() => inspectSource(source, { kind: "install" })} tone="accent">
                 <ShieldCheck size={13} /> {busyAction === "inspect" ? "Checking plugin…" : "Check plugin"}
@@ -549,8 +574,8 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
                 >
                   <span className="flex items-center justify-between gap-2">
                     <span className="truncate text-ui font-semibold">{id}</span>
-                    <span className={`shrink-0 rounded-control px-2 py-0.5 text-micro font-semibold ${record.enabled ? "bg-[var(--status-green)]/12 text-[var(--status-green)]" : "bg-[var(--glass-bg-hover)] text-[var(--text-muted)]"}`}>
-                      {record.enabled ? "On" : "Off"}
+                    <span className={`shrink-0 rounded-control px-2 py-0.5 text-micro font-semibold ${snapshot?.integrationIssues?.[id] ? "bg-[var(--status-amber)]/12 text-[var(--status-amber)]" : record.enabled ? "bg-[var(--status-green)]/12 text-[var(--status-green)]" : "bg-[var(--glass-bg-hover)] text-[var(--text-muted)]"}`}>
+                      {snapshot?.integrationIssues?.[id] ? "Needs review" : record.enabled ? "On" : "Off"}
                     </span>
                   </span>
                   <span className="mt-1 block truncate text-meta text-[var(--text-muted)]">v{record.manifest.version}</span>
@@ -565,7 +590,7 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
             <section className="mb-4 rounded-surface border border-[var(--accent-blue)]/35 bg-[var(--accent-blue)]/5 p-4" aria-label="Inspected extension" data-extension-inspection>
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="m-0 mb-2 text-meta font-semibold text-[var(--accent-blue)]">{candidateHasErrors ? "Needs attention" : candidatePurpose?.kind === "enable" ? "Ready to turn on" : "Ready to install"}</p>
+                  <p className="m-0 mb-2 text-meta font-semibold text-[var(--accent-blue)]">{candidateHasErrors ? "Needs attention" : candidatePurpose?.kind === "enable" ? "Ready to turn on" : candidatePurpose?.kind === "update" ? "Ready to review changes" : inspection.integrated ? "Ready to integrate" : "Ready to install"}</p>
                   <div className="flex items-center gap-2">
                     <ShieldCheck size={15} className="text-[var(--accent-blue)]" />
                     <h3 className="m-0 truncate text-subhead font-semibold">{candidate.manifest.id} <span className="text-[var(--text-muted)]">v{candidate.manifest.version}</span></h3>
@@ -576,20 +601,20 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
                   <div className="flex flex-wrap gap-2">
                     {!candidate.requiresAuthorization && (
                       <ActionButton aria-label="Install and enable inspected extension" disabled={busyAction !== null || candidateHasErrors || (candidate.skills.length > 0 && selectedSkillNames.length === 0)} onClick={() => installInspected(true)} tone="accent">
-                        <Check size={13} /> Install & Turn On
+                        <Check size={13} /> {inspection.integrated ? "Integrate & Turn On" : "Install & Turn On"}
                       </ActionButton>
                     )}
                     <ActionButton aria-label="Install inspected extension" disabled={busyAction !== null || candidateHasErrors || (candidate.skills.length > 0 && selectedSkillNames.length === 0)} onClick={() => installInspected(false)} tone={candidate.requiresAuthorization ? "accent" : "muted"}>
-                      <PackagePlus size={13} /> Install only (keep off)
+                      <PackagePlus size={13} /> {inspection.integrated ? "Integrate only (keep off)" : "Install only (keep off)"}
                     </ActionButton>
-                    <ActionButton aria-label="Copy inspected plugin AI setup request" onClick={() => void copyAiSetupRequest(inspection.source, sourceKindFor(inspection.source), candidate.manifest.id)}>
+                    <ActionButton aria-label="Copy inspected plugin AI setup request" onClick={() => void copyAiSetupRequest(inspection.source, sourceKindFor(inspection.source), candidate.manifest.id, false, inspection.integrated)}>
                       <Copy size={13} /> Configure with AI
                     </ActionButton>
                   </div>
                 )}
                 {candidatePurpose?.kind === "update" && canUpdate && (
                   <ActionButton aria-label={`Update ${candidatePurpose.pluginId} to inspected revision`} disabled={busyAction !== null} onClick={updateInspected} tone="accent">
-                    <RefreshCw size={13} /> Update to inspected revision
+                    <RefreshCw size={13} /> {inspection.integrated ? "Review and register current files" : "Update to inspected revision"}
                   </ActionButton>
                 )}
                 {canEnable && candidatePurpose?.kind === "enable" && (
@@ -599,11 +624,12 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
                 )}
               </div>
 
+              {inspection.integrated && <p className="mt-3 text-meta text-[var(--text-secondary)]">Uses the original local folder. Files will not be copied or removed. Changes to the reviewed package require a fresh review before use.</p>}
               <ContributionSummary skills={candidate.skills} commands={candidate.commands} agents={candidate.agents} hooks={candidate.hooks.length} servers={candidate.mcpServers.length} />
               {candidatePurpose?.kind === "install" && candidate.skills.length > 0 && (
                 <div className="mt-3 rounded-panel border border-[var(--glass-border)] bg-[var(--bg-raised)] p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h4 className="m-0 text-ui font-semibold">Choose which skills to install ({selectedSkillNames.length} of {candidate.skills.length})</h4>
+                    <h4 className="m-0 text-ui font-semibold">Choose which skills to {inspection.integrated ? "include" : "install"} ({selectedSkillNames.length} of {candidate.skills.length})</h4>
                     <div className="flex gap-2">
                       <ActionButton aria-label="Select all plugin skills" onClick={() => setSelectedSkillNames([...candidate.skills])}>All</ActionButton>
                       <ActionButton aria-label="Clear plugin skill selection" onClick={() => setSelectedSkillNames([])}>None</ActionButton>
@@ -631,8 +657,8 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
               </div>
               {candidatePurpose?.kind === "install" && !candidateHasErrors && <p className="m-0 mt-2 text-ui text-[var(--text-secondary)]">
                 {candidate.requiresAuthorization
-                  ? "This package includes tools requiring separate approval. Install it switched off, then review and enable its components."
-                  : "Install & Turn On makes its skills available immediately. Install only keeps it switched off until you choose Review & Enable."}
+                  ? `This package includes tools requiring separate approval. ${inspection.integrated ? "Integrate" : "Install"} it switched off, then review and enable its components.`
+                  : `${inspection.integrated ? "Integrate" : "Install"} & Turn On makes its skills available immediately. The keep-off option requires Review & Enable later.`}
               </p>}
               {candidate.requiresAuthorization && <InspectionLaunchers inspection={candidate} />}
 
@@ -643,7 +669,7 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
               <details className="mt-3 rounded-panel border border-[var(--glass-border)] bg-[var(--bg-raised)] p-3">
                 <summary className="cursor-pointer text-ui font-medium">Technical details</summary>
                 <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                  <InfoField label="Source" value={candidate.sourceUri} breakAll />
+                  <InfoField label="Source" value={copyableWorkspacePath(candidate.sourceUri)} breakAll />
                   <InfoField label="Source revision" value={candidate.sourceRevision || "Local directory"} breakAll />
                   <InfoField label="Package fingerprint (SHA-256)" value={candidate.digest} breakAll mono />
                 </div>
@@ -659,11 +685,13 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="m-0 break-all text-subhead font-semibold">{selectedPlugin.id}</h3>
-                    <span className={`rounded-control px-2 py-0.5 text-meta font-semibold ${selectedPlugin.record.enabled ? "bg-[var(--status-green)]/12 text-[var(--status-green)]" : "bg-[var(--glass-bg-hover)] text-[var(--text-muted)]"}`}>
-                      {selectedPlugin.record.enabled ? "On · ready to use" : "Off · not active"}
+                    <span className={`rounded-control px-2 py-0.5 text-meta font-semibold ${integrationIssue ? "bg-[var(--status-amber)]/12 text-[var(--status-amber)]" : selectedPlugin.record.enabled ? "bg-[var(--status-green)]/12 text-[var(--status-green)]" : "bg-[var(--glass-bg-hover)] text-[var(--text-muted)]"}`}>
+                      {integrationIssue ? "Needs review" : selectedPlugin.record.enabled ? "On · ready to use" : "Off · not active"}
                     </span>
                   </div>
                   <p className="m-0 mt-1 text-ui text-[var(--text-secondary)]">{selectedPlugin.record.manifest.description || "No description provided."}</p>
+                  {selectedPlugin.record.integrated && <p className="m-0 mt-2 text-meta text-[var(--text-muted)]">Integrated local folder: {copyableWorkspacePath(selectedPlugin.record.sourceUri)}. Original files are managed by you.</p>}
+                  {integrationIssue && <p className="m-0 mt-2 text-meta text-[var(--status-amber)]">{integrationIssue}</p>}
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {selectedPlugin.record.enabled ? (
@@ -671,11 +699,11 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
                       Disable
                     </ActionButton>
                   ) : (
-                    <ActionButton aria-label={`Review ${selectedPlugin.id} before enabling`} disabled={busyAction !== null} onClick={() => beginInspectPlugin(selectedPlugin.id, "enable")} tone="accent">
+                    <ActionButton aria-label={`Review ${selectedPlugin.id} before enabling`} disabled={busyAction !== null || Boolean(integrationIssue)} onClick={() => beginInspectPlugin(selectedPlugin.id, "enable")} tone="accent">
                       <ShieldCheck size={13} /> Review & Enable
                     </ActionButton>
                   )}
-                  <ActionButton aria-label={`Copy AI setup request for ${selectedPlugin.id}`} onClick={() => void copyAiSetupRequest(selectedPlugin.record.sourceUri, sourceKindFor(selectedPlugin.record.sourceUri), selectedPlugin.id, true)}>
+                  <ActionButton aria-label={`Copy AI setup request for ${selectedPlugin.id}`} onClick={() => void copyAiSetupRequest(selectedPlugin.record.sourceUri, sourceKindFor(selectedPlugin.record.sourceUri), selectedPlugin.id, true, selectedPlugin.record.integrated)}>
                     <Copy size={13} /> Configure with AI
                   </ActionButton>
                 </div>
@@ -685,19 +713,19 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
                 <summary className="cursor-pointer text-ui text-[var(--text-secondary)]">More actions</summary>
                 <div className="mt-3 flex flex-wrap gap-2">
                   <ActionButton aria-label={`Inspect update for ${selectedPlugin.id}`} disabled={busyAction !== null || !selectedPlugin.record.sourceUri} onClick={() => beginInspectPlugin(selectedPlugin.id, "update")}>
-                    <RefreshCw size={13} /> Check for update
+                    <RefreshCw size={13} /> {selectedPlugin.record.integrated ? "Review local changes" : "Check for update"}
                   </ActionButton>
                   <ActionButton aria-label={`Verify ${selectedPlugin.id}`} disabled={busyAction !== null} onClick={() => void runAction(`verify-${selectedPlugin.id}`, () => invoke<ExtensionVerification>("extensions_verify", { id: selectedPlugin.id }), (result) => setVerificationById((current) => ({ ...current, [selectedPlugin.id]: result })))}>
-                    <ShieldCheck size={13} /> Verify installation
+                    <ShieldCheck size={13} /> {selectedPlugin.record.integrated ? "Verify integration" : "Verify installation"}
                   </ActionButton>
                   {confirmUninstallId === selectedPlugin.id ? (
                     <>
-                      <ActionButton aria-label={`Confirm uninstall ${selectedPlugin.id}`} disabled={busyAction !== null} onClick={() => mutateRegistry("extensions_uninstall", { id: selectedPlugin.id }, selectedPlugin.id)} tone="danger">Confirm uninstall</ActionButton>
+                      <ActionButton aria-label={`Confirm uninstall ${selectedPlugin.id}`} disabled={busyAction !== null} onClick={() => mutateRegistry("extensions_uninstall", { id: selectedPlugin.id }, selectedPlugin.id)} tone="danger">{selectedPlugin.record.integrated ? "Confirm removal (keep files)" : "Confirm uninstall"}</ActionButton>
                       <ActionButton aria-label="Cancel uninstall" disabled={busyAction !== null} onClick={() => setConfirmUninstallId(null)}>Cancel</ActionButton>
                     </>
                   ) : (
                     <ActionButton aria-label={`Uninstall ${selectedPlugin.id}`} disabled={busyAction !== null} onClick={() => setConfirmUninstallId(selectedPlugin.id)} tone="danger">
-                      <Trash2 size={13} /> Uninstall
+                      <Trash2 size={13} /> {selectedPlugin.record.integrated ? "Remove integration" : "Uninstall"}
                     </ActionButton>
                   )}
                 </div>
@@ -705,7 +733,7 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
 
               {!selectedPlugin.record.enabled && (
                 <div className="mt-4 rounded-panel border border-[var(--accent-blue)]/35 bg-[var(--accent-blue)]/5 p-3 text-ui">
-                  <p className="m-0 font-semibold">This plugin is installed, but switched off.</p>
+                  <p className="m-0 font-semibold">This plugin is {selectedPlugin.record.integrated ? "integrated" : "installed"}, but switched off.</p>
                   <p className="m-0 mt-1 text-[var(--text-secondary)]">
                     Code Dweller installs plugins off by default. Its {selectedEntries.filter((entry) => entry.kind === "skill").length} skills will become available when you select Review & Enable above.
                   </p>
@@ -713,7 +741,7 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
               )}
               {selectedEntries.some((entry) => !entry.valid) && <p role="alert" className="mt-3 text-ui text-[var(--status-red)]">{selectedEntries.filter((entry) => !entry.valid).length} included capabilities need repair. Expand the list below for details.</p>}
               <div className="mt-4">
-                <h4 className="m-0 text-ui font-semibold">What you installed</h4>
+                <h4 className="m-0 text-ui font-semibold">{selectedPlugin.record.integrated ? "What you integrated" : "What you installed"}</h4>
                 <p className="m-0 mt-1 text-ui text-[var(--text-secondary)]">
                   {selectedEntries.filter((entry) => entry.kind === "skill").length} skills · {selectedEntries.filter((entry) => entry.kind === "command").length} commands
                   {selectedPlugin.record.enabled ? " · available in chat" : " · ready after you enable the plugin"}
@@ -748,7 +776,8 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void } = {}) {
                 <summary className="cursor-pointer text-ui font-medium">Technical details</summary>
                 <div className="mt-3 grid gap-2 sm:grid-cols-2">
                   <InfoField label="Version" value={selectedPlugin.record.manifest.version} />
-                  <InfoField label="Source" value={selectedPlugin.record.sourceUri} breakAll />
+                  <InfoField label="Setup method" value={selectedPlugin.record.integrated ? "Integrated local folder" : "Managed copy"} />
+                  <InfoField label="Source" value={copyableWorkspacePath(selectedPlugin.record.sourceUri)} breakAll />
                   <InfoField label="Source revision" value={selectedPlugin.record.sourceRevision || "Local source"} breakAll />
                   <InfoField label="Installed fingerprint (SHA-256)" value={selectedPlugin.record.digest} breakAll mono />
                 </div>

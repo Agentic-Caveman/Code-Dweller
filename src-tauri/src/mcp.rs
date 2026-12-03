@@ -46,7 +46,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub const MCP_TOOL_PREFIX: &str = "mcp__";
 const CONFIG_FILE: &str = "mcp_servers.json";
@@ -55,6 +55,9 @@ const MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MCP_IDLE_SCAN: Duration = Duration::from_secs(60);
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+// Bounded diagnostic retention only; never limits a server's stderr stream.
+const MCP_STDERR_TAIL_BYTES: usize = 16 * 1024;
+const MCP_EXIT_DIAGNOSTIC_GRACE: Duration = Duration::from_secs(1);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const STATE_EVENT: &str = "mcp-state-changed";
 const MAX_MCP_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -1383,6 +1386,7 @@ pub struct StdioConnection {
     child: tokio::sync::Mutex<tokio::process::Child>,
     stdin: tokio::sync::Mutex<tokio::process::ChildStdin>,
     pending: PendingMap,
+    terminal_error: tokio::sync::watch::Sender<Option<String>>,
     next_id: AtomicU64,
     active_tool_calls: AtomicUsize,
     tool_calls_drained: tokio::sync::Notify,
@@ -1423,16 +1427,17 @@ impl StdioConnection {
     ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.pending
-            .lock()
-            .map_err(|_| "mcp pending map poisoned".to_string())?
-            .insert(id, sender);
+        {
+            let mut pending = self.pending.lock().map_err(|_| "mcp pending map poisoned".to_string())?;
+            if let Some(reason) = self.terminal_error.borrow().clone() { return Err(reason); }
+            pending.insert(id, sender);
+        }
         let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if let Err(error) = self.write_line(&payload).await {
             if let Ok(mut pending) = self.pending.lock() {
                 pending.remove(&id);
             }
-            return Err(error);
+            return Err(self.write_failure_detail(error).await);
         }
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(result)) => result,
@@ -1450,14 +1455,32 @@ impl StdioConnection {
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        self.write_line(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
-            .await
+        if let Err(error) = self.write_line(&json!({ "jsonrpc": "2.0", "method": method, "params": params })).await {
+            return Err(self.write_failure_detail(error).await);
+        }
+        Ok(())
+    }
+
+    async fn write_failure_detail(&self, fallback: String) -> String {
+        // A fast-exiting process can break stdin before stdout EOF is
+        // observed. Prefer its actual exit diagnostic over a broken pipe.
+        let mut terminal = self.terminal_error.subscribe();
+        if let Ok(Ok(reason)) = tokio::time::timeout(MCP_EXIT_DIAGNOSTIC_GRACE * 2, terminal.wait_for(|value| value.is_some())).await {
+            return reason.clone().unwrap_or(fallback);
+        }
+        fallback
     }
 
     fn fail_all_pending(&self, reason: &str) {
         if let Ok(mut pending) = self.pending.lock() {
+            self.terminal_error.send_if_modified(|terminal| {
+                if terminal.is_some() { return false; }
+                *terminal = Some(reason.to_string());
+                true
+            });
+            let reason = self.terminal_error.borrow().clone().unwrap_or_else(|| reason.to_string());
             for (_, sender) in pending.drain() {
-                let _ = sender.send(Err(reason.to_string()));
+                let _ = sender.send(Err(reason.clone()));
             }
         }
     }
@@ -1681,7 +1704,13 @@ struct ServerRuntime {
     server_info: Option<String>,
     tools: Vec<McpToolInfo>,
     connection: Option<McpConnection>,
+    local_proof: Option<Arc<crate::extension_lifecycle::IntegratedMcpProof>>,
     usage: Arc<ServerUsage>,
+}
+
+fn take_runtime_connection(runtime: &mut ServerRuntime) -> Option<McpConnection> {
+    runtime.local_proof = None;
+    runtime.connection.take()
 }
 
 struct ServerUsage {
@@ -1780,10 +1809,7 @@ fn update_runtime(state: &McpState, id: &str, update: impl FnOnce(&mut ServerRun
 // Connect / handshake / disconnect
 // ---------------------------------------------------------------------------
 
-async fn open_stdio_connection(
-    app: &AppHandle,
-    config: &McpServerConfig,
-) -> Result<McpConnection, String> {
+fn launch_stdio_process(config: &McpServerConfig, local_root: Option<&Path>) -> Result<(Arc<StdioConnection>, tokio::process::ChildStdout, tokio::process::ChildStderr), String> {
     let search_path = effective_path();
     let (binary, inline_args) = split_mcp_command(&config.command);
     if binary.is_empty() {
@@ -1794,6 +1820,7 @@ async fn open_stdio_connection(
         report.note
     })?;
     let mut command = tokio::process::Command::new(&resolved);
+    if let Some(root) = local_root { command.current_dir(root); }
     command
         .args(&inline_args)
         .args(&config.args)
@@ -1801,7 +1828,7 @@ async fn open_stdio_connection(
         .envs(config.env.iter())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     crate::windows_spawn::mark_tokio_no_window(&mut command);
     let mut child = command
@@ -1815,32 +1842,74 @@ async fn open_stdio_connection(
         .stdout
         .take()
         .ok_or_else(|| "mcp child stdout unavailable".to_string())?;
+    let stderr = child.stderr.take().ok_or_else(|| "mcp child stderr unavailable".to_string())?;
     let connection = Arc::new(StdioConnection {
         child: tokio::sync::Mutex::new(child),
         stdin: tokio::sync::Mutex::new(stdin),
         pending: Mutex::new(HashMap::new()),
+        terminal_error: tokio::sync::watch::channel(None).0,
         next_id: AtomicU64::new(1),
         active_tool_calls: AtomicUsize::new(0),
         tool_calls_drained: tokio::sync::Notify::new(),
     });
+    Ok((connection, stdout, stderr))
+}
+
+async fn open_stdio_connection(app: &AppHandle, config: &McpServerConfig, local_root: Option<&Path>) -> Result<McpConnection, String> {
+    let (connection, stdout, stderr) = launch_stdio_process(config, local_root)?;
     spawn_stdio_reader(
         app.clone(),
         config.id.clone(),
         Arc::clone(&connection),
         stdout,
+        stderr,
+        config.clone(),
     );
     Ok(McpConnection::Stdio(connection))
 }
 
-fn spawn_stdio_reader(
-    app: AppHandle,
-    server_id: String,
-    connection: Arc<StdioConnection>,
+fn redact_stdio_diagnostic(raw: &[u8], config: &McpServerConfig) -> String {
+    let mut text: String = String::from_utf8_lossy(raw).chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    let (_, inline_args) = split_mcp_command(&config.command);
+    let mut secrets: Vec<&str> = config.env.values().map(String::as_str).filter(|value| !value.is_empty()).collect();
+    let mut redact_next = false;
+    for arg in inline_args.iter().chain(&config.args) {
+        if redact_next {
+            if !arg.is_empty() { secrets.push(arg); }
+            redact_next = false;
+        } else if crate::extension_lifecycle::sensitive_argument_name(arg) {
+            if let Some((_, value)) = arg.split_once('=') {
+                if !value.is_empty() { secrets.push(value); }
+            } else { redact_next = true; }
+        }
+    }
+    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    for secret in secrets { text = text.replace(secret, "[REDACTED]"); }
+    crate::secret_sanitizer::redact_detected(text.trim())
+}
+
+async fn read_stdio_messages(
+    connection: &Arc<StdioConnection>,
     stdout: tokio::process::ChildStdout,
-) {
-    tauri::async_runtime::spawn(async move {
-        let mut reader = BufReader::new(stdout);
-        loop {
+    mut stderr: tokio::process::ChildStderr,
+    config: &McpServerConfig,
+) -> String {
+    // Drain concurrently so a noisy child cannot block on a full stderr pipe.
+    let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer_tail = Arc::clone(&tail);
+    let mut stderr_task = tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        while let Ok(count) = stderr.read(&mut buffer).await {
+            if count == 0 { break; }
+            let mut tail = writer_tail.lock().unwrap_or_else(|error| error.into_inner());
+            let excess = tail.len().saturating_add(count).saturating_sub(MCP_STDERR_TAIL_BYTES);
+            if excess > 0 { tail.drain(..excess); }
+            tail.extend_from_slice(&buffer[..count]);
+        }
+    });
+    let mut reader = BufReader::new(stdout);
+    let mut reason = loop {
             match bounded_mcp_stdio_line(&mut reader).await {
                 Ok(Some(line)) => {
                     let trimmed = line.trim();
@@ -1874,12 +1943,38 @@ fn spawn_stdio_reader(
                     }
                     // Notifications are ignored in this slice.
                 }
-                Ok(None) | Err(_) => break,
+                Ok(None) => break "mcp server process exited or closed stdout".to_string(),
+                Err(error) => break error,
             }
+    };
+    {
+        let mut child = connection.child.lock().await;
+        match tokio::time::timeout(MCP_EXIT_DIAGNOSTIC_GRACE, child.wait()).await {
+            Ok(Ok(status)) => { reason.push_str(&format!(" ({status})")); }
+            _ => { let _ = child.start_kill(); }
         }
-        // Child exited or stdout closed: fail in-flight calls and mark the
-        // server disconnected so the UI reflects reality.
-        connection.fail_all_pending("mcp server process exited");
+    }
+    // Give the already-draining reader a chance to consume the final bytes.
+    // Descendants holding stderr open must not stall failure reporting.
+    if tokio::time::timeout(MCP_EXIT_DIAGNOSTIC_GRACE, &mut stderr_task).await.is_err() {
+        stderr_task.abort();
+    }
+    let detail = redact_stdio_diagnostic(&tail.lock().unwrap_or_else(|error| error.into_inner()), config);
+    if !detail.is_empty() { reason.push_str("; stderr: "); reason.push_str(&detail); }
+    connection.fail_all_pending(&reason);
+    reason
+}
+
+fn spawn_stdio_reader(
+    app: AppHandle,
+    server_id: String,
+    connection: Arc<StdioConnection>,
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+    config: McpServerConfig,
+) {
+    tauri::async_runtime::spawn(async move {
+        let reason = read_stdio_messages(&connection, stdout, stderr, &config).await;
         let state = app.state::<McpState>();
         let was_connected = {
             let mut servers = state.servers.lock().unwrap_or_else(|error| error.into_inner());
@@ -1887,7 +1982,8 @@ fn spawn_stdio_reader(
                 Some(runtime) if matches!(&runtime.connection,
                     Some(McpConnection::Stdio(active)) if Arc::ptr_eq(active, &connection)) => {
                     runtime.status = "error".to_string();
-                    runtime.error = Some("server process exited".to_string());
+                    runtime.error = Some(reason.clone());
+                    runtime.local_proof = None;
                     runtime.connection = None;
                     runtime.tools.clear();
                     true
@@ -1900,6 +1996,24 @@ fn spawn_stdio_reader(
             emit_state(&app);
         }
     });
+}
+
+#[cfg(test)]
+pub(crate) async fn probe_installed_stdio(config: &McpServerConfig) -> Result<(String, usize), String> {
+    probe_stdio_at(config, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn probe_stdio_at(config: &McpServerConfig, local_root: Option<&Path>) -> Result<(String, usize), String> {
+    let (connection, stdout, stderr) = launch_stdio_process(config, local_root)?;
+    let reader_connection = Arc::clone(&connection);
+    let reader_config = config.clone();
+    let reader = tokio::spawn(async move { read_stdio_messages(&reader_connection, stdout, stderr, &reader_config).await });
+    let transport = McpConnection::Stdio(connection);
+    let outcome = handshake_and_discover(&transport, config).await.map(|(info, tools)| (info, tools.len()));
+    transport.shutdown().await;
+    let _ = reader.await;
+    outcome
 }
 
 async fn handshake_and_discover(
@@ -1989,6 +2103,10 @@ async fn handshake_and_discover(
 /// Connect one server end-to-end: spawn/attach transport, handshake, discover
 /// tools, publish them into the registry cache, update state, emit the event.
 pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), String> {
+    connect_server_inner(app, server_id, false).await
+}
+
+async fn connect_server_inner(app: &AppHandle, server_id: &str, activating_plugin: bool) -> Result<(), String> {
     let state = app.state::<McpState>();
     // One handshake per server, even when several agent calls wake it together.
     let gate = {
@@ -1996,7 +2114,7 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
         gates.entry(server_id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
     };
     let _gate = gate.lock().await;
-    let config = {
+    let (config, prior_proof) = {
         let servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
         let runtime = servers
             .get(server_id)
@@ -2004,18 +2122,51 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
         if !runtime.config.enabled {
             return Err(format!("MCP server '{server_id}' is disabled"));
         }
-        if runtime.connection.is_some() {
+        (runtime.config.clone(), runtime.connection.as_ref().and(runtime.local_proof.clone()))
+    };
+    let local_proof = if config.owner_plugin_id.is_some() {
+        let paths = app.state::<CodeDwellerPaths>().inner().clone();
+        let checked_config = config.clone();
+        let checked_proof = prior_proof.clone();
+        let verified = tokio::task::spawn_blocking(move || crate::extension_lifecycle::verify_integrated_mcp_proof(&paths, &checked_config, activating_plugin, checked_proof))
+            .await.map_err(|error| format!("plugin verification task failed: {error}"))?;
+        match verified {
+            Ok(root) => root,
+            Err(error) => {
+            let retired = {
+                let mut servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
+                servers.get_mut(server_id).filter(|runtime| runtime.config == config).and_then(|runtime| {
+                    runtime.status = "error".into();
+                    runtime.error = Some(error.clone());
+                    runtime.tools.clear();
+                    remove_server_tools(server_id);
+                    take_runtime_connection(runtime)
+                })
+            };
+            if let Some(connection) = retired { connection.shutdown().await; }
+            let _ = save_catalog(app);
+            emit_state(app);
+            return Err(error);
+            }
+        }
+    } else { None };
+    let local_root = local_proof.as_ref().map(|proof| proof.root.as_path());
+    {
+        let mut servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = servers.get_mut(server_id).filter(|runtime| runtime.config == config && runtime.config.enabled)
+            .ok_or_else(|| format!("MCP server '{server_id}' changed while verifying"))?;
+        if runtime.connection.is_some() && !prior_proof.as_ref().is_some_and(|proof| proof.invalidated()) {
+            runtime.local_proof = local_proof.clone();
             return Ok(());
         }
-        runtime.config.clone()
-    };
+    }
     // Tear down any prior connection first (reconnect semantics).
     let previous = {
         let mut servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
         servers.get_mut(server_id).and_then(|runtime| {
             runtime.status = "connecting".to_string();
             runtime.error = None;
-            runtime.connection.take()
+            take_runtime_connection(runtime)
         })
     };
     if let Some(previous) = previous {
@@ -2025,7 +2176,7 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
 
     let connect = async {
         let connection = match config.transport.as_str() {
-            "stdio" => open_stdio_connection(app, &config).await?,
+            "stdio" => open_stdio_connection(app, &config, local_root).await?,
             "http" => {
                 if config.url.trim().is_empty() {
                     return Err("http transport requires a URL".to_string());
@@ -2042,7 +2193,10 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
             }
             other => return Err(format!("unknown transport '{other}'")),
         };
-        let (server_info, tools) = handshake_and_discover(&connection, &config).await?;
+        let (server_info, tools) = match handshake_and_discover(&connection, &config).await {
+            Ok(result) => result,
+            Err(error) => { connection.shutdown().await; return Err(error); }
+        };
         Ok::<(McpConnection, String, Vec<RegisteredTool>), String>((connection, server_info, tools))
     };
 
@@ -2080,6 +2234,7 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
                     runtime.server_info = Some(server_info);
                     runtime.tools = infos;
                     runtime.connection = connection.take();
+                    runtime.local_proof = local_proof.clone();
                     if let Ok(mut used) = runtime.usage.last_used.lock() { *used = Instant::now(); }
                     true
                 } else { false }
@@ -2098,6 +2253,7 @@ pub async fn connect_server(app: &AppHandle, server_id: &str) -> Result<(), Stri
             update_runtime(&state, server_id, |runtime| {
                 runtime.status = "error".to_string();
                 runtime.error = Some(error.clone());
+                runtime.local_proof = None;
                 runtime.connection = None;
             });
             emit_state(app);
@@ -2118,7 +2274,7 @@ pub async fn disconnect_server(app: &AppHandle, server_id: &str) {
         servers.get_mut(server_id).and_then(|runtime| {
             runtime.status = "disconnected".to_string();
             runtime.error = None;
-            runtime.connection.take()
+            take_runtime_connection(runtime)
         })
     };
     if let Some(connection) = connection {
@@ -2151,6 +2307,7 @@ pub fn startup(app: &AppHandle) {
                     server_info: None,
                     tools,
                     connection: None,
+                    local_proof: None,
                     usage: Arc::new(ServerUsage::default()),
                 },
             );
@@ -2175,7 +2332,7 @@ pub fn startup(app: &AppHandle) {
                     let idle = runtime.usage.active.load(Ordering::Acquire) == 0
                         && runtime.usage.last_used.lock().is_ok_and(|used| used.elapsed() >= MCP_IDLE_TIMEOUT);
                     if idle {
-                        if let Some(connection) = runtime.connection.take() {
+                        if let Some(connection) = take_runtime_connection(runtime) {
                             runtime.status = "idle".to_string();
                             retired.push(connection);
                         }
@@ -2196,7 +2353,7 @@ pub fn shutdown_all(app: &AppHandle) {
         let mut servers = state.servers.lock().unwrap_or_else(|e| e.into_inner());
         servers
             .values_mut()
-            .filter_map(|runtime| runtime.connection.take())
+            .filter_map(|runtime| take_runtime_connection(runtime))
             .collect()
     };
     tauri::async_runtime::block_on(async move {
@@ -2517,7 +2674,7 @@ pub(crate) async fn apply_server_config(
                     && (runtime.config.url != config.url || config.transport != "http"))
                     .then(|| runtime.config.clone());
                 runtime.config = config.clone();
-                (if changed { runtime.connection.take() } else { None }, changed, old_auth_config)
+                (if changed { take_runtime_connection(runtime) } else { None }, changed, old_auth_config)
             }
             None => {
                 servers.insert(
@@ -2529,6 +2686,7 @@ pub(crate) async fn apply_server_config(
                         server_info: None,
                         tools: Vec::new(),
                         connection: None,
+                        local_proof: None,
                         usage: Arc::new(ServerUsage::default()),
                     },
                 );
@@ -2642,7 +2800,7 @@ pub(crate) async fn set_owned_server_enabled(
     }
     persist_from_state(app)?;
     if enabled {
-        connect_server(app, id).await.map_err(mcp_err)?;
+        connect_server_inner(app, id, true).await.map_err(mcp_err)?;
     } else {
         disconnect_server(app, id).await;
         remove_server_tools(id);
@@ -2793,6 +2951,23 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn stdio_startup_failure_reports_redacted_stderr_and_exit_status() {
+        let config = McpServerConfig {
+            id: "failure-probe".into(), name: "Failure probe".into(), transport: "stdio".into(),
+            command: "powershell.exe".into(),
+            args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                "[Console]::Error.WriteLine(('Missing runtime dependency zod; token=' + $env:TEST_TOKEN)); exit 7".into()],
+            env: BTreeMap::from([("TEST_TOKEN".into(), "private-fixture-value".into())]),
+            url: String::new(), enabled: false, owner_plugin_id: None,
+        };
+        let error = probe_installed_stdio(&config).await.unwrap_err();
+        assert!(error.contains("Missing runtime dependency zod"), "{error}");
+        assert!(error.contains("7"), "{error}");
+        assert!(!error.contains("private-fixture-value"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn retiring_stdio_preserves_inflight_tool_until_its_lease_ends() {
         let mut child = tokio::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 20"])
@@ -2804,6 +2979,7 @@ mod tests {
             child: tokio::sync::Mutex::new(child),
             stdin: tokio::sync::Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
+            terminal_error: tokio::sync::watch::channel(None).0,
             next_id: AtomicU64::new(1),
             active_tool_calls: AtomicUsize::new(0),
             tool_calls_drained: tokio::sync::Notify::new(),

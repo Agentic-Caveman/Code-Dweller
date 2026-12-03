@@ -52,6 +52,8 @@ pub const MAX_PROGRESS_TOKENS: usize = 128;
 /// them; raising them is bounded by policy and recorded in evidence.
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+/// One readiness wait, not a deadline for the lifetime of the indexer.
+pub const INDEXING_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DOCUMENT_SYMBOLS_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WORKSPACE_SYMBOLS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const REFERENCES_TIMEOUT: Duration = Duration::from_secs(60);

@@ -72,19 +72,23 @@ export function PlacementMeasurements({ evidence }: { evidence: PlacementEvidenc
   const { calibration, attempt } = evidence;
   if (!calibration) return <p className={muted}>No compatible calibration measurements recorded for this attempt.</p>;
   const stock = calibration.rows[0];
+  const shapes = [...new Set(calibration.rows.flatMap(row => row.conditions?.shape ? [row.conditions.shape.join("/")] : []))];
+  const measuredShape = shapes.length === 1 && calibration.rows.every(row => row.conditions?.shape) ? shapes[0].split("/") : null;
   const change = (value: number, baseline: number) => {
     const percent = (value / baseline - 1) * 100;
     return `${percent >= 0 ? "+" : ""}${percent.toFixed(1)}%`;
   };
   return <div className="flex flex-col gap-2">
-    <p className={muted}>{calibration.expanded ? "Saved measured shortlist" : "Legacy partial calibration (not qualified for reuse)"} · {calibration.prompt_tokens.toLocaleString()} prompt / {calibration.generated_tokens.toLocaleString()} generated tokens · calibration {duration(calibration.calibration_seconds)}</p>
+    <p className={muted}>{calibration.expanded ? "Saved measured shortlist" : "Legacy partial calibration (not qualified for reuse)"} · {measuredShape ? `${Number(measuredShape[0]).toLocaleString()} prompt / ${Number(measuredShape[1]).toLocaleString()} generated tokens per sample` : "Sample workload varies or is not recorded"} · ranking workload {calibration.prompt_tokens.toLocaleString()} / {calibration.generated_tokens.toLocaleString()} · calibration {duration(calibration.calibration_seconds)}</p>
     <div className="overflow-x-auto">
       <table className="w-full text-left text-body text-[var(--text-primary)]">
-        <thead className="text-[var(--text-muted)]"><tr><th>GPU split</th><th>Prefill (t/s)</th><th>Decode (t/s)</th><th>Samples</th><th>Observed VRAM (MiB)</th><th>Host RAM required</th></tr></thead>
+        <thead className="text-[var(--text-muted)]"><tr><th>Context</th><th>GPU split</th><th>Pipeline</th><th>Prefill (t/s)</th><th>Decode (t/s)</th><th>Samples</th><th>Observed VRAM (MiB)</th><th>Host RAM required</th></tr></thead>
         <tbody>{calibration.rows.map((row, index) => {
-          const selected = (attempt?.selectionSource === "measured" || attempt?.selectionSource === "measured_ram") && split(attempt.selected) === split(row.split) && (attempt.selectedLoadMode ?? null) === (row.load_mode ?? null);
-          return <tr key={`${split(row.split)}:${row.load_mode ?? "requested"}`} className="border-t border-[var(--glass-border)]">
-            <td className="py-2">{split(row.split)}{row.load_mode ? ` · mmap ${row.load_mode === "mmap" ? "on" : "off"}` : ""}{index === 0 ? " · Measured reference" : ""}{selected ? " · Selected by fitter" : ""}</td>
+          const selected = (attempt?.selectionSource === "measured" || attempt?.selectionSource === "measured_ram") && row.qualified === true && row.context === attempt.context && typeof row.pipeline_parallelism === "boolean" && row.pipeline_parallelism === attempt.selectedPipeline && split(attempt.selected) === split(row.split) && (attempt.selectedLoadMode ?? null) === (row.load_mode ?? null);
+          return <tr key={`${row.context ?? "unknown"}:${split(row.split)}:${row.load_mode ?? "requested"}:${row.pipeline_parallelism}:${row.sample_pairs?.[0]?.id ?? index}`} className="border-t border-[var(--glass-border)]">
+            <td>{row.context?.toLocaleString() ?? "Not recorded"}</td>
+            <td className="py-2">{split(row.split)}{row.load_mode ? ` · mmap ${row.load_mode === "mmap" ? "on" : "off"}` : ""}{index === 0 ? " · First measured row" : ""}{selected ? " · Selected by fitter" : ""}</td>
+            <td>{row.pipeline_parallelism == null ? "Not recorded" : row.pipeline_parallelism ? "On" : "Off"}</td>
             <td>{row.prefill_tps.toFixed(2)} {index > 0 && stock && <span className="text-[var(--text-muted)]">({change(row.prefill_tps, stock.prefill_tps)})</span>}</td>
             <td>{row.decode_tps.toFixed(2)} {index > 0 && stock && <span className="text-[var(--text-muted)]">({change(row.decode_tps, stock.decode_tps)})</span>}</td>
             <td>{row.samples}</td>
@@ -124,7 +128,7 @@ export function OptimizationPanel() {
   const [evidenceId, setEvidenceId] = useState<string | null>(null);
   const visible = evidenceId === selectedId ? evidence : null;
   const adaptive = profile.gpuLayersMode === "adaptive";
-  const requestedPipeline = profile.pipelineParallelism == null ? "Auto" : profile.pipelineParallelism ? "Enabled" : "Disabled";
+  const requestedPipeline = profile.pipelineParallelism === null ? "Auto" : profile.pipelineParallelism ? "Enabled" : "Disabled";
 
   useEffect(() => {
     setEvidence(null);

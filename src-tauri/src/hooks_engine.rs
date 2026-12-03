@@ -28,7 +28,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::Read as _,
     path::{Component, Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
@@ -38,7 +37,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const MAX_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_INJECT_BYTES: usize = 8 * 1024;
-const MAX_HOOKS_JSON_BYTES: usize = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const MAX_TIMEOUT_MS: u64 = 60_000;
 /// A single hook may not fire more often than this per minute; sustained
@@ -198,27 +196,17 @@ const SHELL_PROGRAMS: &[&str] = &[
 ];
 
 pub(crate) fn parse_hooks_file(path: &Path) -> Result<Vec<HookDeclaration>, String> {
-    let file = fs::File::open(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    let length = file.metadata().map_err(|error| error.to_string())?.len();
-    if length as usize > MAX_HOOKS_JSON_BYTES {
-        return Err(format!("hooks file exceeds {MAX_HOOKS_JSON_BYTES} byte cap"));
-    }
-    let mut raw = Vec::with_capacity(length as usize);
-    file.take((MAX_HOOKS_JSON_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|error| error.to_string())?;
-    if raw.len() > MAX_HOOKS_JSON_BYTES {
-        return Err(format!("hooks file exceeds {MAX_HOOKS_JSON_BYTES} byte cap"));
-    }
-    let raw = String::from_utf8(raw).map_err(|error| format!("hooks file is not UTF-8: {error}"))?;
-    parse_hooks_json(&raw)
+    let value = crate::plugin_packages::read_package_json(path)?;
+    parse_hooks_value(value)
 }
 
-pub(crate) fn parse_hooks_json(raw: &str) -> Result<Vec<HookDeclaration>, String> {
-    if raw.len() > MAX_HOOKS_JSON_BYTES {
-        return Err(format!("hooks file exceeds {MAX_HOOKS_JSON_BYTES} byte cap"));
-    }
+#[cfg(test)]
+fn parse_hooks_json(raw: &str) -> Result<Vec<HookDeclaration>, String> {
     let value: Value = serde_json::from_str(raw).map_err(|error| format!("parse hooks JSON: {error}"))?;
+    parse_hooks_value(value)
+}
+
+fn parse_hooks_value(value: Value) -> Result<Vec<HookDeclaration>, String> {
     let object = value.as_object().ok_or("hooks file must be a JSON object")?;
     if let Some(field) = object.keys().find(|field| field.as_str() != "hooks") {
         return Err(format!("unsupported hooks file field {field:?}"));
@@ -355,7 +343,7 @@ pub(crate) fn load_enabled_hooks(paths: &CodeDwellerPaths) -> Vec<LoadedHook> {
     };
     let mut hooks = Vec::new();
     for (plugin_id, record) in &state.plugins {
-        if record.enabled {
+        if record.enabled && record.manifest.hooks.is_some() {
             if let Ok(verified) = verified_plugin_hooks(paths, &state, plugin_id, record) {
                 hooks.extend(verified);
             }
@@ -364,8 +352,8 @@ pub(crate) fn load_enabled_hooks(paths: &CodeDwellerPaths) -> Vec<LoadedHook> {
     hooks
 }
 
-/// Shared verification for executing and reviewing installed hooks. Never read
-/// declarations from a mutable source checkout when granting trust.
+/// Shared verification for executing and reviewing installed hooks. Local
+/// integrations must match their reviewed canonical directory and content.
 pub(crate) fn verified_plugin_hooks(
     paths: &CodeDwellerPaths,
     state: &crate::extension_registry::ExtensionState,
@@ -376,7 +364,7 @@ pub(crate) fn verified_plugin_hooks(
         .map_err(|error| format!("{error:?}"))?;
     let package = crate::plugin_packages::validate_package(&package_root)
         .map_err(|error| format!("{error:?}"))?;
-    if !package.errors.is_empty() || package.digest != record.digest
+    if !crate::extension_registry::package_matches_record(&package, &package_root, record)
         || package.manifest != record.manifest || package.manifest.id != plugin_id {
         return Err(format!("installed plugin {plugin_id} failed exact package integrity verification"));
     }
@@ -1047,10 +1035,11 @@ mod tests {
     }
 
     #[test]
-    fn hook_file_size_is_bounded_before_parsing() {
+    fn hook_file_parses_without_static_size_cap() {
         let path = std::env::temp_dir().join(format!("cd-hooks-large-{}.json", std::process::id()));
-        fs::write(&path, vec![b' '; MAX_HOOKS_JSON_BYTES + 1]).unwrap();
-        assert!(parse_hooks_file(&path).unwrap_err().contains("byte cap"));
+        let raw = format!("{}{}", " ".repeat(1024 * 1024 + 1), r#"{"hooks":[{"id":"a","event":"Stop","type":"notify"}]}"#);
+        fs::write(&path, raw).unwrap();
+        assert_eq!(parse_hooks_file(&path).unwrap().len(), 1);
         let _ = fs::remove_file(path);
     }
 
@@ -1119,7 +1108,7 @@ mod tests {
         let mut state = crate::extension_registry::ExtensionState::default();
         state.package_generations.insert("events-plugin".to_string(), package.digest.clone());
         state.plugins.insert("events-plugin".to_string(), crate::extension_registry::PluginRecord {
-            manifest: package.manifest, source_uri: "test".to_string(), source_revision: None,
+            manifest: package.manifest, source_uri: "test".to_string(), integrated: false, source_revision: None,
             digest: package.digest, enabled: true, diagnostics: vec![],
         });
         crate::extension_registry::save_state(&paths, &state).unwrap();
@@ -1155,7 +1144,7 @@ mod tests {
         state.plugins.insert("approval-check".to_string(), crate::extension_registry::PluginRecord {
             manifest: package.manifest,
             source_uri: "test".to_string(),
-            source_revision: None,
+            integrated: false, source_revision: None,
             digest: package.digest,
             enabled: true,
             diagnostics: vec![],
@@ -1195,7 +1184,7 @@ mod tests {
         state.plugins.insert("always-on-plugin".to_string(), crate::extension_registry::PluginRecord {
             manifest: package.manifest,
             source_uri: "test".to_string(),
-            source_revision: None,
+            integrated: false, source_revision: None,
             digest: package.digest,
             enabled: true,
             diagnostics: vec![],

@@ -128,6 +128,21 @@ describe("execution-event fan-out", () => {
       },
     });
     expect(useSessionRuntimeStore.getState().bySession["test-live-chat"].status).toBe("streaming");
+    for (const attempt of [1, 2]) {
+      nativeListener?.({ payload: { type: "providerPassRecovery", requestId: "test-model-request", result: "retrying", attempt, recoveryLimit: 4 } });
+      const runtime = useSessionRuntimeStore.getState().bySession["test-live-chat"];
+      expect(runtime.status).toBe("waiting_provider");
+      expect(runtime.providerRecovery).toEqual({ result: "retrying", attempt, limit: 4 });
+      expect(runtime.foregroundRequestId).toBe("test-model-request");
+    }
+    nativeListener?.({ payload: { type: "providerPassRecovery", requestId: "test-model-request", result: "recovered", attempt: 2, recoveryLimit: 4 } });
+    expect(useSessionRuntimeStore.getState().bySession["test-live-chat"].status).toBe("streaming");
+    expect(useSessionRuntimeStore.getState().bySession["test-live-chat"].providerRecovery?.result).toBe("recovered");
+    nativeListener?.({ payload: { type: "providerPassRecovery", requestId: "test-model-request", result: "retrying", attempt: 1, recoveryLimit: 4 } });
+    expect(useSessionRuntimeStore.getState().bySession["test-live-chat"].providerRecovery?.attempt).toBe(1);
+    nativeListener?.({ payload: { type: "providerPassRecovery", requestId: "test-model-request", result: "exhausted", attempt: 4, recoveryLimit: 4 } });
+    expect(useSessionRuntimeStore.getState().bySession["test-live-chat"].providerRecovery?.result).toBe("exhausted");
+    expect(useSessionRuntimeStore.getState().bySession["test-live-chat"].foregroundRequestId).toBe("test-model-request");
     stop();
     useSessionRuntimeStore.getState().resetSession("test-live-chat");
   });

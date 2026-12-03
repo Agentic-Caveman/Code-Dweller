@@ -44,7 +44,7 @@ const DEFAULT_FLASH_ATTENTION: bool = true;
 const DEFAULT_CACHE_TYPE: &str = "f16";
 const DEFAULT_BATCH_SIZE: u32 = 2048;
 const DEFAULT_UBATCH_SIZE: u32 = 512;
-const DEFAULT_MMAP: bool = true;
+const DEFAULT_MMAP: bool = false;
 const DEFAULT_GPU_LAYERS_MODE: &str = "manual";
 const DEFAULT_SPLIT_MODE: &str = "layer";
 const DEFAULT_MAIN_GPU: u32 = 0;
@@ -1205,7 +1205,7 @@ struct SidecarInner {
     recent_error_lines: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelProfile {
     #[serde(alias = "n_gpu_layers")]
@@ -1217,7 +1217,7 @@ pub struct ModelProfile {
     pub adaptive_ram_offload: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_ram_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "pipeline_parallelism")]
+    #[serde(default = "default_pipeline_parallelism", alias = "pipeline_parallelism")]
     pub pipeline_parallelism: Option<bool>,
     #[serde(alias = "tensor_split")]
     pub tensor_split: Option<Vec<f32>>,
@@ -1324,6 +1324,69 @@ pub struct ModelProfile {
     pub last_tool_probe_contract_version: Option<u32>,
     /// Which agent(s) this model serves: "caveman" (main chat), "subagent", or "both".
     pub role: Option<String>,
+}
+
+fn default_pipeline_parallelism() -> Option<bool> { Some(false) }
+
+impl Default for ModelProfile {
+    fn default() -> Self {
+        Self {
+            n_gpu_layers: Default::default(),
+            gpu_layers_mode: Default::default(),
+            adaptive_ram_offload: Default::default(),
+            adaptive_ram_mode: Default::default(),
+            pipeline_parallelism: default_pipeline_parallelism(),
+            tensor_split: Default::default(),
+            split_mode: Default::default(),
+            main_gpu: Default::default(),
+            ctx_size: Default::default(),
+            context_mode: Default::default(),
+            threads: Default::default(),
+            mmproj: Default::default(),
+            vision: Default::default(),
+            embedding_model_id: Default::default(),
+            embedding_mode: Default::default(),
+            flash_attention: Default::default(),
+            cache_type_k: Default::default(),
+            cache_type_v: Default::default(),
+            batch_size: Default::default(),
+            ubatch_size: Default::default(),
+            seed: Default::default(),
+            mmap: Some(DEFAULT_MMAP),
+            mlock: Default::default(),
+            parallel: Default::default(),
+            parallel_slots: Default::default(),
+            kv_mode: Default::default(),
+            context_per_slot: Default::default(),
+            fit: Default::default(),
+            fit_target: Default::default(),
+            cache_prompt: Default::default(),
+            cache_reuse: Default::default(),
+            cache_ram: Default::default(),
+            warmup: Default::default(),
+            perf: Default::default(),
+            spec_type: Default::default(),
+            spec_draft_n_max: Default::default(),
+            spec_draft_model: Default::default(),
+            spec_ngram_mod_n_match: Default::default(),
+            spec_ngram_mod_n_min: Default::default(),
+            spec_ngram_mod_n_max: Default::default(),
+            moe_cache_mib: Default::default(),
+            n_cpu_moe: Default::default(),
+            moe_cache_profile: Default::default(),
+            moe_cache_slots: Default::default(),
+            moe_cache_multi_gpu: Default::default(),
+            sched_async_cpu: Default::default(),
+            repair_load: Default::default(),
+            tool_transport: Default::default(),
+            tool_transport_policy: Default::default(),
+            last_tool_probe_at: Default::default(),
+            last_tool_probe_model_id: Default::default(),
+            last_tool_probe_runtime_build: Default::default(),
+            last_tool_probe_contract_version: Default::default(),
+            role: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1459,6 +1522,10 @@ pub struct RuntimePlacementReport {
     allocated_gpu_mib_lower_bound: BTreeMap<usize, f64>,
     #[serde(skip)]
     allocation_identity_conflict: bool,
+    #[serde(skip)]
+    pub(crate) projector_generation: u64,
+    #[serde(skip)]
+    pub(crate) vision_probe_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1576,6 +1643,7 @@ pub(crate) struct RuntimePlacementObserver {
     persistent_gpu_mib: BTreeMap<usize, f64>,
     h_nextn_gpu_mib: BTreeMap<usize, f64>,
     projector_compute_mib: BTreeMap<usize, f64>,
+    projector_pending: Option<BTreeMap<usize, f64>>,
     pending_compute_mib: BTreeMap<usize, f64>,
     compute_by_context: BTreeMap<String, BTreeMap<usize, f64>>,
 }
@@ -1641,6 +1709,9 @@ impl RuntimePlacementObserver {
             self.persistent_gpu_mib.clear();
             self.h_nextn_gpu_mib.clear();
             self.projector_compute_mib.clear();
+            self.projector_pending=None;
+            self.report.projector_generation=0;
+            self.report.vision_probe_size=None;
             self.pending_compute_mib.clear();
             self.compute_by_context.clear();
             self.report.allocated_gpu_mib_lower_bound.clear();
@@ -1654,10 +1725,32 @@ impl RuntimePlacementObserver {
             let pending = self.pending_compute_mib.entry(ordinal).or_default();
             *pending = pending.max(mib);
         }
+        if let Some((_,size))=line.split_once("cdw_projector_vision_size: ") {
+            self.report.vision_probe_size=size.trim().parse::<u32>().ok().filter(|n|*n>0);
+        }
+        if let Some((_,entry))=line.split_once("cdw_projector_allocation: ") {
+            match entry.trim() {
+                "begin"=>self.projector_pending=Some(BTreeMap::new()),
+                "complete"=>{
+                    if let Some(snapshot)=self.projector_pending.take(){
+                        self.projector_compute_mib=snapshot;
+                        self.report.projector_generation+=1;
+                        self.update_allocated_gpu_peak();
+                    }
+                }
+                row=>{
+                    if let Some((device,bytes))=row.split_once(" allocated bytes = ") {
+                        if let (Some(pending),Some(ordinal),Ok(bytes))=(&mut self.projector_pending,device.strip_prefix("CUDA").and_then(|n|n.parse::<usize>().ok()),bytes.parse::<u64>()) {
+                            pending.insert(ordinal,bytes as f64/1048576.0);
+                        }
+                    }
+                }
+            }
+        }
         // b12815 mtmd_context reports the real shared projector scheduler
         // after warmup. Repeated reports are not independent buffers.
         // Its aggregate model-size line has no device-attributed allocation.
-        if self.target_model_seen {
+        if self.target_model_seen && self.report.projector_generation==0 && self.projector_pending.is_none() {
             if let Some((ordinal, mib)) = native_gpu_buffer_lower_bound(line, "mtmd_context:", "compute buffer size") {
                 self.projector_compute_mib.insert(ordinal, mib);
                 self.update_allocated_gpu_peak();
@@ -3082,8 +3175,13 @@ async fn load_model_inner(
     spawn_sidecar_watcher(app.clone(), paths.clone(), pid, rx, sidecar.clone(), kind, placement_observer);
     // A spawned process may still be allocating its model and KV buffers.
     // Keep admission serialized until the actual allocation is observable.
-    let readiness = wait_for_ready(sidecar, pid, port, HEALTH_TIMEOUT_MS, placement.as_ref(), dedicated_free.as_ref(), placement_report.as_ref(), operation).await
-        .and_then(|_| commit_load_ready(operation));
+    let readiness = async {
+        wait_for_ready(sidecar, pid, port, HEALTH_TIMEOUT_MS, placement.as_ref(), dedicated_free.as_ref(), placement_report.as_ref(), operation).await?;
+        if let (Some(prepared),Some(free),Some(attempt))=(&placement,&dedicated_free,&placement_report) {
+            validate_adaptive_server_execution(sidecar,pid,port,prepared,free,attempt,operation).await?;
+        }
+        commit_load_ready(operation)
+    }.await;
     if let Err(error) = readiness {
         let (child, cancelled, owned_pid) = {
             let mut inner = sidecar.inner.lock().unwrap();
@@ -3190,6 +3288,9 @@ async fn load_model_inner(
         inner.health_ready = true;
         inner.context_max = resolved.ctx_size;
         inner.last_role = profile.role.clone();
+    }
+    if let Some(monitor) = app.try_state::<crate::server_monitor::ServerMonitorState>() {
+        monitor.ready(if matches!(kind, SidecarKind::Embedding) { "embedding" } else { &sidecar.server_id }, pid);
     }
     if let Some(report) = &placement_report { report.ready(); }
 
@@ -3778,7 +3879,12 @@ fn gpu_layers_arg(profile: &ModelProfile) -> Option<String> {
     }
 }
 
-fn split_mode_arg(profile: &ModelProfile) -> &str {
+pub(crate) fn split_mode_arg(profile: &ModelProfile) -> &str {
+    // Adaptive placement distributes whole layers; saved manual split settings
+    // remain available when the user exits Adaptive mode.
+    if profile.gpu_layers_mode.as_deref() == Some("adaptive") {
+        return "layer";
+    }
     match profile.split_mode.as_deref() {
         Some("none") => "none",
         Some("row") => "row",
@@ -4170,14 +4276,23 @@ fn spawn_sidecar_watcher(
     kind: SidecarKind,
     mut placement_observer: Option<crate::placement_management::Observer>,
 ) {
+    let monitor = app.try_state::<crate::server_monitor::ServerMonitorState>().map(|monitor| {
+        let model_id = sidecar.inner.lock().unwrap().model_id.clone();
+        monitor.start(if matches!(kind, SidecarKind::Embedding) { "embedding" } else { &sidecar.server_id }, &model_id, pid)
+    });
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
             if sidecar.inner.lock().unwrap().pid!=Some(pid) {break;}
             match event {
                 CommandEvent::Stdout(bytes) => {
                     let line = String::from_utf8_lossy(&bytes);
-                    if let Some(observer) = &mut placement_observer {
-                        for line in line.lines() { observer.line(line); }
+                    if let Some(monitor) = &monitor {
+                        for line in line.lines() { monitor.lock().unwrap().record("stdout", line); }
+                    }
+                    if sidecar.inner.lock().unwrap().loaded {
+                        if let Some(observer) = &mut placement_observer {
+                            for line in line.lines() { observer.line(line); }
+                        }
                     }
                     if !line.trim().is_empty() {
                         println!("[llama-server stdout] {}", line.trim());
@@ -4186,10 +4301,11 @@ fn spawn_sidecar_watcher(
                 CommandEvent::Stderr(bytes) => {
                     let text = String::from_utf8_lossy(&bytes);
                     for line in text.lines() {
+                        if let Some(monitor) = &monitor { monitor.lock().unwrap().record("stderr", line); }
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
-                            if let Some(observer) = &mut placement_observer {
-                                observer.line(trimmed);
+                            if sidecar.inner.lock().unwrap().loaded {
+                                if let Some(observer) = &mut placement_observer { observer.line(trimmed); }
                             }
                             println!("[llama-server stderr] {}", trimmed);
                             match kind {
@@ -4210,16 +4326,19 @@ fn spawn_sidecar_watcher(
                     }
                 }
                 CommandEvent::Error(error) => {
+                    if let Some(monitor) = &monitor { monitor.lock().unwrap().finish(&format!("Process event error: {error}")); }
                     handle_sidecar_exit(&app, &paths, pid, Some(error), None, &sidecar, kind);
                     break;
                 }
                 CommandEvent::Terminated(payload) => {
+                    if let Some(monitor) = &monitor { monitor.lock().unwrap().finish(&format!("Process exited: code={:?}, signal={:?}", payload.code, payload.signal)); }
                     handle_sidecar_exit(&app, &paths, pid, None, Some(payload), &sidecar, kind);
                     break;
                 }
                 _ => {}
             }
         }
+        if let Some(monitor) = &monitor { monitor.lock().unwrap().finish("Server output capture ended."); }
     });
 }
 
@@ -4801,6 +4920,107 @@ fn sidecar_exited_before_ready(sidecar: &LlamaSidecarState, pid: u32) -> Option<
     } else {
         inner.last_exit_message.clone()
     })
+}
+
+// Model-native dimensions, not a fixed image limit. A BMP avoids an image
+// codec dependency and uses the same server media input path as user requests.
+pub(crate) fn vision_probe_body(props:&serde_json::Value, size:Option<u32>)->Result<Option<serde_json::Value>,String>{
+    use base64::Engine;
+    use serde_json::json;
+    match props["modalities"]["vision"].as_bool() {
+        Some(false)=>return Ok(None),
+        Some(true)=>{},
+        None=>return Err("Server did not report vision capability".into()),
+    }
+    let size=size.filter(|n|*n>0).ok_or("Missing native vision probe geometry")?;
+    let marker=props["media_marker"].as_str().filter(|m|!m.is_empty()).ok_or("Missing server media marker")?;
+    let stride=size.checked_mul(3).and_then(|n|n.checked_add(3)).map(|n|n/4*4).ok_or("Vision probe row overflow")?;
+    let pixels=stride.checked_mul(size).ok_or("Vision probe image overflow")?;
+    let length=pixels.checked_add(54).ok_or("Vision probe BMP overflow")?;
+    let mut bmp=Vec::new();
+    bmp.try_reserve_exact(length as usize).map_err(|e|format!("Vision probe allocation: {e}"))?;
+    bmp.resize(length as usize,127);
+    bmp[..54].fill(0);
+    bmp[..2].copy_from_slice(b"BM");
+    for (offset,value) in [(2,length),(10,54),(14,40),(18,size),(22,size),(34,pixels)] {bmp[offset..offset+4].copy_from_slice(&value.to_le_bytes());}
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    Ok(Some(json!({"prompt":{"prompt_string":format!("Describe this image. {marker}"),"multimodal_data":[base64::engine::general_purpose::STANDARD.encode(bmp)]},"n_predict":1,"temperature":0,"seed":12345,"ignore_eos":true,"cache_prompt":false,"return_tokens":true,"id_slot":0})))
+}
+
+pub(crate) fn validate_vision_response(response:&serde_json::Value)->Result<(),String>{
+    if response["stop"].as_bool()!=Some(true) || response["truncated"].as_bool()!=Some(false)
+        || response["tokens_predicted"].as_u64()!=Some(1)
+        || !response["tokens_evaluated"].as_u64().is_some_and(|n|n>0)
+        || !response["tokens"].as_array().is_some_and(|a|a.len()==1 && a[0].as_i64().is_some_and(|n|n>=0)) {
+        return Err("Incomplete final-server image execution".into());
+    }
+    Ok(())
+}
+
+fn validate_validation_erase(response:&serde_json::Value)->Result<u64,String>{
+    if response["id_slot"].as_u64()!=Some(0) {return Err("Validation erase returned a different slot".into());}
+    response["n_erased"].as_u64().ok_or_else(||"Missing validation erase token count".into())
+}
+
+async fn validate_adaptive_server_execution(sidecar:&LlamaSidecarState,pid:u32,port:u16,
+    prepared:&crate::placement_management::Prepared,free:&BTreeMap<PciId,u64>,
+    attempt:&crate::placement_management::AttemptHandle,operation:Option<&LoadOperation>)->CommandResult<()> {
+    use serde_json::{Value,json};
+    let fail=CommandError::ModelLoadFailed;
+    let (args,observed)={let inner=sidecar.inner.lock().unwrap();(inner.last_args.clone(),inner.runtime_placement.report.clone())};
+    let candidate=prepared.selected_candidate(&args).ok_or_else(||fail("Missing selected adaptive candidate".into()))?;
+    let arg=|flag:&str|args.windows(2).rev().find(|p|p[0]==flag).map(|p|p[1].as_str());
+    let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|e|fail(e.to_string()))?;
+    let request=|path:&str,body:Option<Value>| {
+        let url=format!("http://127.0.0.1:{port}{path}");
+        let r=match body {Some(v)=>client.post(url).json(&v),None=>client.get(url)};
+        if let Some(key)=arg("--api-key"){r.bearer_auth(key)}else{r}
+    };
+    let run=|req:reqwest::RequestBuilder| async move {
+        let task=async {let response=req.send().await.map_err(|e|fail(e.to_string()))?.error_for_status().map_err(|e|fail(e.to_string()))?;response.json::<Value>().await.map_err(|e|fail(e.to_string()))};
+        tokio::pin!(task);
+        loop {
+            if sidecar.inner.lock().unwrap().load_cancel_requested || operation.is_some_and(LoadOperation::cancelled){return Err(fail(LOAD_CANCELLED_MESSAGE.into()));}
+            if let Some(e)=sidecar_exited_before_ready(sidecar,pid){return Err(fail(e));}
+            tokio::select! {v=&mut task=>return v,_=delay(Duration::from_millis(200))=>{}}
+        }
+    };
+    let phrase=run(request("/tokenize",Some(json!({"content":crate::placement_management::BENCHMARK_PHRASE,"add_special":false})))).await?;
+    let suffix=run(request("/tokenize",Some(json!({"content":crate::placement_management::BENCHMARK_SUFFIX,"add_special":false})))).await?;
+    let prompt=crate::placement_management::interactive_prompt_tokens(&phrase,&suffix).map_err(fail)?;
+    let response=run(request("/completion",Some(json!({"prompt":prompt,"n_predict":64,"temperature":0,"seed":12345,"ignore_eos":true,"cache_prompt":false,"return_tokens":true,"id_slot":0})))).await?;
+    let rates=crate::placement_management::validated_completion_rates(&response,[256,64]).map_err(fail)?;
+    // Erase before the next request can archive the synthetic text in RAM cache.
+    let erased_text=validate_validation_erase(&run(request("/slots/0?action=erase",Some(json!({})))).await?).map_err(fail)?;
+    let mut erased_image=None;
+    let mut image_size=None;
+    if arg("--mmproj").is_some() {
+        let props=run(request("/props",None)).await?;
+        if let Some(body)=vision_probe_body(&props,observed.vision_probe_size).map_err(fail)?{
+            let image=run(request("/completion",Some(body))).await?;
+            validate_vision_response(&image).map_err(fail)?;
+            erased_image=Some(validate_validation_erase(&run(request("/slots/0?action=erase",Some(json!({})))).await?).map_err(fail)?);
+            // Server log delivery is asynchronous. Wait for the completed
+            // allocation snapshot, not for an arbitrary inference deadline.
+            let deadline=Instant::now()+Duration::from_secs(5);
+            loop {
+                if sidecar.inner.lock().unwrap().runtime_placement.report.projector_generation>observed.projector_generation {break;}
+                if let Some(e)=sidecar_exited_before_ready(sidecar,pid){return Err(fail(e));}
+                if operation.is_some_and(LoadOperation::cancelled){return Err(fail(LOAD_CANCELLED_MESSAGE.into()));}
+                if Instant::now()>=deadline{return Err(fail("Missing final image allocation snapshot".into()));}
+                delay(Duration::from_millis(25)).await;
+            }
+            image_size=observed.vision_probe_size;
+        }
+    }
+    // Verify the slot is empty before exposing the model to sessions.
+    let remaining=validate_validation_erase(&run(request("/slots/0?action=erase",Some(json!({})))).await?).map_err(fail)?;
+    if remaining!=0 {return Err(fail("Synthetic validation prompt survived cleanup".into()));}
+    let after=sidecar.inner.lock().unwrap().runtime_placement.report.clone();
+    let bound=attempt.verify_actual_gpu_allocation(&after,prepared.allocation_pci(),&candidate,free,"final_execution").map_err(fail)?;
+    attempt.record_trial(&json!({"status":"final_server_execution","candidate":candidate,"shape":[256,64],"prefillTps":rates.0,"decodeTps":rates.1,"visionProbeSize":image_size,"validationCleanup":{"slot":0,"textErased":erased_text,"imageErased":erased_image,"remaining":remaining},"allocatedGpuMiBLowerBound":bound})).map_err(fail)?;
+    Ok(())
 }
 
 async fn wait_for_ready(
@@ -5865,9 +6085,7 @@ fn placement_profile_value(profile: &ModelProfile) -> Value {
     );
     value.insert("adaptiveRamOffload".to_string(), json!(profile.effective_adaptive_ram_mode() != "off"));
     value.insert("adaptiveRamMode".to_string(), json!(profile.effective_adaptive_ram_mode()));
-    if let Some(enabled) = profile.pipeline_parallelism {
-        value.insert("pipelineParallelism".into(), json!(enabled));
-    }
+    value.insert("pipelineParallelism".into(), json!(profile.pipeline_parallelism));
     value.insert("contextMode".to_string(), json!(profile.context_mode.as_deref().unwrap_or("custom")));
     value.insert("tensorSplit".to_string(), json!(profile.tensor_split));
     value.insert(
@@ -5876,7 +6094,7 @@ fn placement_profile_value(profile: &ModelProfile) -> Value {
     );
     value.insert(
         "mainGpu".to_string(),
-        json!(profile.main_gpu.unwrap_or(DEFAULT_MAIN_GPU)),
+        json!(if profile.gpu_layers_mode.as_deref() == Some("adaptive") { DEFAULT_MAIN_GPU } else { profile.main_gpu.unwrap_or(DEFAULT_MAIN_GPU) }),
     );
     value.insert(
         "ctxSize".to_string(),
@@ -6288,6 +6506,54 @@ fn error_message(error: &CommandError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projector_snapshot_includes_weights_and_compute_without_double_counting() {
+        let mut observer=RuntimePlacementObserver::default();
+        observer.target_model_seen=true;
+        observer.line("cdw_projector_vision_size: 1280");
+        observer.line("cdw_projector_allocation: begin");
+        observer.line("cdw_projector_allocation: CUDA0 allocated bytes = 639320064");
+        assert_eq!(observer.report.projector_generation,0);
+        observer.line("cdw_projector_allocation: complete");
+        let weight=639320064.0/1048576.0;
+        assert_eq!(observer.report.allocated_gpu_mib_lower_bound.get(&0),Some(&weight));
+        observer.line("mtmd_context: CUDA0 compute buffer size = 70.00 MiB");
+        observer.line("cdw_projector_allocation: begin");
+        observer.line("cdw_projector_allocation: CUDA0 allocated bytes = 744177664");
+        observer.line("cdw_projector_allocation: complete");
+        assert_eq!(observer.report.projector_generation,2);
+        assert_eq!(observer.report.vision_probe_size,Some(1280));
+        assert_eq!(observer.report.allocated_gpu_mib_lower_bound.get(&0),Some(&(weight+100.0)));
+    }
+
+    #[test]
+    fn validation_erase_requires_slot_identity_and_token_count() {
+        use serde_json::json;
+        assert_eq!(validate_validation_erase(&json!({"id_slot":0,"n_erased":1031})).unwrap(),1031);
+        assert_eq!(validate_validation_erase(&json!({"id_slot":0,"n_erased":0})).unwrap(),0);
+        for invalid in [json!({}),json!({"id_slot":1,"n_erased":1031}),json!({"id_slot":0}),json!({"id_slot":0,"n_erased":-1})] {
+            assert!(validate_validation_erase(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn final_image_probe_requires_native_geometry_and_completed_response() {
+        use base64::Engine;
+        let props=serde_json::json!({"modalities":{"vision":true},"media_marker":"<media>"});
+        assert!(vision_probe_body(&props,None).is_err());
+        let body=vision_probe_body(&props,Some(128)).unwrap().unwrap();
+        let bmp=base64::engine::general_purpose::STANDARD.decode(body["prompt"]["multimodal_data"][0].as_str().unwrap()).unwrap();
+        assert_eq!(&bmp[..2],b"BM");
+        assert_eq!(u32::from_le_bytes(bmp[18..22].try_into().unwrap()),128);
+        assert_eq!(u32::from_le_bytes(bmp[22..26].try_into().unwrap()),128);
+        assert!(body["prompt"]["prompt_string"].as_str().unwrap().contains("<media>"));
+        let mut result=serde_json::json!({"stop":true,"truncated":false,"tokens_predicted":1,"tokens_evaluated":1024,"tokens":[7]});
+        assert!(validate_vision_response(&result).is_ok());
+        result["tokens_predicted"]=serde_json::json!(0);
+        assert!(validate_vision_response(&result).is_err());
+        assert!(vision_probe_body(&serde_json::json!({"modalities":{"vision":false}}),None).unwrap().is_none());
+    }
+
     #[test]
     fn gpu_utilization_parser_distinguishes_idle_from_unavailable() {
         assert_eq!(parse_gpu_utilization_by_pci("00000000:01:00.0, 0\r\n00000000:11:00.0, 100\r\n").unwrap(),
@@ -7320,6 +7586,28 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_ignores_saved_manual_split_modes_without_mutating_profile() {
+        for mode in ["none", "row", "tensor", "layer"] {
+            let mut profile = ModelProfile {
+                gpu_layers_mode: Some("adaptive".into()),
+                split_mode: Some(mode.into()),
+                main_gpu: Some(1),
+                ..ModelProfile::default()
+            };
+            assert_eq!(split_mode_arg(&profile), "layer");
+            assert!(!matches!(split_mode_arg(&profile), "none" | "row"));
+            assert_eq!(profile.split_mode.as_deref(), Some(mode));
+            assert_eq!(profile.main_gpu, Some(1));
+            let mut canonical = profile.clone();
+            canonical.split_mode = Some("layer".into());
+            canonical.main_gpu = Some(0);
+            assert!(same_placement_profile(&profile, &canonical));
+            profile.gpu_layers_mode = Some("manual".into());
+            assert_eq!(split_mode_arg(&profile), mode);
+        }
+    }
+
+    #[test]
     fn auto_fit_ignores_inactive_manual_tensor_split() {
         // A split that is valid for this hardware is dropped rather than
         // passed: under auto-fit, placement is the fitter's to decide.
@@ -7330,6 +7618,23 @@ mod tests {
         // Inactive manual values must not prevent adaptive placement.
         assert_eq!(tensor_split_for_launch(Some(&[0.34, 0.33, 0.33]), RuntimeLane::CudaModern, 2, true).unwrap(), None);
         assert_eq!(tensor_split_for_launch(Some(&[1.0, f32::NAN]), RuntimeLane::CudaModern, 2, true).unwrap(), None);
+    }
+
+    #[test]
+    fn execution_defaults_off_and_explicit_auto_round_trips() {
+        let default=ModelProfile::default();
+        assert_eq!(load_mode_arg(&default),"none");
+        assert_eq!(default.pipeline_parallelism,Some(false));
+        let missing:ModelProfile=serde_json::from_value(json!({})).unwrap();
+        assert_eq!(load_mode_arg(&missing),"none");
+        assert_eq!(missing.pipeline_parallelism,Some(false));
+        let auto:ModelProfile=serde_json::from_value(json!({"pipelineParallelism":null,"mmap":true})).unwrap();
+        let round:ModelProfile=serde_json::from_value(serde_json::to_value(&auto).unwrap()).unwrap();
+        assert_eq!(round.pipeline_parallelism,None);
+        assert_eq!(load_mode_arg(&round),"mmap");
+        let mut args=vec![];
+        append_pipeline_arg(&mut args,default.pipeline_parallelism);
+        assert_eq!(args,vec!["--pipeline-parallelism","disabled"]);
     }
 
     #[test]

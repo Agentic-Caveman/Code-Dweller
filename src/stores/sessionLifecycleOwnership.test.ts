@@ -127,6 +127,7 @@ let created = 0;
 
 const {
   blankChatSessionState,
+  canRedriveInboxAfterStream,
   chatHistoryStoreForSessionId,
   createChatHistoryStore,
   findChatHistoryStore,
@@ -306,6 +307,15 @@ describe("stopped sessions stay stopped", () => {
     freshUserSendPreflights.length = 0;
     resetChatHistoryRegistryForTests();
     useSessionRuntimeStore.setState({ bySession: {} });
+  });
+
+  test("a cancelled stream cannot redrive the inbox item it just released", () => {
+    expect(canRedriveInboxAfterStream("cancelled", "abort")).toBe(false);
+    expect(canRedriveInboxAfterStream("done", "abort")).toBe(false);
+    expect(canRedriveInboxAfterStream("cancelled", null)).toBe(false);
+    expect(canRedriveInboxAfterStream("error", null)).toBe(false);
+    expect(canRedriveInboxAfterStream("streaming", null)).toBe(false);
+    expect(canRedriveInboxAfterStream("done", "stop")).toBe(true);
   });
 
   test("Stop blocks automatic successor scheduling until the user continues", async () => {

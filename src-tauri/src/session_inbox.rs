@@ -118,7 +118,7 @@ pub(crate) enum InputPriority {
     #[default]
     Normal,
     Now,
-    /// Explicit, parent-owned worker interrupt. Staged before cancellation
+    /// Explicit parent or operator worker interrupt. Staged before cancellation
     /// but not eligible for absorption by the worker turn being cancelled.
     /// Human Now always outranks it.
     AgentInterrupt,
@@ -487,7 +487,7 @@ pub(crate) fn lease_one_human_for_request(
             .unread()
             .into_iter()
             .find(|item| {
-                item.kind == InputKind::Human && match &item.state {
+                item.kind == InputKind::Human && item.priority != InputPriority::AgentInterrupt && match &item.state {
                     InputState::Pending => true,
                     InputState::QueuedToRequest { request_id: holder, .. } => holder == request_id,
                     InputState::Consumed { .. } | InputState::Undeliverable { .. } => false,
@@ -558,6 +558,9 @@ pub(crate) fn lease_human_item_for_request_matching_content(
             return Err(crate::commands::CommandError::InvalidInput(
                 "only Human inbox items can own a Human successor turn".to_string(),
             ));
+        }
+        if item.priority == InputPriority::AgentInterrupt {
+            return Ok(None);
         }
         if expected_content.is_some_and(|expected| expected != item.content) {
             // Leave it pending; the next successor attempt can read the edit.
@@ -1224,6 +1227,9 @@ pub fn session_claim_human_input_for_request(
     request_id: String,
     expected_content: Option<String>,
 ) -> CommandResult<bool> {
+    if !crate::sessions::renderer_successor_allowed(paths.inner(), &session_id)? {
+        return Ok(false);
+    }
     Ok(lease_human_item_for_request_matching_content(
         paths.inner(),
         &session_id,
@@ -1241,6 +1247,9 @@ pub fn session_claim_non_human_input_for_request(
     item_id: String,
     request_id: String,
 ) -> CommandResult<bool> {
+    if !crate::sessions::renderer_successor_allowed(paths.inner(), &session_id)? {
+        return Ok(false);
+    }
     Ok(lease_non_human_item_for_request(
         paths.inner(),
         &session_id,
@@ -1276,19 +1285,25 @@ pub fn session_redrive_pending_delivery(app: tauri::AppHandle, session_id: Strin
 /// the old stop-on-submit composer did — meant a person could not add a note
 /// to a running turn without killing it.
 #[tauri::command]
-pub fn session_interrupt_with_input(
+pub async fn session_interrupt_with_input(
     app: tauri::AppHandle,
     paths: tauri::State<'_, CodeDwellerPaths>,
     inference: tauri::State<'_, crate::inference::InferenceState>,
     session_id: String,
     item_id: String,
 ) -> CommandResult<bool> {
+    if crate::sessions::read_agent_run(paths.inner(), &session_id)?.is_some() {
+        return crate::agent_runs::interrupt_queued_worker_input(
+            &app, paths.inner(), &session_id, &item_id,
+        ).await;
+    }
     let promoted = promote_to_now(paths.inner(), &session_id, &item_id)?;
     if !promoted {
         // Already consumed between the click and this call: the turn took the
         // message on its own, which is the outcome the user wanted anyway.
         return Ok(false);
     }
+    crate::sessions::resume_execution_for_intent(paths.inner(), &session_id, false)?;
     crate::agent_runs::emit_delivery_trace(
         &app,
         paths.inner(),

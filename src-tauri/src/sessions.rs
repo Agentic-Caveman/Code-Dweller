@@ -2339,9 +2339,9 @@ pub(crate) fn mark_run_working(
 /// Atomically retire one delegated turn that a previous application process
 /// left in-flight.
 ///
-/// Restart recovery must not first mark the run Failed and then separately
+/// Restart recovery must not first mark the run Stopped and then separately
 /// repair its assistant shell/evidence: another crash between those writes
-/// would leave a permanently failed run whose message still claims to be
+/// would leave a paused run whose message still claims to be
 /// streaming, and the next boot would no longer select it for recovery. This
 /// helper commits the lifecycle, shell retirement, and surviving evidence in
 /// one session-file transaction.
@@ -2368,7 +2368,7 @@ pub(crate) fn commit_restart_interrupted_run_turn(
     let path = session_path(paths, session_id)?;
     let mut session = read_session_file(&path)?;
 
-    let (request_id, assistant_message_id, correction_round) = {
+    let (request_id, assistant_message_id) = {
         let run = session.run.as_ref().ok_or_else(|| {
             CommandError::SessionFailed(format!("not a delegated run: {session_id}"))
         })?;
@@ -2383,7 +2383,6 @@ pub(crate) fn commit_restart_interrupted_run_turn(
         (
             run.active_request_id.clone(),
             run.active_assistant_message_id.clone(),
-            run.correction_round,
         )
     };
 
@@ -2403,7 +2402,30 @@ pub(crate) fn commit_restart_interrupted_run_turn(
             // may continue to claim the previous process is streaming them.
             message.status = Some("stopped".to_string());
             message.stopped = Some(true);
+            if message.request_id.is_none() {
+                message.request_id = request_id.clone();
+            }
+            // Recover terminal receipts before classifying unfinished calls.
+            // No process from the previous application can still own this turn.
+            reconcile_logged_tool_calls(paths, session_id, std::slice::from_mut(message));
+            retire_stopped_tool_rows(std::slice::from_mut(message), &HashSet::new());
+            shell_has_surviving_output |= message.tool_timeline.as_ref().is_some_and(|timeline| !timeline.items.is_empty());
         }
+    }
+
+    // The notice is host-authored and never enters model-facing history.
+    // Append it before any recovered tool record so the handoff summary
+    // still prefers the actual recovered execution evidence when available.
+    let (notice_prefix, notice_summary) = if paused_provider_wait {
+        ("provider-wait-interrupted", "Provider wait interrupted by application restart; worker paused.")
+    } else {
+        ("run-restart-interrupted", "Application restart interrupted the current turn; worker paused.")
+    };
+    let notice_id = format!("{notice_prefix}:{}", request_id.as_deref().unwrap_or(session_id));
+    if !session.messages.iter().any(|message| message.id == notice_id) {
+        session.messages.push(PersistedMessage::host_recovered_record(
+            notice_id, notice_summary, fallback_message,
+        ));
     }
 
     if !shell_has_surviving_output {
@@ -2437,44 +2459,22 @@ pub(crate) fn commit_restart_interrupted_run_turn(
                         message
                     }
                 };
+                message.request_id = Some(request_id.to_string());
+                message.status = Some("stopped".to_string());
+                message.stopped = Some(true);
+                retire_stopped_tool_rows(std::slice::from_mut(&mut message), &HashSet::new());
                 quarantine_invalid_message_timelines(std::slice::from_mut(&mut message));
                 session.messages.push(message);
             }
-        } else if !paused_provider_wait {
-            let message_id = format!("run-failure:{session_id}:{correction_round}");
-            if !session.messages.iter().any(|message| message.id == message_id) {
-                session.messages.push(PersistedMessage::agent_turn(
-                    message_id,
-                    "assistant",
-                    fallback_message,
-                ));
-            }
         }
     }
-    if paused_provider_wait {
-        // Host-authored, not a fabricated worker completion. The notice is
-        // visible even when a partially streamed assistant shell survived.
-        // It never becomes model-facing history or grants a replay right.
-        let message_id = format!(
-            "provider-wait-interrupted:{}",
-            request_id.as_deref().unwrap_or(session_id)
-        );
-        if !session.messages.iter().any(|message| message.id == message_id) {
-            session.messages.push(PersistedMessage::host_recovered_record(
-                message_id,
-                "Provider wait interrupted by application restart; worker paused.",
-                fallback_message,
-            ));
-        }
-    }
-
     let now = Local::now().to_rfc3339();
     let run = session.run.as_mut().expect("delegated run validated above");
-    run.status = if paused_provider_wait { RunStatus::Stopped } else { RunStatus::Failed };
+    run.status = RunStatus::Stopped;
     run.active_request_id = None;
     run.active_assistant_message_id = None;
     run.last_activity_at = now.clone();
-    run.finished_at = if paused_provider_wait { None } else { Some(now.clone()) };
+    run.finished_at = None;
     session.updated_at = now;
     write_session_atomic(paths, &mut session)?;
     Ok(true)
@@ -2886,7 +2886,7 @@ impl AbandonReason {
         match self {
             Self::TakenOver => RunStatus::TakenOver,
             Self::Stopped => RunStatus::Stopped,
-            Self::InterruptedByRestart => RunStatus::Failed,
+            Self::InterruptedByRestart => RunStatus::Stopped,
         }
     }
 
@@ -3088,6 +3088,9 @@ pub(crate) fn commit_run_abandoned_turn(
             || message.tool_timeline.as_ref().is_some_and(|timeline| !timeline.items.is_empty()))) {
         existing.status = Some("stopped".to_string());
         existing.stopped = Some(true);
+        existing.request_id = Some(request_id.to_string());
+        reconcile_logged_tool_calls(paths, run_session_id, std::slice::from_mut(existing));
+        retire_stopped_tool_rows(std::slice::from_mut(existing), &HashSet::new());
         write_session_atomic(paths, &mut session)?;
         return Ok(true);
     }
@@ -3107,6 +3110,10 @@ pub(crate) fn commit_run_abandoned_turn(
             message
         }
     };
+    message.request_id = Some(request_id.to_string());
+    message.status = Some("stopped".to_string());
+    message.stopped = Some(true);
+    retire_stopped_tool_rows(std::slice::from_mut(&mut message), &HashSet::new());
     quarantine_invalid_message_timelines(std::slice::from_mut(&mut message));
     session.messages.push(message);
     session.updated_at = Local::now().to_rfc3339();
@@ -3542,14 +3549,23 @@ pub(crate) fn mutate_pending_human_input(
         .map_err(|error| CommandError::SessionFailed(format!("lock queued input edit: {error}")))?;
     let path = session_path(paths, session_id)?;
     let mut session = read_session_file(&path)?;
+    let delegated = session.run.as_ref().is_some_and(|run| !run.status.is_terminal());
     let inbox = session.inbox.as_mut().ok_or_else(|| {
         CommandError::InvalidInput("The queued message is no longer pending.".to_string())
     })?;
     let item = inbox.items.iter().find(|item| item.item_id == item_id).ok_or_else(|| {
         CommandError::InvalidInput("The queued message is no longer available.".to_string())
     })?;
-    if item.kind != crate::session_inbox::InputKind::Human
+    // Explicit operator retraction of a visible worker guidance message is
+    // allowed. Its author cannot be rewritten: edits return the text to the
+    // Human composer and a subsequent send creates a new Human message.
+    let retractable_guidance = delegated
+        && item.kind == crate::session_inbox::InputKind::Agent
+        && item.report_ids.is_empty()
+        && content.is_none();
+    if (item.kind != crate::session_inbox::InputKind::Human && !retractable_guidance)
         || item.message_id.as_deref() != Some(message_id)
+        || item.recipient.session_id != session_id
     {
         return Err(CommandError::InvalidInput("Queued message identity mismatch.".to_string()));
     }
@@ -3557,6 +3573,13 @@ pub(crate) fn mutate_pending_human_input(
         return Err(CommandError::InvalidInput(
             "This message is already being delivered; it can no longer be edited or removed."
                 .to_string(),
+        ));
+    }
+    if item.priority == crate::session_inbox::InputPriority::AgentInterrupt
+        || item.paused_resume.is_some()
+    {
+        return Err(CommandError::InvalidInput(
+            "This message already authorizes a worker interrupt or resume; wait for delivery before changing it.".to_string(),
         ));
     }
     if item.content != expected_content {
@@ -3593,6 +3616,57 @@ pub(crate) fn mutate_pending_human_input(
     session.updated_at = Local::now().to_rfc3339();
     write_session_atomic(paths, &mut session)?;
     Ok((session.revision, session.messages))
+}
+
+/// Stage an existing operator-selected worker message, without creating a
+/// duplicate transcript entry or changing its sender. The worker's current
+/// request cannot lease a staged interrupt. The ordinary paused-resume
+/// transaction releases it only after the retiring request has drained.
+pub(crate) fn stage_queued_worker_interrupt(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+    item_id: &str,
+) -> CommandResult<Option<(String, RunStatus, bool)>> {
+    use crate::session_inbox::{InputKind, InputPriority, InputState, PausedResumeAuthorization};
+    let session_lock = session_write_lock(session_id)?;
+    let _guard = session_lock.lock().map_err(|error|
+        CommandError::SessionFailed(format!("lock queued worker interrupt: {error}")))?;
+    let mut session = read_session_file(&session_path(paths, session_id)?)?;
+    let run = session.run.as_ref().ok_or_else(||
+        CommandError::InvalidInput("Queued worker interrupt requires a delegated run.".into()))?;
+    if run.status.is_terminal() || run.capability_transition.as_ref().is_some_and(|t| t.state.is_pending()) {
+        return Err(CommandError::SubAgentFailed("This worker cannot be interrupted or resumed in its current state.".into()));
+    }
+    if session.execution_hold.as_ref().is_some_and(|hold| hold.kind != SessionExecutionHoldKind::UserStopped) {
+        return Err(CommandError::SubAgentFailed("Worker has a terminal provider hold. Resolve the provider failure before resuming.".into()));
+    }
+    let status = run.status;
+    let Some(item) = session.inbox.as_mut().and_then(|inbox|
+        inbox.items.iter_mut().find(|item| item.item_id == item_id && item.state.is_unread())) else {
+        return Ok(None);
+    };
+    let message_id = item.message_id.clone().ok_or_else(||
+        CommandError::InvalidInput("Only visible queued messages can interrupt a worker.".into()))?;
+    if !matches!(item.kind, InputKind::Human | InputKind::Agent)
+        || !item.report_ids.is_empty()
+        || item.recipient.session_id != session_id
+        || !session.messages.iter().any(|message| message.id == message_id && message.role == "user")
+    {
+        return Err(CommandError::InvalidInput("This queued input is not an interruptible worker message.".into()));
+    }
+    if !matches!(item.state, InputState::Pending) {
+        return Err(CommandError::InvalidInput("This message is already being delivered; wait for that request to retire.".into()));
+    }
+    let already_staged = item.priority == InputPriority::AgentInterrupt && item.paused_resume.is_some();
+    item.priority = InputPriority::AgentInterrupt;
+    if item.paused_resume.is_none() {
+        item.paused_resume = Some(PausedResumeAuthorization { correction: false });
+    }
+    // The explicit operator click may clear an explicit Stop, but never a
+    // provider hold or a pending capability transition.
+    session.execution_hold = None;
+    write_session_side_channel(paths, &mut session)?;
+    Ok(Some((message_id, status, already_staged)))
 }
 
 /// Commit one delegated-run input as one durable unit: the transcript turn and
@@ -5706,6 +5780,71 @@ pub(crate) fn bind_discard_result_revision(
     Ok(updated)
 }
 
+/// Recognize the backend's pre-inference failure record, including existing
+/// failed delegations. Missing workspace authority alone proves nothing.
+const INITIALIZATION_DISCARD_RECEIPT: &str = "Initialization failure discarded: no workspace, execution, or retained result was created. Nothing was accepted or integrated.";
+
+fn is_unassigned_initialization_failure(session: &SessionData, discarded: bool) -> bool {
+    let Some(run) = session.run.as_ref() else { return false; };
+    let Some(target) = run.target_binding.as_ref() else { return false; };
+    let Some(lease) = run.capability_lease.as_ref() else { return false; };
+    let expected_status = if discarded { RunStatus::Completed } else { RunStatus::Failed };
+    if run.status != expected_status || lease.revision != 1 || run.correction_round != 0
+        || run.active_request_id.is_some() || run.active_assistant_message_id.is_some()
+        || run.capability_transition.is_some() || run.review_result_revision.is_some()
+        || run.takeover_result_revision.is_some() || session.workspace_assignment.is_some()
+        || session.active_takeover_run_id.is_some() || session.execution_hold.is_some()
+        || session.workspace_root.as_deref() != Some(target.effective_workspace_root.as_str())
+        || session.token_count != 0 || session.context_size != 0
+        || session.messages.len() != if discarded { 2 } else { 1 }
+    {
+        return false;
+    }
+    if discarded {
+        let receipt = &session.messages[1];
+        if receipt.id != format!("run-init-discard:{}", session.session_id)
+            || receipt.content != INITIALIZATION_DISCARD_RECEIPT
+            || receipt.role != "assistant" || receipt.request_id.is_some()
+            || receipt.tool_timeline.is_some() || receipt.native_tool_transcript.is_some()
+            || !receipt.produced_artifact_paths.is_empty()
+        {
+            return false;
+        }
+    }
+    let message = &session.messages[0];
+    let isolation = message.id == format!("run-isolation:{}", session.session_id)
+        && (message.content.starts_with("Run failed: required_isolation_unavailable: ")
+            || message.content.starts_with("Run failed: worker workspace isolation failed"));
+    let assignment = message.id == format!("run-assignment:{}", session.session_id)
+        && message.content.starts_with("Run failed: its workspace assignment could not be recorded");
+    (isolation || assignment) && message.role == "assistant" && message.request_id.is_none()
+        && message.tool_timeline.is_none() && message.native_tool_transcript.is_none()
+        && message.produced_artifact_paths.is_empty()
+}
+
+pub(crate) fn is_unstarted_delegation_failure(paths: &CodeDwellerPaths, run_id: &str) -> CommandResult<bool> {
+    let session = read_session_file(&session_path(paths, run_id)?)?;
+    Ok(is_unassigned_initialization_failure(&session, false))
+}
+
+/// Read the durable host discard receipt, including existing records written
+/// before the workspace projection recognized this disposition. This is
+/// display evidence only; it does not authorize source or execution access.
+pub(crate) fn is_discarded_initialization_failure(paths: &CodeDwellerPaths, run_id: &str) -> CommandResult<bool> {
+    let session = read_session_file(&session_path(paths, run_id)?)?;
+    Ok(is_unassigned_initialization_failure(&session, true))
+}
+
+/// Caller holds the parent transaction lock and proves absence of retained
+/// workspace/result/execution state. Recheck ownership and the child state
+/// under its lock before committing the logical discard and audit message.
+pub(crate) fn discard_unstarted_delegation(paths: &CodeDwellerPaths, parent_session_id: &str, run_id: &str) -> CommandResult<AgentRun> {
+    let lock = session_write_lock(run_id)?;
+    let _guard = lock.lock().map_err(|error| CommandError::SessionFailed(format!("lock unstarted discard: {error}")))?;
+    set_run_status_locked(paths, run_id, RunStatus::Completed, Some(&[RunStatus::Failed]), None, Some(parent_session_id))?
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("run {run_id} is no longer an unassigned initialization failure")))
+}
+
 pub(crate) fn set_run_status(
     paths: &CodeDwellerPaths,
     session_id: &str,
@@ -5715,7 +5854,7 @@ pub(crate) fn set_run_status(
     let _guard = session_lock
         .lock()
         .map_err(|error| CommandError::SessionFailed(format!("lock run status: {error}")))?;
-    set_run_status_locked(paths, session_id, status, None, None)?.ok_or_else(|| {
+    set_run_status_locked(paths, session_id, status, None, None, None)?.ok_or_else(|| {
         CommandError::SessionFailed(format!(
             "run {session_id} is already final and cannot transition to {}",
             status.as_str()
@@ -5736,7 +5875,7 @@ pub(crate) fn transition_run_status(
     let _guard = session_lock
         .lock()
         .map_err(|error| CommandError::SessionFailed(format!("lock run transition: {error}")))?;
-    set_run_status_locked(paths, session_id, status, Some(expected), None)
+    set_run_status_locked(paths, session_id, status, Some(expected), None, None)
 }
 
 /// Resume a Paused run only when this exact unread inbox item carries explicit
@@ -5785,6 +5924,7 @@ pub(crate) fn transition_paused_resume(
         },
         Some(&[RunStatus::Stopped]),
         Some(message_id),
+        None,
     )
 }
 
@@ -5794,9 +5934,17 @@ fn set_run_status_locked(
     status: RunStatus,
     expected: Option<&[RunStatus]>,
     paused_resume_message_id: Option<&str>,
+    unstarted_discard_parent: Option<&str>,
 ) -> CommandResult<Option<AgentRun>> {
     let path = session_path(paths, session_id)?;
     let mut session = read_session_file(&path)?;
+    if let Some(parent) = unstarted_discard_parent {
+        if !is_unassigned_initialization_failure(&session, false)
+            || !session.run.as_ref().is_some_and(|run| run.parent_session_id == parent)
+        {
+            return Ok(None);
+        }
+    }
     let Some(run) = session.run.as_mut() else {
         return Err(CommandError::SessionFailed(format!(
             "not a delegated run: {session_id}"
@@ -5811,6 +5959,9 @@ fn set_run_status_locked(
         return Ok(None);
     }
     if let Some(message_id) = paused_resume_message_id {
+        if session.execution_hold.is_some() {
+            return Ok(None);
+        }
         let authorized = session.inbox.as_ref().is_some_and(|inbox| {
             inbox.items.iter().any(|item| {
                 item.message_id.as_deref() == Some(message_id)
@@ -5864,11 +6015,28 @@ fn set_run_status_locked(
     {
         if let Some(inbox) = session.inbox.as_mut() {
             for item in &mut inbox.items {
+                if paused_resume_message_id.is_some()
+                    && item.priority == crate::session_inbox::InputPriority::AgentInterrupt
+                    && item.state.is_unread()
+                    && item.paused_resume.is_some()
+                {
+                    item.priority = if item.kind == crate::session_inbox::InputKind::Human {
+                        crate::session_inbox::InputPriority::Now
+                    } else {
+                        crate::session_inbox::InputPriority::Normal
+                    };
+                }
                 item.paused_resume = None;
             }
         }
     }
     let updated = run.clone();
+    if unstarted_discard_parent.is_some() {
+        session.messages.push(PersistedMessage::agent_turn(
+            format!("run-init-discard:{session_id}"), "assistant",
+            INITIALIZATION_DISCARD_RECEIPT,
+        ));
+    }
     write_session_side_channel(paths, &mut session)?;
     Ok(Some(updated))
 }
@@ -6173,7 +6341,8 @@ pub(crate) fn commit_session_save(
                 !inbox.deleted_queued_message_ids.contains(&message.id)
             });
             for item in &inbox.items {
-                if item.kind != crate::session_inbox::InputKind::Human || !item.state.is_unread() {
+                if !item.state.is_unread() || !(item.kind == crate::session_inbox::InputKind::Human
+                    || (stored.run.is_some() && item.kind == crate::session_inbox::InputKind::Agent && item.report_ids.is_empty())) {
                     continue;
                 }
                 let Some(id) = item.message_id.as_deref() else { continue };
@@ -6420,9 +6589,17 @@ fn retire_stopped_tool_rows(
 ) -> bool {
     let mut changed = false;
     for message in messages {
-        if message.status.as_deref() != Some("stopped")
-            || message.role != "assistant"
-            || message.request_id.as_ref().is_none_or(|id| active_requests.contains(id))
+        // Older recovered worker records have their request identity in the
+        // validated timeline host rather than the message envelope. They
+        // represent abandoned turns even when their historical status is ready.
+        let abandoned = message.id.strip_prefix("run-abandoned:").is_some_and(|id|
+            message.tool_timeline.as_ref().is_some_and(|timeline|
+                timeline.host.request_id.as_deref() == Some(id)));
+        let request_id = message.request_id.as_ref().or_else(|| message.tool_timeline.as_ref()
+            .and_then(|timeline| timeline.host.request_id.as_ref()));
+        if !(message.status.as_deref() == Some("stopped") || abandoned)
+            || !(message.role == "assistant" || (message.role == "host" && abandoned))
+            || request_id.is_none_or(|id| active_requests.contains(id))
         {
             continue;
         }
@@ -6438,9 +6615,9 @@ fn retire_stopped_tool_rows(
                     let pending_permission = row.status == crate::tool_timeline::ToolCallStatus::PermissionRequired;
                     row.status = crate::tool_timeline::ToolCallStatus::Lost;
                     row.error = Some(if pending_permission {
-                        "Application closed while permission was pending; no decision was recorded and the tool was not authorized to continue."
+                        "Turn ended while permission was pending; no decision was recorded and the tool was not authorized to continue."
                     } else {
-                        "Application closed before the tool reported a terminal result; execution outcome unknown."
+                        "Turn ended before the tool reported a terminal result; execution outcome unknown."
                     }.to_string());
                     changed = true;
                 }
@@ -10297,7 +10474,18 @@ pub fn session_auto_resume_allowed(
     paths: State<'_, CodeDwellerPaths>,
     session_id: String,
 ) -> CommandResult<bool> {
-    Ok(session_execution_hold(paths.inner(), &session_id)?.is_none())
+    renderer_successor_allowed(paths.inner(), &session_id)
+}
+
+/// The ordinary chat renderer never owns delegated-worker scheduling, even
+/// when a worker pane is mounted. Worker messages and resume authorizations
+/// are driven by agent_runs, not by the Main successor loop.
+pub(crate) fn renderer_successor_allowed(paths: &CodeDwellerPaths, session_id: &str) -> CommandResult<bool> {
+    if crate::code_mode::is_incognito_session_id(session_id) {
+        return Ok(true);
+    }
+    let session = read_session_file(&session_path(paths, session_id)?)?;
+    Ok(session.run.is_none() && session.execution_hold.is_none())
 }
 
 #[tauri::command]
@@ -10315,7 +10503,7 @@ pub fn session_execution_resume(
 /// hold must remain intact until inference checks the *actual request* is
 /// user-initiated, foreground and on the Chat lane. /resume (and all automatic
 /// successors) must never acquire that authority.
-fn resume_execution_for_intent(
+pub(crate) fn resume_execution_for_intent(
     paths: &CodeDwellerPaths,
     session_id: &str,
     for_user_send: bool,
@@ -11678,6 +11866,125 @@ pub(crate) fn publish_worker_result_for_explicit_discard(
     Ok(Some(revision))
 }
 
+/// All authorized permanent-deletion branches converge here. Atomically
+/// retire the session into a cleanup tombstone BEFORE deleting its result
+/// evidence. Until that rename succeeds the original session and all result
+/// bytes remain available for the ordinary lifecycle checks and retry.
+fn retire_delegated_run_for_permanent_delete(
+    paths: &CodeDwellerPaths,
+    parent_session_id: &str,
+    run_session_id: &str,
+) -> CommandResult<()> {
+    // Releasing a private checkout no longer acknowledges unknown command
+    // effects. Keep the existing full-settlement boundary for permanent
+    // erasure of accepted result history; a released workspace is not proof
+    // that its historical fallout has been reviewed.
+    if let Some(meta) = crate::worker_workspace::load_meta(paths, run_session_id)
+        .map_err(CommandError::SessionFailed)?
+    {
+        if let Some(cleanup) = meta.cleanup.as_ref().filter(|cleanup| {
+            meta.state == crate::worker_workspace::WorkspaceState::Released
+                && cleanup.disposal_reason == Some(crate::worker_workspace::DisposalReason::AcceptedResult)
+        }) {
+            if let Some(revision) = cleanup.result_revision {
+                if !crate::worker_results::WorkerResultStore::accepted_result_cleanup_eligible(paths, run_session_id, revision)
+                    .map_err(|error| CommandError::SessionFailed(format!("verify accepted result history before permanent deletion: {error}")))?
+                {
+                    return Err(CommandError::SessionFailed(format!("accepted Worker Result {revision} for {run_session_id} has unsettled history; review its command fallout before permanently deleting it")));
+                }
+            }
+        }
+    }
+    crate::session_loops::retire_session_loops(paths, run_session_id)?;
+    crate::image_generation::remove_session_images(paths, run_session_id)?;
+    let root = crate::worker_results::run_deletion_tombstone_directory(paths, true)
+        .map_err(CommandError::SessionFailed)?.expect("created deletion directory");
+    let source = session_path(paths, run_session_id)?;
+    let tombstone = root.join(format!("{run_session_id}.json"));
+    let lock = session_write_lock(run_session_id)?;
+    {
+        let _guard = lock.lock().map_err(|error| CommandError::SessionFailed(format!("lock delegated run deletion: {error}")))?;
+        crate::worker_results::verify_run_deletion_tombstone(&paths.sessions, &source)
+            .map_err(CommandError::SessionFailed)?;
+        let session = read_session_file(&source)?;
+        if session.session_id != run_session_id || !session.run.as_ref().is_some_and(|run| {
+            run.parent_session_id == parent_session_id && run.active_request_id.is_none()
+        }) {
+            return Err(CommandError::SessionFailed(format!("delegated run {run_session_id} changed before permanent deletion")));
+        }
+        match fs::symlink_metadata(&tombstone) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(CommandError::SessionFailed(format!("deletion tombstone already exists for live run {run_session_id}"))),
+            Err(error) => return Err(CommandError::SessionFailed(format!("inspect deletion tombstone: {error}"))),
+        }
+        fs::rename(&source, &tombstone).map_err(|error| CommandError::SessionFailed(format!("retire delegated run {run_session_id} for permanent deletion: {error}")))?;
+        invalidate_run_parent_index(paths);
+    }
+    finish_delegated_run_deletion(paths, &root, &tombstone, Some(parent_session_id))
+}
+
+fn finish_delegated_run_deletion(
+    paths: &CodeDwellerPaths,
+    root: &Path,
+    tombstone: &Path,
+    parent_filter: Option<&str>,
+) -> CommandResult<()> {
+    crate::worker_results::verify_run_deletion_tombstone(root, tombstone)
+        .map_err(CommandError::SessionFailed)?;
+    let run_session_id = tombstone.file_stem().and_then(|name| name.to_str())
+        .ok_or_else(|| CommandError::SessionFailed("invalid delegated-run deletion tombstone name".into()))?;
+    let source = session_path(paths, run_session_id)?;
+    let session = read_session_file(tombstone)?;
+    let run = session.run.as_ref().ok_or_else(|| CommandError::SessionFailed("deletion tombstone is not a delegated run".into()))?;
+    if session.session_id != run_session_id || run.active_request_id.is_some() {
+        return Err(CommandError::SessionFailed(format!("invalid deletion tombstone identity for {run_session_id}")));
+    }
+    if parent_filter.is_some_and(|parent| parent != run.parent_session_id) {
+        return Ok(());
+    }
+    let lock = session_write_lock(run_session_id)?;
+    let _guard = lock.lock().map_err(|error| CommandError::SessionFailed(format!("lock delegated run deletion recovery: {error}")))?;
+    // A restored/recreated live session always wins over old deletion evidence.
+    match fs::symlink_metadata(&source) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(CommandError::SessionFailed(format!("live session {run_session_id} exists beside deletion tombstone"))),
+        Err(error) => return Err(CommandError::SessionFailed(format!("inspect live session before result deletion: {error}"))),
+    }
+    crate::worker_workspace::purge_released_worker_metadata_for_permanent_delete(paths, run_session_id)
+        .map_err(CommandError::SessionFailed)?;
+    crate::worker_results::purge_run_storage_for_permanent_delete(paths, run_session_id)
+        .map_err(CommandError::SessionFailed)?;
+    crate::run_evidence::remove_run_command_effect_state(paths, run_session_id)
+        .map_err(|error| CommandError::SessionFailed(format!("remove command-effect state for delegated run {run_session_id}: {error}")))?;
+    crate::turn_edits::remove_session_evidence(paths, run_session_id)
+        .map_err(|error| CommandError::SessionFailed(format!("remove turn edit evidence: {error}")))?;
+    fs::remove_file(tombstone).map_err(|error| CommandError::SessionFailed(format!("remove completed deletion tombstone: {error}")))?;
+    Ok(())
+}
+
+fn recover_delegated_run_deletions(paths: &CodeDwellerPaths, parent_filter: Option<&str>) -> CommandResult<()> {
+    let Some(root) = crate::worker_results::run_deletion_tombstone_directory(paths, false)
+        .map_err(CommandError::SessionFailed)? else { return Ok(()); };
+    let mut first_error = None;
+    for entry in fs::read_dir(&root).map_err(|error| CommandError::SessionFailed(format!("read delegated-run deletion tombstones: {error}")))? {
+        let entry = entry.map_err(|error| CommandError::SessionFailed(format!("read delegated-run deletion entry: {error}")))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == "json") {
+            if let Err(error) = finish_delegated_run_deletion(paths, &root, &path, parent_filter) {
+                eprintln!("[worker-results] delegated-run deletion deferred: {error:?}");
+                if first_error.is_none() { first_error = Some(error); }
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+pub(crate) fn recover_delegated_run_deletions_after_restart(paths: &CodeDwellerPaths) {
+    if let Err(error) = recover_delegated_run_deletions(paths, None) {
+        eprintln!("[worker-results] pending permanent deletion recovery deferred: {error:?}");
+    }
+}
+
 /// Permanently remove the delegated-run history owned by a parent that is
 /// itself being permanently deleted. Soft delete intentionally keeps these
 /// terminal records beside the trashed parent so restore can recover the full
@@ -11686,6 +11993,7 @@ fn permanently_delete_delegated_run_family(
     paths: &CodeDwellerPaths,
     parent_session_id: &str,
 ) -> CommandResult<()> {
+    recover_delegated_run_deletions(paths, Some(parent_session_id))?;
     let runs = agent_runs_for_parent(paths, parent_session_id)?;
     if let Some((run_session_id, _)) = runs.iter().find(|(_, run)| run.active_request_id.is_some()) {
         return Err(CommandError::SessionFailed(format!(
@@ -11741,11 +12049,6 @@ fn permanently_delete_delegated_run_family(
                 &run_session_id,
                 private_workspace,
             )?;
-            crate::worker_results::purge_run_storage_for_permanent_delete(
-                paths,
-                &run_session_id,
-            )
-            .map_err(CommandError::SessionFailed)?;
             if let Some(assignment) = durable_assignment.as_ref().filter(|assignment| {
                 assignment.placement
                     == crate::workspace_assignment::WorkspacePlacement::PrivateChild
@@ -11760,30 +12063,7 @@ fn permanently_delete_delegated_run_family(
                     ))
                 })?;
             }
-            crate::session_loops::retire_session_loops(paths, &run_session_id)?;
-            crate::image_generation::remove_session_images(paths, &run_session_id)?;
-            let run_path = session_path(paths, &run_session_id)?;
-            if run_path.is_file() {
-                fs::remove_file(&run_path).map_err(|error| {
-                    CommandError::SessionFailed(format!(
-                        "permanently delete recovered delegated run {run_session_id}: {error}"
-                    ))
-                })?;
-                invalidate_run_parent_index(paths);
-            }
-            crate::run_evidence::remove_run_command_effect_state(paths, &run_session_id)
-                .map_err(|error| {
-                    CommandError::SessionFailed(format!(
-                        "remove command-effect state for delegated run {run_session_id}: {error}"
-                    ))
-                })?;
-            crate::turn_edits::remove_session_evidence(paths, &run_session_id).map_err(
-                |error| {
-                    CommandError::SessionFailed(format!(
-                        "remove turn edit evidence: {error}"
-                    ))
-                },
-            )?;
+            retire_delegated_run_for_permanent_delete(paths, parent_session_id, &run_session_id)?;
             continue;
         }
 
@@ -11905,25 +12185,7 @@ fn permanently_delete_delegated_run_family(
                 crate::workspace_assignment::detach_shared_membership(paths, &run_session_id)
                     .map_err(CommandError::from)?;
             }
-            crate::session_loops::retire_session_loops(paths, &run_session_id)?;
-            crate::image_generation::remove_session_images(paths, &run_session_id)?;
-            let run_path = session_path(paths, &run_session_id)?;
-            if run_path.is_file() {
-                fs::remove_file(&run_path).map_err(|error| {
-                    CommandError::SessionFailed(format!(
-                        "permanently delete delegated run {run_session_id}: {error}"
-                    ))
-                })?;
-                invalidate_run_parent_index(paths);
-            }
-            crate::run_evidence::remove_run_command_effect_state(paths, &run_session_id)
-                .map_err(|error| {
-                    CommandError::SessionFailed(format!(
-                        "remove command-effect state for delegated run {run_session_id}: {error}"
-                    ))
-                })?;
-            crate::turn_edits::remove_session_evidence(paths, &run_session_id)
-                .map_err(|error| CommandError::SessionFailed(format!("remove turn edit evidence: {error}")))?;
+            retire_delegated_run_for_permanent_delete(paths, parent_session_id, &run_session_id)?;
             continue;
         }
 
@@ -11980,25 +12242,7 @@ fn permanently_delete_delegated_run_family(
                 )));
             }
         }
-        crate::session_loops::retire_session_loops(paths, &run_session_id)?;
-        crate::image_generation::remove_session_images(paths, &run_session_id)?;
-        let run_path = session_path(paths, &run_session_id)?;
-        if run_path.is_file() {
-            fs::remove_file(&run_path).map_err(|error| {
-                CommandError::SessionFailed(format!(
-                    "permanently delete delegated run {run_session_id}: {error}"
-                ))
-            })?;
-            invalidate_run_parent_index(paths);
-        }
-        crate::run_evidence::remove_run_command_effect_state(paths, &run_session_id)
-            .map_err(|error| {
-                CommandError::SessionFailed(format!(
-                    "remove command-effect state for delegated run {run_session_id}: {error}"
-                ))
-            })?;
-        crate::turn_edits::remove_session_evidence(paths, &run_session_id)
-            .map_err(|error| CommandError::SessionFailed(format!("remove turn edit evidence: {error}")))?;
+        retire_delegated_run_for_permanent_delete(paths, parent_session_id, &run_session_id)?;
     }
     Ok(())
 }
@@ -13003,6 +13247,9 @@ mod agent_run_session_tests {
         ensure_session(&paths, "sess-parent-permanent", "Parent").unwrap();
         let run = create_legacy_run_session_fixture(&paths, "sess-parent-permanent", "CODING", "Objective").unwrap();
         let run_id = run.session_id().to_string();
+        let pending = crate::worker_results::PendingArtifactStore::create(&paths, &run_id).unwrap();
+        let staged = pending.resolve_cave_relative("old-report.txt").unwrap();
+        fs::write(staged.pending_path(), b"old result").unwrap();
         crate::run_evidence::initialize_run_command_effect_state(&paths, &run_id).unwrap();
         set_run_status(&paths, &run_id, RunStatus::Stopped).unwrap();
         let parent_path = session_path(&paths, "sess-parent-permanent").unwrap();
@@ -13011,12 +13258,49 @@ mod agent_run_session_tests {
         permanently_delete_delegated_run_family(&paths, "sess-parent-permanent").unwrap();
 
         assert!(!session_path(&paths, &run_id).unwrap().exists());
+        assert!(!pending.pending_root().exists());
+        assert!(!paths.data_root.join("worker-results").join(".history").join(&run_id).exists());
         assert!(
             crate::run_evidence::cached_run_command_effects(&paths, &run_id)
                 .unwrap()
                 .is_none()
         );
         assert!(agent_runs_for_parent(&paths, "sess-parent-permanent").unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn permanent_run_deletion_recovery_keeps_live_records_and_finishes_interrupted_cleanup() {
+        let (root, paths) = test_paths("run-deletion-recovery");
+        let parent = "sess-parent-deletion-recovery";
+        ensure_session(&paths, parent, "Parent").unwrap();
+        let run = create_legacy_run_session_fixture(&paths, parent, "CODING", "Objective").unwrap();
+        let run_id = run.session_id().to_string();
+        set_run_status(&paths, &run_id, RunStatus::Stopped).unwrap();
+        let pending = crate::worker_results::PendingArtifactStore::create(&paths, &run_id).unwrap();
+        let output = pending.resolve_cave_relative("report.txt").unwrap();
+        fs::write(output.pending_path(), b"recoverable evidence").unwrap();
+        let tombstone_root = crate::worker_results::run_deletion_tombstone_directory(&paths, true).unwrap().unwrap();
+        let tombstone = tombstone_root.join(format!("{run_id}.json"));
+        let source = session_path(&paths, &run_id).unwrap();
+        let original = fs::read(&source).unwrap();
+        fs::copy(&source, &tombstone).unwrap();
+        assert!(recover_delegated_run_deletions(&paths, Some(parent)).is_err());
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(fs::read(output.pending_path()).unwrap(), b"recoverable evidence");
+        fs::remove_file(&tombstone).unwrap();
+        // The verified permanent-delete rename completed, but the process
+        // stopped before any result storage could be removed.
+        fs::rename(&source, &tombstone).unwrap();
+        recover_delegated_run_deletions(&paths, Some("sess-unrelated-parent")).unwrap();
+        assert!(tombstone.exists());
+        assert!(output.pending_path().exists());
+        recover_delegated_run_deletions_after_restart(&paths);
+        assert!(!source.exists());
+        assert!(!tombstone.exists());
+        assert!(!pending.pending_root().exists());
+        assert!(!paths.data_root.join("worker-results").join(".history").join(&run_id).exists());
+        recover_delegated_run_deletions(&paths, Some(parent)).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -13061,6 +13345,7 @@ mod agent_run_session_tests {
             paths
                 .data_root
                 .join("worker-results")
+                .join(".history")
                 .join(&run_id)
                 .is_dir(),
             "modern run fixture should own pending result storage"
@@ -13082,6 +13367,7 @@ mod agent_run_session_tests {
             !paths
                 .data_root
                 .join("worker-results")
+                .join(".history")
                 .join(&run_id)
                 .exists(),
             "recovery purge removes backend-owned pending/result storage"
@@ -13171,6 +13457,7 @@ mod agent_run_session_tests {
 
         assert!(!session_path(&paths, &run_id).unwrap().exists());
         assert!(session_path(&paths, parent).unwrap().is_file());
+        assert!(!paths.data_root.join("worker-results").join(".history").join(&run_id).exists());
         assert_eq!(
             fs::read(project.join("keep-shared.txt")).unwrap(),
             b"already in R\n",
@@ -13362,6 +13649,7 @@ mod agent_run_session_tests {
             !paths
                 .data_root
                 .join("worker-results")
+                .join(".history")
                 .join(&run_id)
                 .exists(),
             "stale pending/result storage is purged"

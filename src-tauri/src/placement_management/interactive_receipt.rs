@@ -138,6 +138,7 @@ fn retained_comparison_rate(
         if receipt.projector_retained.is_none()
             || screen.projector_retained.is_none()
             || receipt.projector_geometry != screen.projector_geometry
+            || !valid_projector_execution_geometry(receipt.projector_geometry.as_ref())
             || screen.projector_host_bytes.is_none()
             || receipt.projector_host_bytes.is_none()
             || receipt.projector_geometry.as_ref().and_then(|g| g.get("effectiveUbatch"))
@@ -440,7 +441,7 @@ mod interactive_receipt_tests {
     fn projector_must_be_the_same_retained_geometry() {
         let mut f = Fixture::new();
         let geometry = json!({"effectiveUbatch":256,"mixed":false,"noncausal":false,
-            "minImageTokens":64,"maxImageTokens":128});
+            "minImageTokens":64,"maxImageTokens":128,"visionSize":1280,"visionProbeTokens":1024});
         f.plan.args.extend(["--mmproj".into(), "projector.gguf".into()]);
         f.screen.projector_retained = Some(false); // first screen loaded it
         f.screen.projector_geometry = Some(geometry.clone());

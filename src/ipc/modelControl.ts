@@ -523,7 +523,7 @@ export function defaultModelProfile(): ModelProfile {
   return {
     nGpuLayers: 0,
     gpuLayersMode: "manual",
-    pipelineParallelism: null,
+    pipelineParallelism: false,
     tensorSplit: null,
     splitMode: "layer",
     mainGpu: 0,
@@ -533,7 +533,7 @@ export function defaultModelProfile(): ModelProfile {
     cacheTypeV: "f16",
     batchSize: 2048,
     ubatchSize: 512,
-    mmap: true,
+    mmap: false,
     mlock: false,
     parallel: 4,
     kvMode: "unified",

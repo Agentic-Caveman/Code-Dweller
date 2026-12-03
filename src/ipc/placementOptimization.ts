@@ -1,6 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export interface PlacementMeasurement {
+  context?: number;
+  pipeline_parallelism?: boolean | null;
+  qualified?: boolean;
+  conditions?: { shape: [number, number] };
+  sample_pairs?: { id: string; conditions?: { shape: [number, number] } }[];
   split: number[];
   prefill_tps: number;
   decode_tps: number;
@@ -37,6 +42,7 @@ export interface PlacementEvidence {
     }[];
     phases?: PlacementPhaseTiming[];
     selected: number[] | null;
+    selectedPipeline?: boolean | null;
     selectedLoadMode?: "none" | "mmap" | null;
     selectionSource: "measured" | "measured_ram" | "graph_heuristic" | "stock" | null;
     fitSeconds: number | null;

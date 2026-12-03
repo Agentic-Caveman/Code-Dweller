@@ -37,7 +37,7 @@ async fn run_frontier_fixture(fail_leaders: bool) -> (SearchSelection, Vec<Front
             devices: &DEVICES,
             contexts: adaptive_contexts(8192, true, 1_048_576, 1, &seeds),
             seeds: &seeds,
-            modes: vec!["none".into(), "mmap".into()],
+            mode: "none".into(),
             explicit_pipeline: Some(false),
             recommended: true,
             // Leave RAM recovery authorized in the failure case so staying
@@ -61,7 +61,7 @@ async fn run_frontier_fixture(fail_leaders: bool) -> (SearchSelection, Vec<Front
             async move {
                 let first = &family[0];
                 assert!(family.iter().all(|c| c.split == first.split
-                    && c.mmap == first.mmap && c.pipeline == Some(false)));
+                    && c.mmap == "none" && c.pipeline == Some(false)));
                 events.lock().unwrap().push(FrontierEvent::Screen {
                     split: first.split.clone(),
                     mode: first.mmap.clone(),
@@ -75,22 +75,21 @@ async fn run_frontier_fixture(fail_leaders: bool) -> (SearchSelection, Vec<Front
                     // Scripted elapsed seconds for just this short workload.
                     // Equal allocation floors leave no memory tradeoff. The
                     // 143360 candidate is strictly faster in each component
-                    // than 65536 and 133888 within the same mmap mode.
-                    let mode_factor = if first.mmap == "none" { 1.0 } else { 1.2 };
+                    // than 65536 and 133888 within the requested mode.
                     finalists.push(ScreenedCandidate {
                         candidate,
                         pipeline: false,
                         draft_pipeline: None,
                         batch: [512, 512],
                         shape: FRONTIER_SHORT,
-                        prefill_seconds: f64::from(FRONTIER_SHORT[0]) / 33.56 * mode_factor * slowdown,
-                        decode_seconds: f64::from(FRONTIER_SHORT[1]) / 58.55 * mode_factor * slowdown,
+                        prefill_seconds: f64::from(FRONTIER_SHORT[0]) / 33.56 * slowdown,
+                        decode_seconds: f64::from(FRONTIER_SHORT[1]) / 58.55 * slowdown,
                         gpu_bytes: FRONTIER_GPU_BYTES.to_vec(),
                         host_bytes: GIB,
                     });
                 };
                 if first.split == FRONTIER_HISTORY {
-                    assert!(family.iter().any(|c| c.context == FRONTIER_SMALL_CTX));
+                    assert!(family.iter().any(|c| c.context == 512));
                     // Return the exploratory proof first; the mock must not
                     // do the production ranking or prune it for the flow.
                     screen(FRONTIER_SMALL_CTX, 2.0);
@@ -120,9 +119,8 @@ async fn run_frontier_fixture(fail_leaders: bool) -> (SearchSelection, Vec<Front
                 }
                 let (prefill, decode) = match (candidate.split.as_slice(), candidate.context, candidate.mmap.as_str()) {
                     ([15, 10], FRONTIER_HEALTHY_CTX, "none") => (33.56, 58.55),
-                    ([15, 10], FRONTIER_HEALTHY_CTX, "mmap") => (28.0, 49.0),
-                    ([15, 10], FRONTIER_SMALL_CTX, "none" | "mmap") => (17.0, 29.0),
-                    ([16, 9], FRONTIER_BOUNDARY_CTX, "none" | "mmap") => (11.0, 19.0),
+                    ([15, 10], FRONTIER_SMALL_CTX, "none") => (17.0, 29.0),
+                    ([16, 9], FRONTIER_BOUNDARY_CTX, "none") => (11.0, 19.0),
                     _ => panic!("sustained launch for unscreened geometry: {candidate:?}"),
                 };
                 // Any variance-driven repeats return identical paired rates
@@ -154,16 +152,14 @@ fn assert_frontier_seed_screens_before_proof(events: &[FrontierEvent]) -> usize 
     }).collect::<Vec<_>>();
     screens.sort_unstable();
     assert_eq!(screens, vec![
-        (&FRONTIER_HISTORY[..], "mmap"),
         (&FRONTIER_HISTORY[..], "none"),
-        (&FRONTIER_BASELINE[..], "mmap"),
         (&FRONTIER_BASELINE[..], "none"),
     ], "events: {events:?}");
     first_proof
 }
 
 #[tokio::test]
-async fn cold_frontier_screens_both_seed_splits_before_measuring_only_mode_leaders() {
+async fn cold_frontier_screens_seed_splits_before_measuring_only_requested_mode_leader() {
     let (result, events) = run_frontier_fixture(false).await;
     let first_proof = assert_frontier_seed_screens_before_proof(&events);
     let mut first_modes = HashSet::new();
@@ -178,9 +174,9 @@ async fn cold_frontier_screens_both_seed_splits_before_measuring_only_mode_leade
             repeats += 1;
         }
     }
-    assert_eq!(first_modes, HashSet::from(["none", "mmap"]));
-    assert_eq!(result.rows.len(), 2);
-    assert_eq!(result.rows.iter().map(|r| r.sample_pairs.len()).sum::<usize>(), 2 + repeats);
+    assert_eq!(first_modes, HashSet::from(["none"]));
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows.iter().map(|r| r.sample_pairs.len()).sum::<usize>(), 1 + repeats);
     assert!(!result.reused);
     assert_eq!(result.row.split, FRONTIER_HISTORY);
     assert_eq!(result.row.context, FRONTIER_HEALTHY_CTX);
@@ -207,8 +203,8 @@ async fn cold_frontier_tries_screened_deferred_proof_after_leaders_fail_before_e
         }
         FrontierEvent::Screen { .. } => panic!("searched again before attempting a screened fallback: {events:?}"),
     }).collect::<Vec<_>>();
-    assert_eq!(failed_modes.len(), 2, "events: {events:?}");
-    assert_eq!(failed_modes.into_iter().collect::<HashSet<_>>(), HashSet::from(["none", "mmap"]));
+    assert_eq!(failed_modes.len(), 1, "events: {events:?}");
+    assert_eq!(failed_modes.into_iter().collect::<HashSet<_>>(), HashSet::from(["none"]));
     assert!(events.iter().all(|event| match event {
         FrontierEvent::Screen { split, .. } => split.iter().sum::<u32>() == 25,
         FrontierEvent::Sustained(c) => c.split.iter().sum::<u32>() == 25,
@@ -245,7 +241,7 @@ async fn check_standby(case: StandbyCase) {
     let result = run_candidate_flow(SearchInput {
         baseline: &FRONTIER_BASELINE, devices: &DEVICES,
         contexts: adaptive_contexts(8192, true, 1_048_576, 1, &seeds), seeds: &seeds,
-        modes: vec!["none".into()], explicit_pipeline: requested, recommended: true,
+        mode: "none".into(), explicit_pipeline: requested, recommended: true,
         policy: "off", slots: 1, workload: FRONTIER_SUSTAINED, prior: None, requested: false,
         initial_free: initial.clone(), initial_host: host, rejected: &[], recheck: &[],
     }, &report, &||false, || async {
@@ -255,8 +251,8 @@ async fn check_standby(case: StandbyCase) {
     }, || async {idle.clone()}, |family,history| async move {
         if family[0].split != FRONTIER_HISTORY { return Ok(DiscoveryOutcome { rejected: true, ..Default::default() }); }
         let screen = |ctx| {
-            let c = family.iter().find(|c| c.context == ctx && c.pipeline == requested).unwrap();
-            assert_eq!(history.contains(c), ctx == FRONTIER_HEALTHY_CTX);
+            let mut c = family[0].clone(); c.context=ctx; assert_eq!(c.pipeline,requested);
+            assert_eq!(history.contains(&c), ctx == FRONTIER_HEALTHY_CTX);
             let mut p = screened_fixture(c.clone());
             p.pipeline = auto;
             p.gpu_bytes = floor.to_vec();
@@ -289,7 +285,10 @@ async fn check_standby(case: StandbyCase) {
             let mut rate = single_rate(&c,&free,decode,format!("{tag}-{}",seq.get()),idle.clone());
             if small { rate.prefill_tps=250.; rate.sample_pairs[0].prefill_tps=250.; }
             rate.pipeline_parallelism=Some(auto && small);
-            rate.allocated_gpu_mib_lower_bound=floor.map(|n|n as f64/1048576.).to_vec();
+            // LiveBudget must represent a genuine measured allocation increase
+            // over the initial screen, not unrelated global VRAM consumption.
+            let native = if case == StandbyCase::LiveBudget && !small { observed } else { floor };
+            rate.allocated_gpu_mib_lower_bound=native.map(|n|n as f64/1048576.).to_vec();
             for (m,n) in rate.memory.iter_mut().zip(observed) {m.min_free_bytes=m.start_free_bytes-n;}
             if !small {measured.set(true);}
             Ok(TrialOutcome::Verified(rate))

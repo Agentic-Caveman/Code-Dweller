@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { checkDependencyUpdate, type DependencyUpdate } from "../ipc/deps";
 import { isTauri } from "@tauri-apps/api/core";
 import { useAppUpdateStore } from "../stores/appUpdateStore";
 
@@ -15,7 +16,36 @@ function checkForUpdatesWhenDue() {
   }
 }
 
-export function AppUpdateRuntime() {
+export function AppUpdateRuntime({ onOpenRuntime }: { onOpenRuntime?: () => void } = {}) {
+  const lastCheckAt = useAppUpdateStore((state) => state.lastCheckAt);
+  const notes = useAppUpdateStore((state) => state.notes);
+  const [runtimeUpdate, setRuntimeUpdate] = useState<DependencyUpdate | null>(null);
+  const [dismissedRuntime, setDismissedRuntime] = useState<string | null>(null);
+
+  // Reuse the runtime updater's hardware-aware comparison. This also checks
+  // on the first launch after an app upgrade, without installing anything.
+  useEffect(() => {
+    if (!isTauri() || lastCheckAt === null) return;
+    let disposed = false;
+    void checkDependencyUpdate("llama-runtime").then((result) => {
+      if (!disposed) setRuntimeUpdate(result);
+    }).catch(() => {
+      if (!disposed) setRuntimeUpdate(null);
+    });
+    return () => { disposed = true; };
+  }, [lastCheckAt]);
+  const runtimeKey = runtimeUpdate && [runtimeUpdate.status, runtimeUpdate.installedVersion, runtimeUpdate.availableVersion, runtimeUpdate.resolvedLane].join(":");
+  const recommendRuntime = Boolean(runtimeUpdate && (runtimeUpdate.status === "update-available" || runtimeUpdate.status === "lane-changed") && runtimeKey !== dismissedRuntime);
+  const runtimeRecommendation = recommendRuntime && (
+    <div data-runtime-update-recommendation className="mt-3 border-t border-[var(--glass-border)] pt-3">
+      <p className="m-0 text-ui font-semibold text-[var(--text-primary)]">llama.cpp runtime update recommended</p>
+      <p className="mt-1 text-ui text-[var(--text-secondary)]">Update your local runtime separately through Model Control Center &gt; Integrations &gt; Local Runtime &amp; Engines.</p>
+      <div className="mt-2 flex gap-2">
+        <button type="button" data-runtime-update-open onClick={() => { onOpenRuntime?.(); setDismissedRuntime(runtimeKey); }} className="rounded-panel border border-[var(--glass-border-hi)] px-3 py-1.5 text-ui font-semibold text-[var(--text-primary)]">Open runtime updater</button>
+        <button type="button" onClick={() => setDismissedRuntime(runtimeKey)} className="rounded-panel px-3 py-1.5 text-ui text-[var(--text-secondary)]">Later</button>
+      </div>
+    </div>
+  );
   const phase = useAppUpdateStore((state) => state.phase);
   const version = useAppUpdateStore((state) => state.availableVersion);
   const dismissed = useAppUpdateStore((state) => state.dismissedVersion);
@@ -39,9 +69,12 @@ export function AppUpdateRuntime() {
     };
   }, []);
 
-  if (!version || dismissed === version || !["available", "checking", "downloading", "installing"].includes(phase)) return null;
+  const showNotice = Boolean(version && dismissed !== version && ["available", "checking", "downloading", "installing"].includes(phase));
+  if (!showNotice && !recommendRuntime) return null;
   const busy = phase !== "available";
   return (
+    <>
+    {showNotice && (
     <aside
       data-app-update-notice
       role="status"
@@ -49,6 +82,7 @@ export function AppUpdateRuntime() {
     >
       <div className="text-body font-semibold text-[var(--text-primary)]">Code Dweller {version} is available</div>
       <p className="mt-1 text-ui text-[var(--text-secondary)]">Install when you're ready to close and restart Code Dweller.</p>
+      {notes && <details className="mt-2 text-ui text-[var(--text-secondary)]"><summary className="cursor-pointer font-semibold">What's new</summary><div className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap">{notes}</div></details>}
       <div className="mt-3 flex gap-2">
         <button
           type="button"
@@ -66,12 +100,20 @@ export function AppUpdateRuntime() {
           className="rounded-panel px-3 py-1.5 text-ui text-[var(--text-secondary)] disabled:opacity-50"
         >Later</button>
       </div>
+      {runtimeRecommendation}
     </aside>
+    )}
+    {!showNotice && recommendRuntime && (
+      <aside role="status" className="fixed bottom-5 right-5 z-[65] w-[min(360px,calc(100vw-40px))] rounded-panel border border-[var(--glass-border-hi)] bg-[var(--bg-base)] p-4 shadow-lg">
+        {runtimeRecommendation}
+      </aside>
+    )}
+    </>
   );
 }
 
 export function AppUpdateSettingsCard() {
-  const { phase, currentVersion, availableVersion, error, downloaded, total, checkForUpdates, installUpdate } = useAppUpdateStore();
+  const { phase, currentVersion, availableVersion, notes, error, downloaded, total, checkForUpdates, installUpdate } = useAppUpdateStore();
   const checking = phase === "checking";
   const busy = checking || phase === "downloading" || phase === "installing";
   const progress = total && total > 0 ? Math.min(100, Math.floor((downloaded / total) * 100)) : null;
@@ -102,6 +144,7 @@ export function AppUpdateSettingsCard() {
           >{phase === "checking" ? "Checking…" : busy ? "Installing…" : "Install and restart"}</button>
         </div>
       )}
+      {availableVersion && notes && <details className="mt-2 text-ui text-[var(--text-secondary)]"><summary className="cursor-pointer font-semibold">What's new</summary><div className="mt-2 whitespace-pre-wrap">{notes}</div></details>}
       {phase === "error" && <p role="alert" className="mt-2 text-ui text-[var(--status-red)]">Update failed: {error}</p>}
     </section>
   );

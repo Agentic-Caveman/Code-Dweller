@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   classifyRun,
+  toWorkspaceRunInput,
   evidenceDisposition,
   humanRunLabel,
   planProgressWindow,
@@ -218,6 +219,19 @@ describe("Subagent lifecycle: active and actionable surface, resolved history co
       expect(subagents.summary).toBeUndefined();
       expect(subagents.attention).toBe("action_required");
     }
+  });
+
+  test("a discarded initialization failure is completed history, not unavailable status", () => {
+    const projected = (kind: "initialization_discarded" | "workspace_unavailable") => toWorkspaceRunInput({
+      sessionId: "empty-init",
+      run: { displayName: "CODING 4", status: "completed", detail: {
+        workspace: { kind }, result: { state: "no_result_yet" },
+      } },
+    } as Parameters<typeof toWorkspaceRunInput>[0]);
+    const discarded = projected("initialization_discarded");
+    expect(classifyRun(discarded)).toMatchObject({ lifecycle: "historical", attention: "normal", operational: "completed" });
+    expect(classifyRun(projected("workspace_unavailable"))).toMatchObject({ lifecycle: "actionable", attention: "error" });
+    expect(workspaceToggleAttention({ runs: [discarded], tasks: [], pendingFiles: 0 })).toBe("normal");
   });
 
   test("conflict, fallout, failed cleanup, unresolved failure and unavailable truth are actionable in every mode", () => {

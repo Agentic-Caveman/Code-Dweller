@@ -21,7 +21,7 @@ const DEFAULT_FLASH_ATTENTION: bool = true;
 const DEFAULT_CACHE_TYPE: &str = "f16";
 const DEFAULT_BATCH_SIZE: u32 = 2048;
 const DEFAULT_UBATCH_SIZE: u32 = 512;
-const DEFAULT_MMAP: bool = true;
+const DEFAULT_MMAP: bool = false;
 const DEFAULT_GPU_LAYERS_MODE: &str = "manual";
 const DEFAULT_SPLIT_MODE: &str = "layer";
 const DEFAULT_MAIN_GPU: u32 = 0;
@@ -160,6 +160,11 @@ fn inference_launch_profile_value(profile: &ModelProfile) -> CommandResult<Value
         // Compare the effective server allocation, not the raw slider value.
         map.insert("ctxSize".to_string(), json!(context_max));
         map.insert("fitTarget".to_string(), json!(fit_target));
+        if map.get("gpuLayersMode").and_then(Value::as_str) == Some("adaptive") {
+            // Match the actual launch geometry, not inactive manual settings.
+            map.insert("splitMode".into(), json!("layer"));
+            map.insert("mainGpu".into(), json!(DEFAULT_MAIN_GPU));
+        }
         for field in [
             "toolTransport", "toolTransportPolicy", "lastToolProbeAt",
             "lastToolProbeModelId", "lastToolProbeRuntimeBuild",
@@ -1137,6 +1142,22 @@ mod tests {
         assert!(matches_proven_load(&legacy, &no_reserve).unwrap());
         legacy.gpu_layers_mode = Some("manual".into());
         assert_eq!(legacy.effective_fit_target(), 1024);
+    }
+
+    #[test]
+    fn inactive_manual_split_modes_do_not_invalidate_adaptive_proven_loads() {
+        let mut layer = test_launch_profile(143360);
+        layer.gpu_layers_mode = Some("adaptive".into());
+        layer.split_mode = Some("layer".into());
+        for mode in ["none", "row", "tensor"] {
+            let mut saved = layer.clone();
+            saved.split_mode = Some(mode.into());
+            saved.main_gpu = Some(1);
+            assert!(matches_proven_load(&layer, &saved).unwrap());
+            assert_eq!(normalize_profile(saved.clone()).split_mode.as_deref(), Some(mode));
+            saved.gpu_layers_mode = Some("manual".into());
+            assert!(!matches_proven_load(&layer, &saved).unwrap());
+        }
     }
 
     fn save_raw_profile(paths: &CodeDwellerPaths, model_id: &str, raw: Value) {

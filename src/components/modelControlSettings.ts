@@ -6,6 +6,14 @@ export function effectiveAdaptiveRamMode(profile: ModelProfile): NonNullable<Mod
   return profile.adaptiveRamMode ?? "balanced";
 }
 
+export function effectiveSplitMode(profile: ModelProfile): NonNullable<ModelProfile["splitMode"]> {
+  return profile.gpuLayersMode === "adaptive" ? "layer" : profile.splitMode ?? "layer";
+}
+
+export function disabledSplitModes(profile: ModelProfile): readonly string[] {
+  return profile.gpuLayersMode === "adaptive" ? ["row", "tensor", "none"] : [];
+}
+
 export const localMccLayoutSections = [
   "vram",
   "gpu-offload",

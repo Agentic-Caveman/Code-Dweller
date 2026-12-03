@@ -255,6 +255,10 @@ pub struct FlintError {
     pub execution_result: Option<Box<FlintExecutionResult>>,
     #[serde(skip)]
     pub(crate) partial_output: Option<PartialExecutionOutput>,
+    /// Internal distinction between an individual path denial and loss of
+    /// the read authority needed by the entire execution.
+    #[serde(skip)]
+    pub(crate) read_authority_unavailable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +301,7 @@ impl FlintError {
             partial_mutations: Vec::new(),
             execution_result: None,
             partial_output: None,
+            read_authority_unavailable: false,
         }
     }
 
@@ -315,6 +320,7 @@ impl FlintError {
             partial_mutations: Vec::new(),
             execution_result: None,
             partial_output: None,
+            read_authority_unavailable: false,
         }
     }
 
@@ -330,6 +336,7 @@ impl FlintError {
             partial_mutations: Vec::new(),
             execution_result: None,
             partial_output: None,
+            read_authority_unavailable: false,
         }
     }
 

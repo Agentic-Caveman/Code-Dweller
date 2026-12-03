@@ -60,7 +60,15 @@ pub struct SemanticDocumentResponse {
 pub trait SymbolSemanticBackend: Send {
     fn context(&self) -> SemanticContext;
 
-    async fn ensure_cross_file_ready(&mut self, _path: &Path, _cancellation: &SymbolCancellation) -> Result<(), SymbolError> {
+    async fn ensure_ready(&mut self, _cancellation: &SymbolCancellation) -> Result<(), SymbolError> {
+        Ok(())
+    }
+
+    async fn ensure_cross_file_ready(
+        &mut self,
+        _path: &Path,
+        _cancellation: &SymbolCancellation,
+    ) -> Result<(), SymbolError> {
         Ok(())
     }
 
@@ -120,8 +128,17 @@ impl SymbolSemanticBackend for crate::LanguageSession {
         self.semantic_context()
     }
 
-    async fn ensure_cross_file_ready(&mut self, path: &Path, cancellation: &SymbolCancellation) -> Result<(), SymbolError> {
+    async fn ensure_ready(&mut self, cancellation: &SymbolCancellation) -> Result<(), SymbolError> {
+        self.ensure_workspace_ready(cancellation).await
+    }
+
+    async fn ensure_cross_file_ready(
+        &mut self,
+        path: &Path,
+        cancellation: &SymbolCancellation,
+    ) -> Result<(), SymbolError> {
         self.open_document(path).await?;
+        self.ensure_workspace_ready(cancellation).await?;
         self.ensure_typescript_project_loaded(cancellation).await
     }
 
@@ -131,6 +148,7 @@ impl SymbolSemanticBackend for crate::LanguageSession {
         cancellation: &SymbolCancellation,
     ) -> Result<SemanticDocumentResponse, SymbolError> {
         self.open_document(path).await?;
+        self.ensure_workspace_ready(cancellation).await?;
         let file = self.read_versioned_file(path).await?;
         let response = self
             .request_read(
@@ -148,6 +166,7 @@ impl SymbolSemanticBackend for crate::LanguageSession {
         query: &str,
         cancellation: &SymbolCancellation,
     ) -> Result<Value, SymbolError> {
+        self.ensure_workspace_ready(cancellation).await?;
         self.request_read(
             crate::OperationKind::WorkspaceSymbols,
             "workspace/symbol",
@@ -165,6 +184,7 @@ impl SymbolSemanticBackend for crate::LanguageSession {
         cancellation: &SymbolCancellation,
     ) -> Result<Value, SymbolError> {
         self.open_document(path).await?;
+        self.ensure_workspace_ready(cancellation).await?;
         self.request_read(
             crate::OperationKind::References,
             "textDocument/references",
@@ -200,6 +220,7 @@ impl SymbolSemanticBackend for crate::LanguageSession {
         cancellation: &SymbolCancellation,
     ) -> Result<Value, SymbolError> {
         self.open_document(path).await?;
+        self.ensure_workspace_ready(cancellation).await?;
         self.ensure_typescript_project_loaded(cancellation).await?;
         self.request_read(
             crate::OperationKind::PrepareRename,
@@ -218,6 +239,7 @@ impl SymbolSemanticBackend for crate::LanguageSession {
         cancellation: &SymbolCancellation,
     ) -> Result<Value, SymbolError> {
         self.open_document(path).await?;
+        self.ensure_workspace_ready(cancellation).await?;
         self.request_read(
             crate::OperationKind::Rename,
             "textDocument/rename",
@@ -521,6 +543,9 @@ impl SymbolToolEngine {
         if let Err(error) = query.validate().and_then(|_| validate_relative(&query.path)) {
             return failed_query(index, error, evidence, context);
         }
+        if let Err(error) = backend.ensure_ready(cancellation).await {
+            return failed_query(index, error, evidence, context);
+        }
         let query_hash = overview_hash(&query);
         let loaded = if let Some(cursor) = &query.cursor {
             self.cursors
@@ -604,6 +629,9 @@ impl SymbolToolEngine {
         if let Err(error) = query.validate().and_then(|_| {
             query.path.as_deref().map_or(Ok(()), validate_relative)
         }) {
+            return failed_query(index, error, evidence, context);
+        }
+        if let Err(error) = backend.ensure_ready(cancellation).await {
             return failed_query(index, error, evidence, context);
         }
         let query_hash = find_hash(&query);
@@ -722,6 +750,9 @@ impl SymbolToolEngine {
         if let Err(error) = query.validate().and_then(|_| {
             query.scope_path.as_deref().map_or(Ok(()), validate_relative)
         }) {
+            return failed_query(index, error, evidence, context);
+        }
+        if let Err(error) = backend.ensure_ready(cancellation).await {
             return failed_query(index, error, evidence, context);
         }
         let query_hash = references_hash(&query);

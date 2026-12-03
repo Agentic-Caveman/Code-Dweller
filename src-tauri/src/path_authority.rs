@@ -609,10 +609,9 @@ fn current_sessions() -> HashMap<String, Vec<AdditionalWritableRoot>> {
 /// Additional filesystem access belongs to one durable Main session. Two
 /// sessions pointing at the same physical project have independent grants.
 pub(crate) fn additional_root_identities_for_session(session_id: &str) -> Vec<String> {
-    list_additional_roots(session_id)
-        .into_iter()
-        .map(|root| root.path)
-        .collect()
+    // Read only this session's roots from the already-versioned store.
+    // The old helper cloned every session's grants before extracting one.
+    snapshot_root_identities_for_session(session_id).0
 }
 
 pub(crate) fn add_additional_root_for_session(

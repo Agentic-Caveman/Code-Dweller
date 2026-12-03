@@ -690,7 +690,14 @@ fn prune_workspace_lease_slot_if_unused(domain: &str, slot: &Arc<MutationLeaseSl
 
 pub(crate) fn workspace_mutation_domain_key_from_checkout_root(root: &str) -> String {
     let canonical = canonical_root_str(root).unwrap_or_else(|| root.trim().to_string());
-    let normalized = canonical
+    workspace_mutation_domain_key_from_resolved_root(&canonical)
+}
+
+/// Format a freshly resolved checkout identity without opening that path again.
+/// Callers must resolve the root at the point of use, never reuse a previous
+/// authorization's physical observation.
+pub(crate) fn workspace_mutation_domain_key_from_resolved_root(root: &str) -> String {
+    let normalized = root
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_string();
@@ -1073,6 +1080,80 @@ fn workspaces_root(paths: &CodeDwellerPaths) -> PathBuf {
     paths.data_root.join(WORKER_WORKSPACES_DIR)
 }
 
+fn workspace_history_dir(paths: &CodeDwellerPaths, run_id: &str) -> PathBuf {
+    paths.data_root.join("worker-workspace-history").join(run_id)
+}
+
+/// Retire fully settled metadata, not pending recovery. Keep the complete
+/// directory (including the original indices and environment receipts) so
+/// old result/audit readers still have the evidence. Legacy checkouts nested
+/// inside their metadata directory retain the old leftover-verification path.
+fn archive_released_workspace(paths: &CodeDwellerPaths, meta: &WorkerWorkspaceMeta) -> Result<(), String> {
+    validate_run_id(&meta.run_session_id).map_err(|error| format!("{error:?}"))?;
+    if meta.state != WorkspaceState::Released || !meta.cleanup.as_ref().is_some_and(|cleanup| {
+        cleanup.status == CleanupStatus::Removed && cleanup.disposal_reason != Some(DisposalReason::AbandonedPreparation)
+    }) || crate::worker_environment::preparation_active(&meta.run_session_id) {
+        return Ok(());
+    }
+    // A failed/stopped discard writes its terminal run state after release.
+    // Keep the recovery tombstone until that final status write has landed.
+    if let Some(run) = sessions::read_agent_run(paths, &meta.run_session_id).map_err(|error| format!("{error:?}"))? {
+        if run.capability_lease.is_some() && !matches!(run.status, crate::sessions::RunStatus::Completed | crate::sessions::RunStatus::TakenOver) {
+            return Ok(());
+        }
+        if run.status == crate::sessions::RunStatus::TakenOver
+            && sessions::session_active_takeover_run_id(paths, &run.parent_session_id).map_err(|error| format!("{error:?}"))?.as_deref() == Some(meta.run_session_id.as_str()) {
+            return Ok(());
+        }
+    }
+    let source = workspaces_root(paths).join(&meta.run_session_id);
+    let checkout = PathBuf::from(&meta.worktree_path);
+    if checkout.starts_with(&source) || path_exists_without_following(&checkout)? {
+        return Ok(());
+    }
+    let repo = PathBuf::from(&meta.repo_root);
+    // Distinguish a proven missing ref from a Git invocation failure. The
+    // archived metadata must not conceal unfinished Git cleanup.
+    let refs = git(&repo, &["for-each-ref", "--format=%(refname)", &meta.worker_ref, &meta.baseline_ref])?;
+    if !refs.trim().is_empty() { return Ok(()); }
+    if meta.worker_ref != head_ref(&meta.run_session_id) || meta.baseline_ref != baseline_ref(&meta.run_session_id) {
+        return Err("released metadata does not name the expected worker refs".into());
+    }
+    if !path_exists_without_following(&source)? { return Ok(()); }
+    crate::worker_filesystem::directory_instance_identity(&source).map_err(|error| error.detail())?;
+    let destination = workspace_history_dir(paths, &meta.run_session_id);
+    let history = destination.parent().expect("worker history parent");
+    match fs::create_dir(history) {
+        Ok(()) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+        Err(error) => return Err(format!("create worker workspace history: {error}")),
+    }
+    crate::worker_filesystem::directory_instance_identity(history).map_err(|error| error.detail())?;
+    if path_exists_without_following(&destination)? { return Err("worker history collision; retaining live metadata".into()); }
+    if load_meta_at(&source.join(META_FILE))?.as_ref() != Some(meta) {
+        // save_meta updates the timestamp, so use the exact durable record in
+        // the caller; do not archive an independently changed lifecycle.
+        return Err("released worker metadata changed before archive".into());
+    }
+    fs::rename(&source, &destination).map_err(|error| format!("archive released worker workspace: {error}"))?;
+    // The checkout's empty run directory is not a workspace. Never remove
+    // a non-empty/replaced directory, and leave the project root available.
+    if let Some(parent) = checkout.parent() {
+        if parent.file_name().and_then(|name| name.to_str()) == Some(meta.run_session_id.as_str()) {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn archive_released_workspace_best_effort(paths: &CodeDwellerPaths, run_id: &str) {
+    let result = load_meta_at(&workspaces_root(paths).join(run_id).join(META_FILE))
+        .and_then(|meta| match meta { Some(meta) => archive_released_workspace(paths, &meta), None => Ok(()) });
+    if let Err(error) = result {
+        eprintln!("[worker-workspace] archive deferred for {run_id}: {error}");
+    }
+}
+
 /// Physical private-workspace roots that still consume Code Dweller-managed
 /// storage. Resource accounting uses durable workspace records rather than
 /// scanning arbitrary directories by name; Released tombstones have no live
@@ -1126,10 +1207,18 @@ pub(crate) fn managed_workspace_roots_for_resource_accounting(
                 entry.path().display()
             )
         })?;
-        let Some(meta) = load_meta(paths, &run_id)? else {
-            continue;
+        // Quarantine names are audit identities, not session IDs. Scratch
+        // storage is counted separately; surviving external checkouts still
+        // contribute to aggregate storage. Never validate an orphan name as
+        // a live session ID.
+        let quarantined = run_id.starts_with("orphan-");
+        let meta = if quarantined {
+            load_meta_at(&entry.path().join(META_FILE))?
+        } else {
+            load_meta(paths, &run_id)?
         };
-        if meta.state == WorkspaceState::Released {
+        let Some(meta) = meta else { continue; };
+        if !quarantined && meta.state == WorkspaceState::Released {
             continue;
         }
         let checkout = PathBuf::from(meta.worktree_path);
@@ -1197,8 +1286,8 @@ fn stale_workspace_metadata_for_run(
 ) -> Result<Vec<(PathBuf, WorkerWorkspaceMeta)>, String> {
     let root = workspaces_root(paths);
     let entries = match fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(format!(
                 "read worker workspace metadata root {} during permanent-delete recovery: {error}",
@@ -1207,7 +1296,7 @@ fn stale_workspace_metadata_for_run(
         }
     };
     let mut matches: Vec<(PathBuf, WorkerWorkspaceMeta)> = Vec::new();
-    for entry in entries {
+    for entry in entries.into_iter().flatten() {
         let entry = entry.map_err(|error| {
             format!(
                 "read worker workspace metadata entry {} during permanent-delete recovery: {error}",
@@ -1272,6 +1361,17 @@ fn stale_workspace_metadata_for_run(
                 dir.display()
             ));
         }
+    }
+    let archived = workspace_history_dir(paths, run_id);
+    if path_exists_without_following(&archived)? {
+        crate::worker_filesystem::directory_instance_identity(archived.parent().expect("worker history parent"))
+            .map_err(|error| error.detail())?;
+        crate::worker_filesystem::directory_instance_identity(&archived).map_err(|error| error.detail())?;
+        let meta = load_meta_at(&archived.join(META_FILE))?.ok_or("archived worker metadata missing")?;
+        if meta.run_session_id != run_id || meta.state != WorkspaceState::Released || !matches.is_empty() {
+            return Err("ambiguous archived worker workspace evidence; permanent deletion stays blocked".into());
+        }
+        matches.push((archived, meta));
     }
     Ok(matches)
 }
@@ -1339,6 +1439,35 @@ fn untracked_checkout_candidates_for_run(
     candidates.sort();
     candidates.dedup();
     Ok(candidates)
+}
+
+/// Read-only proof for a failed delegation which never obtained workspace
+/// authority. Retained or ambiguous preparation state must not be bypassed.
+pub(crate) fn unstarted_run_has_workspace_residue(
+    paths: &CodeDwellerPaths,
+    run_id: &str,
+    target: &sessions::RunTargetBinding,
+) -> Result<bool, String> {
+    validate_run_id(run_id).map_err(|error| format!("{error:?}"))?;
+    if path_exists_without_following(&meta_dir(paths, run_id))?
+        || path_exists_without_following(&workspace_history_dir(paths, run_id))?
+        || !stale_workspace_metadata_for_run(paths, run_id)?.is_empty()
+        || !untracked_checkout_candidates_for_run(paths, run_id, &[])?.is_empty()
+        || crate::worker_environment::preparation_active(run_id)
+        || crate::worker_execution::load_worker_containment_identity(paths, run_id)?.is_some()
+    {
+        return Ok(true);
+    }
+    if let Some(repo) = target.repository_root.as_deref() {
+        let repo = std::path::Path::new(repo);
+        if path_exists_without_following(repo)? {
+            let prefix = format!("{REF_NAMESPACE}/{run_id}/");
+            if !git(repo, &["for-each-ref", "--format=%(refname)", &prefix])?.trim().is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Recovery-only permanent deletion for a delegated run whose durable
@@ -1842,7 +1971,7 @@ fn save_meta_at(dir: &std::path::Path, meta: &WorkerWorkspaceMeta) -> Result<(),
     writer.sync_all()
         .map_err(|error| format!("sync worker workspace meta: {error}"))?;
     drop(writer);
-    fs::rename(&tmp, &path).map_err(|error| {
+    crate::worker_filesystem::publish_synced_metadata(&tmp, &path).map_err(|error| {
         let _ = fs::remove_file(&tmp);
         format!("commit worker workspace meta: {error}")
     })?;
@@ -1850,6 +1979,9 @@ fn save_meta_at(dir: &std::path::Path, meta: &WorkerWorkspaceMeta) -> Result<(),
 }
 
 pub(crate) fn save_meta(paths: &CodeDwellerPaths, meta: &WorkerWorkspaceMeta) -> Result<(), String> {
+    if path_exists_without_following(&workspace_history_dir(paths, &meta.run_session_id))? {
+        return Err("released workspace history cannot be republished as active metadata".into());
+    }
     let mut meta = meta.clone();
     meta.updated_at = now_stamp();
     save_meta_at(&meta_dir(paths, &meta.run_session_id), &meta)
@@ -1886,7 +2018,7 @@ fn save_allocation_intent(
         .sync_all()
         .map_err(|error| format!("sync workspace allocation intent: {error}"))?;
     drop(writer);
-    fs::rename(&tmp, allocation_intent_path(base_dir)).map_err(|error| {
+    crate::worker_filesystem::publish_synced_metadata(&tmp, &allocation_intent_path(base_dir)).map_err(|error| {
         let _ = fs::remove_file(&tmp);
         format!("commit workspace allocation intent: {error}")
     })?;
@@ -1968,7 +2100,47 @@ pub(crate) fn load_meta(
     paths: &CodeDwellerPaths,
     run_id: &str,
 ) -> Result<Option<WorkerWorkspaceMeta>, String> {
-    load_meta_at(&meta_file_path(paths, run_id))
+    validate_run_id(run_id).map_err(|error| format!("{error:?}"))?;
+    if let Some(meta) = load_meta_at(&meta_file_path(paths, run_id))? { return Ok(Some(meta)); }
+    let archived = workspace_history_dir(paths, run_id);
+    if !path_exists_without_following(&archived)? { return Ok(None); }
+    if path_exists_without_following(&meta_dir(paths, run_id))? {
+        return Err("active worker storage exists beside released history; ownership is ambiguous".into());
+    }
+    crate::worker_filesystem::directory_instance_identity(archived.parent().expect("worker history parent"))
+        .map_err(|error| error.detail())?;
+    crate::worker_filesystem::directory_instance_identity(&archived).map_err(|error| error.detail())?;
+    let meta = load_meta_at(&archived.join(META_FILE))?.ok_or("archived worker metadata missing")?;
+    if meta.state != WorkspaceState::Released || meta.run_session_id != run_id {
+        return Err("archived worker metadata is not a released record for this run".into());
+    }
+    Ok(Some(meta))
+}
+
+/// Called only after the session has crossed the durable permanent-delete
+/// tombstone boundary. A settled workspace may be in either metadata store.
+/// Do not purge unresolved workspace evidence or touch source paths here.
+pub(crate) fn purge_released_worker_metadata_for_permanent_delete(paths: &CodeDwellerPaths, run_id: &str) -> Result<(), String> {
+    validate_run_id(run_id).map_err(|error| format!("{error:?}"))?;
+    let active = meta_dir(paths, run_id);
+    let archived = workspace_history_dir(paths, run_id);
+    let active_exists = path_exists_without_following(&active)?;
+    let archived_exists = path_exists_without_following(&archived)?;
+    if !active_exists && !archived_exists { return Ok(()); }
+    if active_exists && archived_exists { return Err("ambiguous live and archived worker metadata at permanent deletion".into()); }
+    let dir = if archived_exists { archived } else { active };
+    crate::worker_filesystem::directory_instance_identity(dir.parent().ok_or("metadata parent missing")?).map_err(|error| error.detail())?;
+    crate::worker_filesystem::directory_instance_identity(&dir).map_err(|error| error.detail())?;
+    let meta = load_meta_at(&dir.join(META_FILE))?.ok_or("released worker metadata missing at permanent deletion")?;
+    if meta.run_session_id != run_id || meta.state != WorkspaceState::Released
+        || !meta.cleanup.as_ref().is_some_and(|cleanup| cleanup.status == CleanupStatus::Removed)
+        || meta.worker_ref != head_ref(run_id) || meta.baseline_ref != baseline_ref(run_id)
+        || path_exists_without_following(Path::new(&meta.worktree_path))? {
+        return Err("worker metadata remains unresolved; permanent deletion deferred".into());
+    }
+    let refs = git(Path::new(&meta.repo_root), &["for-each-ref", "--format=%(refname)", &meta.worker_ref, &meta.baseline_ref])?;
+    if !refs.trim().is_empty() { return Err("released worker still has Git refs; permanent deletion deferred".into()); }
+    crate::worker_filesystem::remove_tree_no_follow(&dir).map_err(|error| error.detail())
 }
 
 fn load_meta_at(path: &std::path::Path) -> Result<Option<WorkerWorkspaceMeta>, String> {
@@ -5676,6 +5848,9 @@ pub(crate) enum RunWorkspaceKindProjection {
     SharedTakeoverWorkspaceReadWrite,
     PrivateWorker,
     PrivateWorkerTakenOver,
+    /// A host-verified initialization failure was explicitly discarded before
+    /// any workspace assignment or inference. No workspace is expected.
+    InitializationDiscarded,
     /// Durable metadata exists or was addressed but cannot be read, or an
     /// isolated lease has no workspace. Never fabricated as contained.
     WorkspaceUnavailable,
@@ -5875,6 +6050,7 @@ fn workspace_projection(
     session_workspace_root: Option<&str>,
     assignment: Option<&crate::workspace_assignment::WorkspaceAssignment>,
     assignment_storage_ownership: Option<crate::workspace_assignment::WorkspaceStorageOwnership>,
+    initialization_discarded: bool,
 ) -> Option<RunWorkspaceFacetProjection> {
     let selected_scope = run
         .target_binding
@@ -5887,6 +6063,8 @@ fn workspace_projection(
         .or_else(|| meta.and_then(|meta| meta.project_id.clone()));
     let kind = if meta_unreadable {
         RunWorkspaceKindProjection::WorkspaceUnavailable
+    } else if initialization_discarded && meta.is_none() && assignment.is_none() {
+        RunWorkspaceKindProjection::InitializationDiscarded
     } else if let Some(assignment) = assignment {
         match assignment.placement {
             crate::workspace_assignment::WorkspacePlacement::SharedParent => {
@@ -6283,6 +6461,13 @@ pub(crate) fn build_run_detail_projection(
             .filter(|record| record.incarnation == assignment.workspace.incarnation)
             .map(|record| record.storage_ownership)
     });
+    // Only the exceptional completed, unassigned, metadata-free run needs
+    // the small persisted initialization transcript checked. Do not hide
+    // corrupt or missing authority for ordinary completed workers.
+    let initialization_discarded = !meta_unreadable && meta.is_none() && assignment.is_none()
+        && run.status == crate::sessions::RunStatus::Completed && run.capability_lease.is_some()
+        && run.review_result_revision.is_none() && run.takeover_result_revision.is_none()
+        && crate::sessions::is_discarded_initialization_failure(paths, run_session_id).unwrap_or(false);
     let workspace = workspace_projection(
         meta.as_ref(),
         meta_unreadable,
@@ -6290,6 +6475,7 @@ pub(crate) fn build_run_detail_projection(
         session_root.as_deref(),
         assignment.as_ref(),
         assignment_storage_ownership,
+        initialization_discarded,
     );
     let result = result_projection(paths, run_session_id, run);
     let execution = meta.as_ref().and_then(|meta| execution_projection(meta, run));
@@ -6537,7 +6723,7 @@ fn validate_cleanup_authorization(
                     "run {run_id} selected Worker Result {selected:?}, not cleanup revision {revision}"
                 )));
             }
-            crate::worker_results::WorkerResultStore::accepted_result_cleanup_eligible(
+            crate::worker_results::WorkerResultStore::accepted_private_workspace_cleanup_eligible(
                 paths, run_id, revision,
             )
         }
@@ -6599,6 +6785,74 @@ fn begin_cleanup_episode(
     Ok(())
 }
 
+/// A private checkout can be fully accepted without a Git integration when
+/// the selected immutable result has no source changes. Do not manufacture
+/// an Integrated state: the result disposition is the durable authority.
+fn validate_accepted_no_source_result(
+    paths: &CodeDwellerPaths,
+    meta: &WorkerWorkspaceMeta,
+    result_revision: Option<u32>,
+) -> CommandResult<()> {
+    use crate::worker_results::{WorkerResultSourceDisposition, WorkerResultStore};
+    if !matches!(meta.state, WorkspaceState::ReadyForReview | WorkspaceState::TakenOver)
+        || meta.integration.is_some()
+    {
+        return Err(CommandError::SessionFailed(
+            "worker workspace still holds unaccepted work; integrate it or explicitly authorize permanent deletion".to_string(),
+        ));
+    }
+    let revision = result_revision.ok_or_else(|| CommandError::SessionFailed(
+        "no immutable Worker Result authorizes release without integration".to_string(),
+    ))?;
+    validate_cleanup_authorization(paths, &meta.run_session_id, DisposalReason::AcceptedResult, Some(revision))?;
+    let result = WorkerResultStore::load(paths, &meta.run_session_id, revision)
+        .map_err(|error| CommandError::SessionFailed(format!("load accepted no-source result: {error}")))?;
+    if WorkerResultStore::source_disposition_checked(&result)
+        .map_err(|error| CommandError::SessionFailed(format!("validate accepted no-source result: {error}")))?
+        != WorkerResultSourceDisposition::NoSourceChanges || result.git_source_delta.is_some()
+    {
+        return Err(CommandError::SessionFailed(
+            "worker workspace still holds unaccepted work; integrate it or explicitly authorize permanent deletion".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Re-prove the empty source delta under the checkout mutation lease before
+/// starting cleanup. An accepted result cannot authorize destruction of new
+/// edits made after publication. Return the exact verified directory instance
+/// so a partial cleanup can retry without needing its already-removed Git
+/// marker or source tree.
+fn verify_accepted_no_source_checkout(
+    paths: &CodeDwellerPaths,
+    meta: &WorkerWorkspaceMeta,
+) -> CommandResult<String> {
+    crate::worker_execution::settle_run_execution_owners_for_destructive_cleanup(paths, &meta.run_session_id)
+        .map_err(CommandError::SessionFailed)?;
+    let checkout = std::path::Path::new(&meta.worktree_path);
+    let repo = std::path::Path::new(&meta.repo_root);
+    crate::worker_filesystem::verify_worktree_owner(repo, checkout, &meta.run_session_id)
+        .map_err(|failure| CommandError::SessionFailed(failure.detail()))?;
+    let identity = crate::worker_filesystem::directory_instance_identity(checkout)
+        .map_err(|failure| CommandError::SessionFailed(failure.detail()))?;
+    let scratch = tempfile::tempdir_in(meta_dir(paths, &meta.run_session_id))
+        .map_err(|error| CommandError::SessionFailed(format!("create no-source cleanup verification index: {error}")))?;
+    let current_tree = write_tree_from_worktree(checkout, &scratch.path().join("source.index"))
+        .map_err(CommandError::SessionFailed)?;
+    let baseline_tree = commit_tree(repo, &meta.baseline_commit).map_err(CommandError::SessionFailed)?;
+    if current_tree != baseline_tree {
+        return Err(CommandError::SessionFailed(
+            "worker checkout has source changes after its accepted no-source result; retaining it for recovery".to_string(),
+        ));
+    }
+    let current_identity = crate::worker_filesystem::directory_instance_identity(checkout)
+        .map_err(|failure| CommandError::SessionFailed(failure.detail()))?;
+    if current_identity != identity {
+        return Err(CommandError::SessionFailed("worker checkout changed identity during no-source verification".to_string()));
+    }
+    Ok(identity)
+}
+
 /// The physical destruction half of a release. Pure checked operations: the
 /// checkout is deleted exactly once — by the no-follow filesystem primitive,
 /// after a one-time ownership verification that is durably remembered so a
@@ -6608,7 +6862,21 @@ fn begin_cleanup_episode(
 fn destroy_workspace_physical(
     paths: &CodeDwellerPaths,
     meta: &mut WorkerWorkspaceMeta,
+    require_no_source_changes: bool,
 ) -> CleanupOutcome {
+    // Keep uncertainty in the result record, not in a physical checkout.
+    // This check precedes grant contraction or filesystem/Git deletion and
+    // applies equally to the first attempt and every durable retry.
+    if let Some(revision) = meta.cleanup.as_ref().and_then(|record| record.result_revision) {
+        let disposition = match crate::worker_results::WorkerResultStore::load_disposition(paths, &meta.run_session_id, revision) {
+            Ok(disposition) => disposition,
+            Err(error) => return CleanupOutcome::failed(CleanupFailureCategory::Verification, format!("read command fallout before workspace cleanup: {error}"), true),
+        };
+        let unresolved = disposition.fallout == crate::worker_results::WorkerResultFalloutDisposition::Unresolved;
+        if let Err(reason) = crate::run_evidence::verify_private_workspace_command_quiescence(paths, &meta.run_session_id, unresolved) {
+            return CleanupOutcome::failed(CleanupFailureCategory::OwnedExecutionActive, format!("cannot verify command lifetimes before workspace cleanup: {reason}"), true);
+        }
+    }
     // 0. No workspace is destroyed while an execution owner for this run is
     //    still unsettled. A queued/launching owner, a process verified still
     //    alive, or an unverifiable record each block deletion with a truthful,
@@ -6658,6 +6926,26 @@ fn destroy_workspace_physical(
     }
     let repo = std::path::PathBuf::from(&meta.repo_root);
     let checkout = std::path::PathBuf::from(&meta.worktree_path);
+    // Persist the no-source/ownership proof only after execution owners and
+    // access grants have been settled, immediately before physical removal.
+    // An earlier failure must not let a later retry skip the source check.
+    if require_no_source_changes && !meta.cleanup.as_ref().is_some_and(|record| record.verified_ownership) {
+        let identity = match verify_accepted_no_source_checkout(paths, meta) {
+            Ok(identity) => identity,
+            Err(error) => return CleanupOutcome::failed(CleanupFailureCategory::Verification, format!("verify accepted no-source checkout: {error:?}"), true),
+        };
+        if let Some(record) = meta.cleanup.as_mut() {
+            record.verified_ownership = true;
+            record.verified_path_identity = Some(identity);
+        }
+        if let Err(error) = save_meta(paths, meta) {
+            if let Some(record) = meta.cleanup.as_mut() {
+                record.verified_ownership = false;
+                record.verified_path_identity = None;
+            }
+            return CleanupOutcome::failed(CleanupFailureCategory::Verification, format!("persist verified no-source cleanup ownership: {error}"), true);
+        }
+    }
     let verified = meta
         .cleanup
         .as_ref()
@@ -6828,6 +7116,15 @@ pub(crate) fn release_worker_workspace_with_result(
         // their execution backend. Cleanup must settle this run's durable
         // process ownership and revoke only that owner's grants; Main and
         // sibling members of the shared workspace have distinct identities.
+        if let Some(state) = sessions::read_session_workspace_state(paths, run_id)? {
+            if crate::workspace_assignment::decode_assignment(&state).map_err(CommandError::from)?
+                .is_some_and(|assignment| assignment.placement == crate::workspace_assignment::WorkspacePlacement::PrivateChild)
+            {
+                return Err(CommandError::SessionFailed(format!(
+                    "private workspace metadata for {run_id} is unavailable; cannot report its checkout as released without recovery evidence"
+                )));
+            }
+        }
         validate_cleanup_authorization(paths, run_id, disposal, result_revision)?;
         crate::worker_execution::settle_run_execution_owners_for_destructive_cleanup(paths, run_id)
             .map_err(|error| {
@@ -6860,12 +7157,23 @@ pub(crate) fn release_worker_workspace_with_result(
                 .to_string(),
         ));
     }
+    let accepted_without_integration = disposal == DisposalReason::AcceptedResult
+        && meta.state != WorkspaceState::Integrated;
     match disposal {
         DisposalReason::AcceptedResult if meta.state != WorkspaceState::Integrated => {
-            return Err(CommandError::SessionFailed(
-                "worker workspace still holds unaccepted work; integrate it or explicitly authorize permanent deletion"
-                    .to_string(),
-            ));
+            validate_accepted_no_source_result(paths, &meta, result_revision)?;
+            let run = sessions::read_agent_run(paths, run_id)?.ok_or_else(|| {
+                CommandError::SessionFailed("accepted no-source run is missing".to_string())
+            })?;
+            let finalized = match meta.state {
+                WorkspaceState::ReadyForReview => run.status == crate::sessions::RunStatus::Completed,
+                WorkspaceState::TakenOver => run.status == crate::sessions::RunStatus::TakenOver
+                    && sessions::session_active_takeover_run_id(paths, &meta.parent_session_id)?.as_deref() != Some(run_id),
+                _ => false,
+            };
+            if !finalized {
+                return Err(CommandError::SessionFailed("accepted no-source lifecycle has not been finalized".to_string()));
+            }
         }
         DisposalReason::ExplicitDiscard if meta.state == WorkspaceState::Active => {
             // Uncertain: a worker may still be using the checkout. Refuse
@@ -6891,7 +7199,7 @@ pub(crate) fn release_worker_workspace_with_result(
     save_meta(paths, &meta).map_err(|error| {
         CommandError::SessionFailed(format!("record cleanup intent: {error}"))
     })?;
-    let outcome = destroy_workspace_physical(paths, &mut meta);
+    let outcome = destroy_workspace_physical(paths, &mut meta, accepted_without_integration);
     record_cleanup(&mut meta, &outcome);
     if outcome.removed {
         meta.state = WorkspaceState::Released;
@@ -6906,6 +7214,7 @@ pub(crate) fn release_worker_workspace_with_result(
                     "retire released private workspace runtime state: {error}"
                 ))
             })?;
+        archive_released_workspace_best_effort(paths, run_id);
     }
     Ok(outcome)
 }
@@ -7240,6 +7549,10 @@ fn finalize_released_leftovers(
     let checkout = std::path::PathBuf::from(&meta.worktree_path);
     let refs_left = resolve_ref(&repo, &meta.worker_ref).is_some()
         || resolve_ref(&repo, &meta.baseline_ref).is_some();
+    if path_exists_without_following(&workspace_history_dir(paths, &meta.run_session_id)).map_err(CommandError::SessionFailed)?
+        && (path_exists_without_following(&checkout).map_err(CommandError::SessionFailed)? || refs_left) {
+        return Err(CommandError::SessionFailed("released historical workspace has unexpected source or refs; retaining for explicit recovery".into()));
+    }
     if !checkout.exists() && !refs_left {
         retire_released_workspace_assignment(paths, meta)
         .map_err(|error| {
@@ -7247,10 +7560,11 @@ fn finalize_released_leftovers(
                 "retire released private workspace runtime state: {error}"
             ))
         })?;
+        archive_released_workspace_best_effort(paths, &meta.run_session_id);
         return Ok(CleanupOutcome::removed());
     }
     begin_cleanup_episode(meta, disposal, result_revision)?;
-    let outcome = destroy_workspace_physical(paths, meta);
+    let outcome = destroy_workspace_physical(paths, meta, false);
     record_cleanup(meta, &outcome);
     save_meta(paths, meta)
         .map_err(|error| CommandError::SessionFailed(format!("record cleanup retry: {error}")))?;
@@ -7261,14 +7575,42 @@ fn finalize_released_leftovers(
                 "retire released private workspace runtime state after retry: {error}"
             ))
         })?;
+        archive_released_workspace_best_effort(paths, &meta.run_session_id);
     }
     Ok(outcome)
+}
+
+/// Explicit stopped/failed discards publish an immutable discard result before
+/// release but commit Completed afterwards. If the process dies between these
+/// steps, the released tombstone and exact discard marker authorize only that
+/// final status write. Do not reinterpret a failed run without this proof.
+fn complete_interrupted_failed_discard(paths: &CodeDwellerPaths, run_id: &str) -> CommandResult<()> {
+    let Some(meta) = load_meta(paths, run_id).map_err(CommandError::SessionFailed)? else { return Ok(()); };
+    let Some(cleanup) = meta.cleanup.as_ref() else { return Ok(()); };
+    if meta.state != WorkspaceState::Released || cleanup.status != CleanupStatus::Removed
+        || cleanup.disposal_reason != Some(DisposalReason::ExplicitDiscard) { return Ok(()); }
+    let Some(run) = sessions::read_agent_run(paths, run_id)? else { return Ok(()); };
+    if !matches!(run.status, crate::sessions::RunStatus::Stopped | crate::sessions::RunStatus::Failed)
+        || run.active_request_id.is_some() || cleanup.result_revision.is_none()
+        || run.review_result_revision != cleanup.result_revision { return Ok(()); }
+    let revision = cleanup.result_revision.expect("checked result revision");
+    validate_cleanup_authorization(paths, run_id, DisposalReason::ExplicitDiscard, Some(revision))?;
+    let result = crate::worker_results::WorkerResultStore::load(paths, run_id, revision)
+        .map_err(|error| CommandError::SessionFailed(format!("read interrupted discard result: {error}")))?;
+    if !result.evidence_references.iter().any(|marker| marker == &format!("explicit-discard:{}", run.parent_session_id)) { return Ok(()); }
+    sessions::transition_run_status(paths, run_id, &[crate::sessions::RunStatus::Stopped, crate::sessions::RunStatus::Failed], crate::sessions::RunStatus::Completed)?;
+    archive_released_workspace_best_effort(paths, run_id);
+    Ok(())
 }
 
 /// Move a workspace directory whose run id disagrees with its metadata out of
 /// the live namespace, so it can never be associated with another run.
 fn quarantine_workspaces_dir(root: &std::path::Path, dir: &std::path::Path, name: &str) {
-    let target = root.join(format!("orphan-{name}-{}", now_stamp().replace(':', "")));
+    if name.starts_with("orphan-") {
+        return; // already quarantined; preserve its audit location
+    }
+    let prefix = if validate_run_id(name).is_ok() { name } else { "invalid-id" };
+    let target = root.join(format!("orphan-{prefix}-{}", uuid::Uuid::new_v4().simple()));
     let _ = fs::rename(dir, target);
 }
 
@@ -7713,7 +8055,17 @@ pub(crate) fn recover_all_workers(paths: &CodeDwellerPaths) {
                     "[worker-workspace] retired workspace runtime cleanup remains pending: {error:?}"
                 );
             }
-            recover_all_with_containment(paths, containment_enabled)
+            recover_all_with_containment(paths, containment_enabled);
+            if let Err(error) = crate::workspace_assignment::report_missing_managed_workspaces_after_restart(paths) {
+                eprintln!("[workspace-records] missing-source incident reporting deferred: {error:?}");
+            }
+            if !containment_enabled {
+                match crate::runtime_facade::reap_empty_workspace_caches_after_restart(paths) {
+                    Ok(count) if count > 0 => eprintln!("[worker-workspace] reclaimed {count} empty workspace caches"),
+                    Ok(_) => {},
+                    Err(error) => eprintln!("[worker-workspace] empty cache cleanup deferred: {error}"),
+                }
+            }
         }
         Err(error) => {
             eprintln!(
@@ -7861,6 +8213,9 @@ fn recover_all_with_containment(paths: &CodeDwellerPaths, containment_enabled: b
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("orphan-") {
+            continue; // quarantine is audit evidence, not live recovery
+        }
         let Ok(Some(mut meta)) = load_meta_at(&dir.join(META_FILE)) else {
             continue; // unreadable/corrupt: leave for audit, never guess
         };
@@ -7880,7 +8235,8 @@ fn recover_all_with_containment(paths: &CodeDwellerPaths, containment_enabled: b
         if meta
             .cleanup
             .as_ref()
-            .is_some_and(|cleanup| cleanup.status == CleanupStatus::Pending)
+            .is_some_and(|cleanup| cleanup.status == CleanupStatus::Pending
+                || (cleanup.status == CleanupStatus::Failed && cleanup.failure.as_ref().is_some_and(|failure| failure.retryable)))
         {
             let cleanup = meta.cleanup.clone().expect("pending cleanup was present");
             let Some(disposal) = cleanup.disposal_reason else {
@@ -7892,12 +8248,25 @@ fn recover_all_with_containment(paths: &CodeDwellerPaths, containment_enabled: b
             if !destructive_cleanup_allowed {
                 continue;
             }
-            let _ = release_worker_workspace_with_result(
+            match release_worker_workspace_with_result(
                 paths,
                 &name,
                 disposal,
                 cleanup.result_revision,
-            );
+            ) {
+                Ok(outcome) if outcome.removed => {
+                    if let Err(error) = complete_interrupted_failed_discard(paths, &name) {
+                        eprintln!("[worker-workspace] discard finalization deferred for {name}: {error:?}");
+                    }
+                }
+                Ok(_) => {},
+                Err(error) => eprintln!("[worker-workspace] authorized cleanup retry deferred for {name}: {error:?}"),
+            }
+            continue;
+        }
+        // A non-retryable cleanup failure is not permission to reconstruct
+        // the checkout. Keep its exact failed episode available for review.
+        if meta.cleanup.as_ref().is_some_and(|cleanup| cleanup.status == CleanupStatus::Failed) {
             continue;
         }
         if meta.state == WorkspaceState::Released {
@@ -7915,6 +8284,11 @@ fn recover_all_with_containment(paths: &CodeDwellerPaths, containment_enabled: b
                 removed: false,
                 failure: None,
             });
+            if outcome.removed {
+                if let Err(error) = complete_interrupted_failed_discard(paths, &name) {
+                    eprintln!("[worker-workspace] discard finalization deferred for {name}: {error:?}");
+                }
+            }
             if matches!(
                 outcome.failure,
                 Some(CleanupFailure { category: CleanupFailureCategory::AmbiguousOwnership, .. })
@@ -7952,6 +8326,54 @@ fn recover_all_with_containment(paths: &CodeDwellerPaths, containment_enabled: b
                 }
             }
         }
+        // An accepted no-source result is equally final, without a synthetic
+        // Git integration. Recover this path separately so older accepted
+        // results stranded in ReadyForReview/TakenOver can release too.
+        if matches!(meta.state, WorkspaceState::ReadyForReview | WorkspaceState::TakenOver) {
+            if let Ok(Some(run)) = sessions::read_agent_run(paths, &name) {
+                let selected_revision = match (meta.state, run.status) {
+                    (WorkspaceState::ReadyForReview, crate::sessions::RunStatus::ReadyForReview | crate::sessions::RunStatus::Completed) => run.review_result_revision,
+                    (WorkspaceState::TakenOver, crate::sessions::RunStatus::TakenOver) => run.takeover_result_revision,
+                    _ => None,
+                };
+                if let Some(revision) = selected_revision.filter(|revision| {
+                    validate_accepted_no_source_result(paths, &meta, Some(*revision)).is_ok()
+                }) {
+                    if !destructive_cleanup_allowed {
+                        continue;
+                    }
+                    let finalized = match run.status {
+                        crate::sessions::RunStatus::ReadyForReview => {
+                            sessions::set_run_status(paths, &name, crate::sessions::RunStatus::Completed).is_ok()
+                        }
+                        crate::sessions::RunStatus::Completed => true,
+                        crate::sessions::RunStatus::TakenOver => {
+                            // If custody is still with this checkout, prove the
+                            // source is unchanged before restoring the parent.
+                            let marker = sessions::session_active_takeover_run_id(paths, &meta.parent_session_id);
+                            let can_restore = match marker {
+                                Ok(Some(ref id)) if id == &name => {
+                                    let _lease = acquire_workspace_mutation_lease_for_checkout(&meta.worktree_path);
+                                    verify_accepted_no_source_checkout(paths, &meta).is_ok()
+                                }
+                                Ok(None) => true,
+                                _ => false,
+                            };
+                            can_restore && finish_takeover_custody_restoration(paths, &meta.parent_session_id, &name).is_ok()
+                        }
+                        _ => false,
+                    };
+                    if finalized {
+                        if let Err(error) = release_worker_workspace_with_result(paths, &name, DisposalReason::AcceptedResult, Some(revision)) {
+                            eprintln!("[worker-workspace] accepted no-source cleanup deferred for {name}: {error:?}");
+                        }
+                    }
+                    // Never reconstruct an accepted checkout, including a
+                    // partial cleanup that needs a later verified retry.
+                    continue;
+                }
+            }
+        }
         // Integration durably complete but the run lifecycle is pending (crash
         // between integration and finalization): finish the lifecycle. The
         // acceptance/finalize was user-authorized — the integration commit is
@@ -7972,7 +8394,7 @@ fn recover_all_with_containment(paths: &CodeDwellerPaths, containment_enabled: b
                     let result_allows_cleanup = match run.capability_lease.as_ref() {
                         None => true, // legacy pre-P6.5 lifecycle
                         Some(_) => selected_revision.is_some_and(|revision| {
-                            crate::worker_results::WorkerResultStore::accepted_result_cleanup_eligible(
+                            crate::worker_results::WorkerResultStore::accepted_private_workspace_cleanup_eligible(
                                 paths,
                                 &name,
                                 revision,
@@ -12527,6 +12949,35 @@ mod tests {
             .filter(|n| n.starts_with("orphan-"))
             .collect();
         assert_eq!(orphans.len(), 1, "quarantined for audit, not deleted");
+        // Reproduce the old repeated quarantine prefixes. Long audit names
+        // cannot block new allocations and must not be renamed again.
+        let old = root.join(&orphans[0]);
+        let long = root.join(format!("orphan-{}-{}", "orphan-".repeat(15), fx.run_id));
+        std::fs::rename(&old, &long).unwrap();
+        let retained = std::fs::read(long.join(META_FILE)).unwrap();
+        // This legacy fixture's checkout moved with its metadata, so its
+        // actual bytes are counted through the quarantined scratch root.
+        assert!(long.join(CHECKOUT_DIR).is_dir());
+        assert!(!PathBuf::from(&fx.meta.worktree_path).exists());
+        assert!(managed_workspace_roots_for_resource_accounting(&fx.paths).is_ok());
+        assert!(managed_run_scratch_roots_for_resource_accounting(&fx.paths).unwrap().contains(&long));
+        // Modern external checkout layout: quarantining metadata does not
+        // relocate the checkout. Keep counting it if it still exists.
+        let external = fx._temp.path().join("external-retained-checkout");
+        std::fs::create_dir_all(&external).unwrap();
+        let other = root.join(format!("orphan-{}-external", "orphan-".repeat(15)));
+        std::fs::create_dir_all(&other).unwrap();
+        let mut external_meta: WorkerWorkspaceMeta = serde_json::from_slice(&retained).unwrap();
+        external_meta.worktree_path = external.to_string_lossy().to_string();
+        let external_bytes = serde_json::to_vec(&external_meta).unwrap();
+        std::fs::write(other.join(META_FILE), &external_bytes).unwrap();
+        assert!(managed_workspace_roots_for_resource_accounting(&fx.paths).unwrap().contains(&external));
+        crate::worker_execution::check_new_managed_checkout_admission(&fx.paths).unwrap();
+        recover_all(&fx.paths);
+        assert_eq!(std::fs::read(long.join(META_FILE)).unwrap(), retained);
+        assert_eq!(std::fs::read(other.join(META_FILE)).unwrap(), external_bytes);
+        assert!(managed_workspace_roots_for_resource_accounting(&fx.paths).unwrap().contains(&external));
+        crate::worker_execution::check_new_managed_checkout_admission(&fx.paths).unwrap();
     }
 
     #[test]

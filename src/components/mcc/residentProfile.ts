@@ -1,5 +1,5 @@
 import type { ModelProfile } from "../../ipc/sidecar";
-import { effectiveAdaptiveRamMode, parseSpecTypes, resolveKvContext } from "../modelControlSettings";
+import { effectiveAdaptiveRamMode, effectiveSplitMode, parseSpecTypes, resolveKvContext } from "../modelControlSettings";
 
 /** A stable comparison of launch settings rather than serialized object
  * identity. Native profiles contain nulls, f32 ratios, and probe metadata;
@@ -7,13 +7,13 @@ import { effectiveAdaptiveRamMode, parseSpecTypes, resolveKvContext } from "../m
 function launchSettings(profile: ModelProfile, gpuCount: number) {
   const kv = resolveKvContext(profile);
   const offload = profile.gpuLayersMode ?? "manual";
-  const splitMode = profile.splitMode ?? "layer";
+  const splitMode = effectiveSplitMode(profile);
   const fitting = offload === "adaptive" || offload === "auto";
   const spec = parseSpecTypes(profile.specType);
   const cachePrompt = profile.cachePrompt ?? true;
   return {
     offload,
-    pipelineParallelism: profile.pipelineParallelism ?? null,
+    pipelineParallelism: profile.pipelineParallelism === undefined ? false : profile.pipelineParallelism,
     adaptiveRamOffload: effectiveAdaptiveRamMode(profile) !== "off",
     adaptiveRamMode: effectiveAdaptiveRamMode(profile),
     contextMode: profile.contextMode ?? "custom",
@@ -34,7 +34,7 @@ function launchSettings(profile: ModelProfile, gpuCount: number) {
     ubatchSize: profile.ubatchSize ?? 512,
     threads: profile.threads || null,
     seed: profile.seed ?? -1,
-    mmap: profile.mmap ?? true,
+    mmap: profile.mmap ?? false,
     mlock: profile.mlock ?? false,
     fit: profile.fit ?? true,
     fitTarget: offload === "adaptive" ? 0 : profile.fitTarget ?? 0,

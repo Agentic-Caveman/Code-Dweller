@@ -825,6 +825,7 @@ mod host_injection_tests {
             _language: LanguageKey,
         ) -> Result<LanguageSessionConfig, SymbolError> {
             self.configs.fetch_add(1, Ordering::AcqRel);
+            tokio::task::yield_now().await;
             Err(SymbolError::new(SymbolErrorCode::ComponentMissing, "no session in this test"))
         }
     }
@@ -874,6 +875,39 @@ mod host_injection_tests {
         assert_eq!(error.code, SymbolErrorCode::ToolsDisabled);
         assert_eq!(configs.load(Ordering::Acquire), 0);
         assert_eq!(std::fs::read(&activation).unwrap(), record);
+    }
+
+    #[tokio::test]
+    async fn concurrent_status_calls_share_the_completed_restoration_result() {
+        let registry = crate::project::ProjectRegistry::new();
+        let root = workspace();
+        let state_root = tempfile::tempdir().unwrap();
+        let lease = registry.lease(root.path()).unwrap();
+        let activation = state_root.path().join("symbols").join("projects")
+            .join(&lease.identity().project_id).join("activation-v1.json");
+        std::fs::create_dir_all(activation.parent().unwrap()).unwrap();
+        std::fs::write(&activation, serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1, "projectId": lease.identity().project_id.clone(),
+            "enabled": true, "languages": ["rust"],
+        })).unwrap()).unwrap();
+        let configs = Arc::new(AtomicUsize::new(0));
+        let manager = SymbolRuntimeManager::new(
+            Arc::new(CountingProvider { configs: Arc::clone(&configs) }),
+            Arc::new(StubTrust),
+            Arc::new(SymbolApprovalBroker::default()),
+            Arc::new(StubArtifacts),
+            state_root.path().to_path_buf(),
+            Arc::new(StubEvidence),
+            Arc::new(StubEvents),
+        );
+        let symbols = ProjectSymbols::new(Some(manager.project(&lease).unwrap()), lease.identity().clone());
+        let (first, second) = tokio::join!(symbols.status(), symbols.status());
+        let first = first.unwrap_err();
+        let second = second.unwrap_err();
+        assert_eq!(first.code, SymbolErrorCode::ComponentMissing);
+        assert_eq!(second.code, first.code);
+        assert_eq!(second.message, first.message);
+        assert_eq!(configs.load(Ordering::Acquire), 1);
     }
 }
 

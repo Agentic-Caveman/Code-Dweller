@@ -214,9 +214,9 @@ if (LANE === "cuda" && upstreamTag === "b12815") {
       throw new Error("placement-management capability does not match the exact runtime binaries");
     }
     const calibration = JSON.parse(readFileSync(join(SOURCE, "context-calibration.json"), "utf8"));
-    if (calibration.schema !== 1 || calibration.protocol !== "context-calibration-v7"
+    if (calibration.schema !== 1 || calibration.protocol !== "context-calibration-v8"
       || !["pipelineControl", "embeddedMtpMetadata", "embeddedMtpRetainedWeights",
-        "retainedAllocationProof", "retainedPipelineBatch", "retainedInteractiveComparison"]
+        "retainedAllocationProof", "retainedPipelineBatch", "retainedInteractiveComparison", "retainedVisionExecution"]
         .every((name) => calibration[name] === true)
       || !["llama-calibrate-context.exe", "llama.dll", "llama-common.dll", "ggml-cuda.dll",
         "mtmd.dll", "llama-server-impl.dll"].every((name) => calibration.files?.[name])

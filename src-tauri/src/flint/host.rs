@@ -94,6 +94,20 @@ pub struct CredentialSpend {
 /// The credential role a `curl -u` password is approved under.
 pub const BASIC_AUTH_ROLE: &str = "basic-auth";
 
+/// Session-wide read authority is unavailable, not merely denied for this
+/// particular path. A recursive reader must stop instead of retrying every
+/// descendant. The host still owns the actual authorization decision.
+#[derive(Debug)]
+pub(crate) struct ReadAuthorityUnavailable(pub(crate) String);
+
+impl std::fmt::Display for ReadAuthorityUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadAuthorityUnavailable {}
+
 /// The narrow host interface Flint core executes against.
 pub trait FlintHost: Sync {
     /// Native host launches can keep ordinary child-process discovery without

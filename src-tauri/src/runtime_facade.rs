@@ -782,6 +782,53 @@ pub(crate) fn remove_workspace_cache(
     Ok(())
 }
 
+/// Startup-only, after execution owners and disabled containment grants have
+/// been reconciled. Reclaim empty cache trees (including orphan incarnations)
+/// without removing any file, link, or directory carrying durable ACL state.
+pub(crate) fn reap_empty_workspace_caches_after_restart(
+    paths: &crate::paths::CodeDwellerPaths,
+) -> Result<usize, String> {
+    if crate::execution_containment::read_settings(paths)?.enabled
+        || crate::worker_execution::has_unresolved_quarantined_owner_evidence(paths)? {
+        return Ok(0);
+    }
+    fn empty_dirs(root: &Path, dirs: &mut Vec<PathBuf>) -> Result<bool, String> {
+        let metadata = std::fs::symlink_metadata(root).map_err(|error| error.to_string())?;
+        if !metadata.is_dir() || runtime_metadata_is_reparse(&metadata) { return Ok(false); }
+        for child in std::fs::read_dir(root).map_err(|error| error.to_string())? {
+            let child = child.map_err(|error| error.to_string())?;
+            if !empty_dirs(&child.path(), dirs)? { return Ok(false); }
+        }
+        dirs.push(root.to_path_buf());
+        Ok(true)
+    }
+    // Durable SID records can remain after a failed disabled-mode contraction.
+    // Defer the sweep while any such evidence remains, never guess at its ACLs.
+    for name in ["worker-containment", "workspace-source-capabilities"] {
+        let root = paths.data_root.join(name);
+        match std::fs::symlink_metadata(&root) {
+            Ok(_) => if !empty_dirs(&root, &mut Vec::new())? { return Ok(0); },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let mut removed = 0;
+    for cache in workspace_cache_roots_for_resource_accounting(&paths.data_root)? {
+        if crate::sandbox_account::sandbox_ordinary_access_overlaps_path(&paths.data_root, &cache)? { continue; }
+        let mut dirs = Vec::new();
+        if !empty_dirs(&cache, &mut dirs)? { continue; }
+        // remove_dir is non-recursive and fails if a late writer adds bytes.
+        // No recursive deletion is used for this maintenance operation.
+        for dir in dirs {
+            verify_real_directory(&dir, "empty workspace cache").map_err(|error| error.to_string())?;
+            std::fs::remove_dir(&dir).map_err(|error| format!("remove empty workspace cache {}: {error}", dir.display()))?;
+        }
+        if let Some(parent) = cache.parent() { let _ = std::fs::remove_dir(parent); }
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 /// Enumerate exact workspace/environment cache roots for managed-storage
 /// accounting. The scan never follows reparse/symlink entries. Suspicious
 /// entries fail closed instead of being silently omitted from accounting.
@@ -1133,7 +1180,7 @@ pub(crate) fn git_safe_directory_root(
 mod tests {
     use super::{
         apply_facade_env, apply_git_compat_env, create_execution_facade, git_safe_directory_root,
-        dir_size, reap_stale_facades, remove_execution_facade, validate_owner_id,
+        dir_size, ensure_workspace_cache, reap_empty_workspace_caches_after_restart, reap_stale_facades, remove_execution_facade, validate_owner_id,
         FACADE_MAX_EXECUTIONS_PER_HOST,
     };
 
@@ -1192,6 +1239,25 @@ mod tests {
 
         assert_eq!(dir_size(removed).unwrap(), 0);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn empty_cache_restart_reaps_only_empty_incarnations_and_recreates_on_demand() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = crate::worker_workspace::paths_for_test(temp.path());
+        std::fs::create_dir_all(&paths.data_root).unwrap();
+        let empty = crate::workspace_assignment::WorkspaceRef { workspace_id: "workspace-empty-test".into(), incarnation: "inc-empty-test".into() };
+        let nonempty = crate::workspace_assignment::WorkspaceRef { workspace_id: "workspace-content-test".into(), incarnation: "inc-content-test".into() };
+        let empty_root = ensure_workspace_cache(&paths.data_root, &empty).unwrap();
+        let content_root = ensure_workspace_cache(&paths.data_root, &nonempty).unwrap();
+        std::fs::write(content_root.join("cargo").join("cache.bin"), b"preserved").unwrap();
+        assert_eq!(reap_empty_workspace_caches_after_restart(&paths).unwrap(), 1);
+        assert!(!empty_root.exists());
+        assert_eq!(std::fs::read(content_root.join("cargo").join("cache.bin")).unwrap(), b"preserved");
+        assert_eq!(reap_empty_workspace_caches_after_restart(&paths).unwrap(), 0);
+        let recreated = ensure_workspace_cache(&paths.data_root, &empty).unwrap();
+        assert_eq!(recreated, empty_root);
+        assert!(recreated.join("cargo").is_dir());
     }
 
     #[test]

@@ -782,7 +782,7 @@ function SessionInboxRuntime() {
         // phantom ordinary-chat store for a delegated-run session.
         const store = findChatHistoryStore(sessionId);
         if (!store) return;
-        void store.getState().reconcileSession(sessionId).catch((error) =>
+        void store.getState().reconcileSession(sessionId).then(() => store.getState().refreshUnreadInput()).catch((error) =>
           console.error("[session-inbox] failed to reconcile delivered run message:", error));
         return;
       }
@@ -1197,7 +1197,12 @@ function App() {
       <VisionWarningDialog />
       <ModelChangeGateModal />
       <FirstRunFlow />
-      <AppUpdateRuntime />
+      <AppUpdateRuntime onOpenRuntime={() => {
+        setActiveView("models");
+        window.requestAnimationFrame(() => window.dispatchEvent(new CustomEvent(MODEL_CONTROL_TAB_EVENT, {
+          detail: { tab: "Integrations", integrationSection: "local-runtime" },
+        })));
+      }} />
       <Activity mode={activeView === "chat" ? "visible" : "hidden"}>
         {workstationReady ? <SessionWorkspaceLayout setActiveView={setActiveView} navigationCollapsed={navigationCollapsed} onToggleNavigation={toggleNavigation} /> : <div role="status">Opening workstation…</div>}
       </Activity>
@@ -3333,7 +3338,7 @@ function SessionWorkspaceLayout({
             )}
             {activeRun && activeRun.run.fallout?.disposition === "unresolved" && (
               <div className="pointer-events-none absolute right-2 top-10 z-[70] mt-[72px] max-w-md rounded-control border border-[var(--glass-border)] bg-[rgba(20,20,24,0.92)] px-3 py-2 text-label text-[var(--text-primary)] shadow-lg">
-                Unresolved command fallout (Worker Result r{activeRun.run.fallout.resultRevision}) — the private workspace is retained until the fallout receives an explicit disposition.
+                Unresolved command fallout (Worker Result r{activeRun.run.fallout.resultRevision}) — historical command effects remain unreviewed; private workspace cleanup is tracked separately.
               </div>
             )}
             {activeRun && activeRun.run.workerTruthUnavailable && (
@@ -6265,6 +6270,8 @@ export function InteractiveChatTimelineBubble({
   // here means the message genuinely has not been read by a model yet.
   const queuedItemId = chatStore((state) => state.unreadInputByMessageId[message.id]);
   const pendingQueuedItemId = chatStore((state) => state.pendingInputByMessageId[message.id]);
+  const interruptibleQueuedItemId = chatStore((state) => state.interruptibleInputByMessageId[message.id]);
+  const queuedAgentGuidance = chatStore((state) => state.queuedAgentInputByMessageId[message.id]);
   const interruptQueuedInput = chatStore((state) => state.interruptQueuedInput);
   const editPendingInput = chatStore((state) => state.editPendingInput);
   const removePendingInput = chatStore((state) => state.removePendingInput);
@@ -6532,7 +6539,7 @@ export function InteractiveChatTimelineBubble({
         detail: { sessionId: chatSessionId },
       }));
     } catch (error) {
-      setActionError(String(error));
+      setActionError(describeError(error));
     } finally {
       setQueuedActionBusy(false);
     }
@@ -6687,15 +6694,28 @@ export function InteractiveChatTimelineBubble({
             <span data-chat-message-queued="true" className="text-meta text-[var(--text-muted)]">
               queued
             </span>
-            <button
+            {interruptibleQueuedItemId && <button
               type="button"
-              data-chat-interrupt-queued={queuedItemId}
-              title="Stop what the agent is doing and answer this message now"
-              onClick={() => void interruptQueuedInput(queuedItemId)}
+              data-chat-interrupt-queued={interruptibleQueuedItemId}
+              title="Interrupt the active turn, or resume a paused worker with this message"
+              disabled={queuedActionBusy}
+              onClick={async () => {
+                setQueuedActionBusy(true);
+                setActionError(null);
+                try {
+                  if (!await interruptQueuedInput(interruptibleQueuedItemId)) {
+                    setActionError(chatStore.getState().lastError ?? "The queued message could not be interrupted.");
+                  }
+                } catch (error) {
+                  setActionError(describeError(error));
+                } finally {
+                  setQueuedActionBusy(false);
+                }
+              }}
               className="border-0 bg-transparent p-0 text-meta font-semibold text-[var(--mode-accent)] opacity-80 transition-opacity duration-150 hover:opacity-100 focus-visible:opacity-100"
             >
               Interrupt
-            </button>
+            </button>}
             {pendingQueuedItemId && (
               removeQueuedConfirm ? (
                 <>
@@ -6707,7 +6727,7 @@ export function InteractiveChatTimelineBubble({
                       try {
                         await removePendingInput(message.id);
                       } catch (error) {
-                        setActionError(String(error));
+                        setActionError(describeError(error));
                         setRemoveQueuedConfirm(false);
                       } finally {
                         setQueuedActionBusy(false);
@@ -6869,9 +6889,9 @@ export function InteractiveChatTimelineBubble({
           </button>
           <button
             type="button"
-            title={pendingQueuedItemId ? "Edit queued message in composer" : "Edit"}
+            title={pendingQueuedItemId ? (queuedAgentGuidance ? "Edit as your own message in the composer" : "Edit queued message in composer") : "Edit"}
             data-chat-edit-button
-            disabled={queuedActionBusy || (isStreaming && !pendingQueuedItemId)}
+            disabled={queuedActionBusy || (!!queuedItemId && !pendingQueuedItemId) || (isStreaming && !pendingQueuedItemId)}
             onClick={() => {
               if (pendingQueuedItemId) {
                 void handleQueuedEdit();
@@ -7272,6 +7292,9 @@ function ChatBubble({
   });
   const providerWaiting = useSessionRuntimeStore((state) =>
     Boolean(runtimeSessionId && state.bySession[runtimeSessionId]?.status === "waiting_provider")
+  );
+  const providerRecovery = useSessionRuntimeStore((state) =>
+    runtimeSessionId ? state.bySession[runtimeSessionId]?.providerRecovery : undefined
   );
   const storeSendMessage = chatStore((state) => state.sendMessage);
   const storeStopActive = chatStore((state) => state.stopActive);
@@ -8650,9 +8673,12 @@ function ChatBubble({
         />
 
         <SttWaveIndicator recording={isRecording} busy={voiceBusy} level={micLevel} />
-        {providerWaiting && (
+        {(providerWaiting || providerRecovery?.result === "resuming" || providerRecovery?.result === "recovered" || providerRecovery?.result === "exhausted") && (
           <div role="status" className="text-meta text-[var(--text-secondary)]">
-            Provider unavailable — automatically retrying. Completed work is preserved.
+            {providerRecovery?.result === "recovered" ? "Model connection recovered. Completed work is preserved."
+              : providerRecovery?.result === "exhausted" ? "Model connection recovery exhausted. Completed work is preserved."
+              : providerRecovery?.result === "resuming" ? "Resuming model connection. Completed work is preserved."
+              : `Provider unavailable — automatically retrying${providerRecovery?.result === "retrying" && providerRecovery.attempt && providerRecovery.limit ? ` (${providerRecovery.attempt}/${providerRecovery.limit})` : ""}. Completed work is preserved.`}
           </div>
         )}
         {sendError && <div className="mb-2 text-body font-semibold text-[var(--status-red)]">{sendError}</div>}

@@ -2746,6 +2746,7 @@ fn spawn_assigned_program_with_lease_policy(
         return Err(format!("private Git metadata cleanup failed: {error}"));
     }
     if let Some(error) = ancestor_cleanup_error { return Err(format!("ancestor metadata cleanup requires recovery: {error}")); }
+    crate::worker_execution::retire_settled_execution_owner_best_effort(paths, &owner_id);
     if let Some(reason) = resource_interruption {
         return Err(format!(
             "{} {reason}",
@@ -3170,6 +3171,19 @@ pub(crate) fn authorize_session_runtime_read_with_protected_permission(
     logical_path: &Path,
     protected_permission: bool,
 ) -> std::io::Result<()> {
+    authorize_session_runtime_read_with_registry_pool(paths, session_id, containment, identity, logical_path, protected_permission, None)
+}
+
+pub(crate) fn authorize_session_runtime_read_with_registry_pool(
+    paths: &crate::paths::CodeDwellerPaths,
+    session_id: &str,
+    containment: Option<crate::execution_containment::ContainmentMode>,
+    identity: &str,
+    logical_path: &Path,
+    protected_permission: bool,
+    pool: Option<&crate::workspace_assignment::WorkspaceRegistryReadPool>,
+) -> std::io::Result<()> {
+    use crate::flint::host::ReadAuthorityUnavailable;
     if crate::path_safety::is_within(identity, &crate::path_safety::resolve_for_containment(
         &paths.logs.join("background-commands").join("output"),
     )) {
@@ -3185,30 +3199,39 @@ pub(crate) fn authorize_session_runtime_read_with_protected_permission(
             crate::execution_containment::ContainmentMode::Host
         },
     };
-    let ordinary_host_read = mode == crate::execution_containment::ContainmentMode::Host
+    // The ordinary-host fallback is only relevant outside an assigned or
+    // explicitly granted read scope. Avoid classifying every in-scope file
+    // against the protected path policy twice.
+    let ordinary_host_read = || mode == crate::execution_containment::ContainmentMode::Host
         && (protected_permission || !crate::path_safety::is_within(identity, &crate::path_safety::resolve_for_containment(&paths.data_root)))
         && (protected_permission || !crate::protected_boundary::classify_action("read_file", &std::collections::BTreeMap::from([
             ("path".to_string(), serde_json::json!(identity)),
         ]), paths).protected_boundary);
-    let assignment = match crate::workspace_assignment::resolve_execution_assignment(paths, session_id) {
+    let assignment = match crate::workspace_assignment::resolve_read_authority(paths, session_id, pool) {
         Ok(assignment) => assignment,
         Err(crate::workspace_assignment::WorkspaceAssignmentError::UnassignedOwner { .. }) => {
             let state = crate::sessions::read_session_workspace_state(paths, session_id)
-                .map_err(|error| std::io::Error::other(format!("read authority: {error:?}")))?;
+                .map_err(|error| std::io::Error::other(ReadAuthorityUnavailable(format!("read authority: {error:?}"))))?;
             let status = crate::workspace_assignment::workspace_status_for_session(paths, session_id)
-                .map_err(|error| std::io::Error::other(format!("read authority: {error:?}")))?;
-            if ordinary_host_read
+                .map_err(|error| std::io::Error::other(ReadAuthorityUnavailable(format!("read authority: {error:?}"))))?;
+            let rootless_host = mode == crate::execution_containment::ContainmentMode::Host
                 && state.as_ref().is_some_and(|state| state.run.is_none() && state.workspace_assignment.is_none()
                     && state.active_takeover_run_id.is_none())
                 && status.policy.as_ref().is_some_and(|policy| !policy.isolate_main_agent)
-                && matches!(status.resolution.as_str(), "rootless" | "unassigned")
-            {
+                && matches!(status.resolution.as_str(), "rootless" | "unassigned");
+            if rootless_host && ordinary_host_read() {
                 return Ok(());
             }
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-                "read_authority_denied(boundary=execution-assignment): no authorized read workspace is available"));
+            let message = "read_authority_denied(boundary=execution-assignment): no authorized read workspace is available";
+            // A rootless ordinary-host owner may still read a different,
+            // unprotected path. Only an owner-wide denial ends the walk.
+            return Err(if rootless_host {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, message)
+            } else {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, ReadAuthorityUnavailable(message.into()))
+            });
         }
-        Err(error) => return Err(std::io::Error::other(format!("resolve Flint read authority: {error:?}"))),
+        Err(error) => return Err(std::io::Error::other(ReadAuthorityUnavailable(format!("resolve Flint read authority: {error:?}")))),
     };
     let main = assignment.owner_kind == crate::workspace_assignment::AssignmentOwnerKind::MainSession;
     let root = Path::new(&assignment.effective_root);
@@ -3219,8 +3242,11 @@ pub(crate) fn authorize_session_runtime_read_with_protected_permission(
     // authorization denial (PermissionDenied -> IoDenied) is unchanged for
     // everything still outside the set. Write authority is narrower and is
     // judged by the bound-mutation authority, never here.
-    let writable = crate::workspace_assignment::effective_additional_readable_scopes(&assignment);
-    if bound_target_is_authorized(root, identity, &writable) {
+    if bound_target_is_authorized(root, identity, &[]) {
+        return Ok(());
+    }
+    let writable = assignment.additional_readable_scopes();
+    if writable.iter().any(|scope| crate::path_safety::is_within(identity, scope)) {
         return Ok(());
     }
     // Tracked folders are per-Main-session capabilities; read them at the
@@ -3236,7 +3262,7 @@ pub(crate) fn authorize_session_runtime_read_with_protected_permission(
     // policy, not an implicit folder sandbox. Isolation and containment
     // retain their explicit read scopes; app internals remain brokered.
     if main && assignment.placement == crate::workspace_assignment::WorkspacePlacement::MainDirect
-        && ordinary_host_read
+        && ordinary_host_read()
     {
         return Ok(());
     }

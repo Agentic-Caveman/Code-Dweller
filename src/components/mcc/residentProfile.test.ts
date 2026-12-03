@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { defaultModelProfile } from "../../ipc/modelControl";
 import type { ModelProfile } from "../../ipc/sidecar";
 import { residentProfileNeedsReload } from "./residentProfile";
+import { disabledSplitModes, effectiveSplitMode } from "../modelControlSettings";
 
 const resident: ModelProfile = {
   ...defaultModelProfile(), gpuLayersMode: "adaptive", parallel: 1,
@@ -11,6 +12,8 @@ const resident: ModelProfile = {
 describe("resident model reload detection", () => {
   it("defaults the manual fit target to zero", () => {
     expect(defaultModelProfile().fitTarget).toBe(0);
+    expect(defaultModelProfile().mmap).toBe(false);
+    expect(defaultModelProfile().pipelineParallelism).toBe(false);
   });
 
   it("detects the reported 4096 to 131072 context edit even on a fresh mount", () => {
@@ -46,16 +49,29 @@ describe("resident model reload detection", () => {
   it("detects the other editable server settings that require reload", () => {
     const edits: Partial<ModelProfile>[] = [
       { parallel: 4 }, { pipelineParallelism: true }, { kvMode: "reserved", contextPerSlot: 4096 },
-      { gpuLayersMode: "auto" }, { adaptiveRamOffload: true }, { splitMode: "row" },
+      { gpuLayersMode: "auto" }, { adaptiveRamOffload: true },
       { cacheTypeK: "q8_0" }, { cacheTypeV: "q8_0" }, { batchSize: 512 },
       { ubatchSize: 128 }, { fit: false }, { flashAttention: false },
       { cacheRam: 0 }, { cachePrompt: false }, { cacheReuse: 32 },
       { vision: false }, { mmproj: "projector.gguf" }, { specType: "draft-mtp" },
-      { threads: 8 }, { seed: 42 }, { mmap: false }, { mlock: true },
+      { threads: 8 }, { seed: 42 }, { mmap: true }, { mlock: true },
       { warmup: true }, { perf: true }, { nCpuMoe: 2 }, { moeCacheMib: 512 },
     ];
     for (const patch of edits) {
       expect(residentProfileNeedsReload(resident, { ...resident, ...patch }, 2), JSON.stringify(patch)).toBe(true);
+    }
+  });
+
+  it("locks adaptive to Layer, preserving manual split settings for other modes", () => {
+    for (const splitMode of ["none", "row", "tensor", "layer"] as const) {
+      const saved = { ...resident, splitMode, mainGpu: 1 };
+      expect(effectiveSplitMode(saved)).toBe("layer");
+      expect(disabledSplitModes(saved)).toEqual(["row", "tensor", "none"]);
+      expect(residentProfileNeedsReload(resident, saved, 2)).toBe(false);
+      expect(saved.splitMode).toBe(splitMode);
+      const manual = { ...saved, gpuLayersMode: "manual" as const };
+      expect(effectiveSplitMode(manual)).toBe(splitMode);
+      expect(disabledSplitModes(manual)).toEqual([]);
     }
   });
 

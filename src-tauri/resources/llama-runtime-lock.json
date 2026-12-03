@@ -8,174 +8,174 @@
       "upstreamCommit": "2a8bf0f593472159d8805e9c2a6efb482634db05",
       "sourceArchitectureSha256": "9eaadb350718021c1f60ad4a215d64693bc269d75e360feadd4f160eea6b8749",
       "sourceArchitectureCount": 182,
-      "version": "cuda-c51be3043064",
-      "manifestSha256": "6cbd836971f0251732731ce0b089472560224533bde7e026246183b3a89af612",
-      "componentSha256": "21571d01f3d814a91f321a5d8aead510857b35b838a48f043098692f2d486a67",
+      "version": "cuda-324a43865163",
+      "manifestSha256": "3842897324d12fdfb3a61bd52525aae0676ad7ea7951763ee6d2449819d532e5",
+      "componentSha256": "e865e9a75094727b243f80992307cae34b52ae930ffe48a331271d659bcbaeb3",
       "files": [
         {
           "path": "LICENSE.llama.cpp.txt",
-          "bytes": 1078,
-          "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+          "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+          "bytes": 1078
         },
         {
           "path": "llama/cuda/LICENSE-NVIDIA-CCCL",
-          "bytes": 22452,
-          "sha256": "f96f51edda77fb9897de29d924d615e6bd153f4969db85fc6b7a22d7a624631e"
+          "sha256": "f96f51edda77fb9897de29d924d615e6bd153f4969db85fc6b7a22d7a624631e",
+          "bytes": 22452
         },
         {
           "path": "llama/cuda/LICENSE-NVIDIA-CUDA",
-          "bytes": 82497,
-          "sha256": "b305b6a8403837284106bed3b03aca0f7692ee321895a21aa9091757a5eebd64"
+          "sha256": "b305b6a8403837284106bed3b03aca0f7692ee321895a21aa9091757a5eebd64",
+          "bytes": 82497
         },
         {
           "path": "llama/cuda/LICENSE-NVIDIA-NVTX",
-          "bytes": 68070,
-          "sha256": "088381bc2d891e719a2a9398645b00bb45f3b24231473a8283ac7e3e66b8a028"
+          "sha256": "088381bc2d891e719a2a9398645b00bb45f3b24231473a8283ac7e3e66b8a028",
+          "bytes": 68070
         },
         {
           "path": "llama/cuda/context-calibration.json",
-          "bytes": 2650,
-          "sha256": "65d28cd9b2d083053c2e427dbe56fc63ce2d1a0c17035a2eae1f05be4c12047f"
+          "sha256": "ac98ebd0c733159d4599130f1c2f5f68ce6fd30951975a1a50a49bbd5697eb29",
+          "bytes": 2686
         },
         {
           "path": "llama/cuda/cublas64_13.dll",
-          "bytes": 55212656,
-          "sha256": "db5a1d5a0ed0ef126e005fc7449d3584353aaeb8739a18d716fe74be1254a3da"
+          "sha256": "db5a1d5a0ed0ef126e005fc7449d3584353aaeb8739a18d716fe74be1254a3da",
+          "bytes": 55212656
         },
         {
           "path": "llama/cuda/cublasLt64_13.dll",
-          "bytes": 499102832,
-          "sha256": "ca478e1ea932f883ef4fc284f8f33d910079df4e77f9a2ec38d9b4387795f96f"
+          "sha256": "ca478e1ea932f883ef4fc284f8f33d910079df4e77f9a2ec38d9b4387795f96f",
+          "bytes": 499102832
         },
         {
           "path": "llama/cuda/cudart64_13.dll",
-          "bytes": 551024,
-          "sha256": "16ab35d8150b6105b7e49da264d360db4ece090157ad48d226c1dc7254136008"
+          "sha256": "16ab35d8150b6105b7e49da264d360db4ece090157ad48d226c1dc7254136008",
+          "bytes": 551024
         },
         {
           "path": "llama/cuda/ggml-base.dll",
-          "bytes": 717312,
-          "sha256": "3f5fc566fac20da2af0eb9f44123ef589dc8ecdb7ebfc86e1addebbdc47def58"
+          "sha256": "3f5fc566fac20da2af0eb9f44123ef589dc8ecdb7ebfc86e1addebbdc47def58",
+          "bytes": 717312
         },
         {
           "path": "llama/cuda/ggml-cpu-alderlake.dll",
-          "bytes": 1103872,
-          "sha256": "748efbc2c399def26bacfda828f4438efc213fb3fb5c626d36a69a8879b5ce29"
+          "sha256": "748efbc2c399def26bacfda828f4438efc213fb3fb5c626d36a69a8879b5ce29",
+          "bytes": 1103872
         },
         {
           "path": "llama/cuda/ggml-cpu-cannonlake.dll",
-          "bytes": 1229824,
-          "sha256": "7dd4e4507d7b2381035d2ee2dbd92ccbee348fec17e4f89ae065ff5e80a2fff0"
+          "sha256": "7dd4e4507d7b2381035d2ee2dbd92ccbee348fec17e4f89ae065ff5e80a2fff0",
+          "bytes": 1229824
         },
         {
           "path": "llama/cuda/ggml-cpu-cascadelake.dll",
-          "bytes": 1231360,
-          "sha256": "db92c5094f534f6ad8829f58d65f24ade74bc10963e838759af83c157f96a64c"
+          "sha256": "db92c5094f534f6ad8829f58d65f24ade74bc10963e838759af83c157f96a64c",
+          "bytes": 1231360
         },
         {
           "path": "llama/cuda/ggml-cpu-haswell.dll",
-          "bytes": 1105408,
-          "sha256": "8b6ab857c128343aa4651a685784ec15e13992e9386fc153140448a5eb50cb92"
+          "sha256": "8b6ab857c128343aa4651a685784ec15e13992e9386fc153140448a5eb50cb92",
+          "bytes": 1105408
         },
         {
           "path": "llama/cuda/ggml-cpu-icelake.dll",
-          "bytes": 1230848,
-          "sha256": "62767ceaa7641dcaf33592c52b09e70e1f672a94ce1eb3892eba565e109911cf"
+          "sha256": "62767ceaa7641dcaf33592c52b09e70e1f672a94ce1eb3892eba565e109911cf",
+          "bytes": 1230848
         },
         {
           "path": "llama/cuda/ggml-cpu-sandybridge.dll",
-          "bytes": 1089024,
-          "sha256": "309b3ab8fdd9dd6ba44c6686b968bd63f1ef4dd9178e887879eb20b40efb0f10"
+          "sha256": "309b3ab8fdd9dd6ba44c6686b968bd63f1ef4dd9178e887879eb20b40efb0f10",
+          "bytes": 1089024
         },
         {
           "path": "llama/cuda/ggml-cpu-skylakex.dll",
-          "bytes": 1229824,
-          "sha256": "24f2cb970dd01363fe01072fbc37f3fd318f0198b29084aa725f3d98c3fa4e62"
+          "sha256": "24f2cb970dd01363fe01072fbc37f3fd318f0198b29084aa725f3d98c3fa4e62",
+          "bytes": 1229824
         },
         {
           "path": "llama/cuda/ggml-cpu-sse42.dll",
-          "bytes": 850432,
-          "sha256": "1be0441a1a0fdcc9df3c679b6510ffef94307116e7150e5d38c7a0caf58226f7"
+          "sha256": "1be0441a1a0fdcc9df3c679b6510ffef94307116e7150e5d38c7a0caf58226f7",
+          "bytes": 850432
         },
         {
           "path": "llama/cuda/ggml-cpu-x64.dll",
-          "bytes": 852480,
-          "sha256": "65e93b2ac4547c5fdea6d5a21ff7d2bd7aeaacac790f9211f4d552d97e572d72"
+          "sha256": "65e93b2ac4547c5fdea6d5a21ff7d2bd7aeaacac790f9211f4d552d97e572d72",
+          "bytes": 852480
         },
         {
           "path": "llama/cuda/ggml-cuda.dll",
-          "bytes": 317635584,
-          "sha256": "cc3f16fd6896f313ed76df1cbc27570c9cef1997b52f741650afafe736a5b040"
+          "sha256": "b6ffc60b0620559abdabc02b9aa1fbac77f1ddecd1633c418840c33ffc0dbf6c",
+          "bytes": 317636608
         },
         {
           "path": "llama/cuda/ggml.dll",
-          "bytes": 61952,
-          "sha256": "2f1862f340eed792911170857ed031ccd13e3223e35fb8fed0291ae5eb24a569"
+          "sha256": "2f1862f340eed792911170857ed031ccd13e3223e35fb8fed0291ae5eb24a569",
+          "bytes": 61952
         },
         {
           "path": "llama/cuda/llama-calibrate-context.exe",
-          "bytes": 451584,
-          "sha256": "00d5c1ef7a222d8fe7fc8eebbb91191ef14cd2ed64818b053199a6711447449d"
+          "sha256": "c60dc539cc6243db380c78f990436be627d41d9dc0441924ed57a155572e01a3",
+          "bytes": 476672
         },
         {
           "path": "llama/cuda/llama-common.dll",
-          "bytes": 9803776,
-          "sha256": "193da69b0e739946934210dff141847e5048e9f1dea78c5f5ef8759a54e66274"
+          "sha256": "193da69b0e739946934210dff141847e5048e9f1dea78c5f5ef8759a54e66274",
+          "bytes": 9803776
         },
         {
           "path": "llama/cuda/llama-fit-params-impl.dll",
-          "bytes": 130048,
-          "sha256": "d8f84317bee3963426e42ecda2b05b3918053f4812017b98ba50791c75fabe63"
+          "sha256": "d8f84317bee3963426e42ecda2b05b3918053f4812017b98ba50791c75fabe63",
+          "bytes": 130048
         },
         {
           "path": "llama/cuda/llama-fit-params.exe",
-          "bytes": 11264,
-          "sha256": "d1837878b551214acf30d5a26bd3202d45cec4f897f2792d7c1a37963baad44f"
+          "sha256": "d1837878b551214acf30d5a26bd3202d45cec4f897f2792d7c1a37963baad44f",
+          "bytes": 11264
         },
         {
           "path": "llama/cuda/llama-server-impl.dll",
-          "bytes": 7154176,
-          "sha256": "55d6e7437621f17ef2de541a209b73ea5abc94f071c4af08f5a51e6e4307890a"
+          "sha256": "ce257aaefdd284aacd15955e8102a8161acd5df32bf055c2850946fc69f1e822",
+          "bytes": 7157760
         },
         {
           "path": "llama/cuda/llama-server.exe",
-          "bytes": 11264,
-          "sha256": "876196e472ee0951371bf7a75d44a296e57ef79d0fb12d625caf3796e9803e51"
+          "sha256": "876196e472ee0951371bf7a75d44a296e57ef79d0fb12d625caf3796e9803e51",
+          "bytes": 11264
         },
         {
           "path": "llama/cuda/llama.dll",
-          "bytes": 3527680,
-          "sha256": "58c6ca08e7dfd2f3f0c5887e71fc6132a6c1ea715ba3320e04efb0814d68894c"
+          "sha256": "697594333925062fb757dcdf6a91ed4967c74d8bf56623452dde0cee4ab78c58",
+          "bytes": 3527680
         },
         {
           "path": "llama/cuda/msvcp140.dll",
-          "bytes": 557728,
-          "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"
+          "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+          "bytes": 557728
         },
         {
           "path": "llama/cuda/mtmd.dll",
-          "bytes": 3871744,
-          "sha256": "ad47c6c44f67a0bcc41a59ae73cc6246c4f2a9e6c487a70731d2ea26f52706d2"
+          "sha256": "b1964d80c140583b3c4908dff36835f8aa9f13cfe63c675a5814682c74639de7",
+          "bytes": 3883520
         },
         {
           "path": "llama/cuda/placement-management.json",
-          "bytes": 483,
-          "sha256": "f4836d49d075e605601174225eb792ba16fa2f58d1d130dbeaba1fe5c510caf4"
+          "sha256": "3be46ded892c0400385f47ce11bde63d693b073c5324ecf9f077662047be50f2",
+          "bytes": 483
         },
         {
           "path": "llama/cuda/vcomp140.dll",
-          "bytes": 193152,
-          "sha256": "55aba23cdcd6484fbb06f4155b8ca75adfce7a881f10afd0c49457165e677164"
+          "sha256": "55aba23cdcd6484fbb06f4155b8ca75adfce7a881f10afd0c49457165e677164",
+          "bytes": 193152
         },
         {
           "path": "llama/cuda/vcruntime140.dll",
-          "bytes": 124544,
-          "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"
+          "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+          "bytes": 124544
         },
         {
           "path": "llama/cuda/vcruntime140_1.dll",
-          "bytes": 49792,
-          "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"
+          "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+          "bytes": 49792
         }
       ]
     },

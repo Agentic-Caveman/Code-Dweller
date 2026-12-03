@@ -944,7 +944,7 @@ fn storage_category(event_type: &str) -> &'static str {
         | "structuredcorrection"
         | "structuredfailure" => return "tools",
         "assistantfinalized" | "runtimenormalized" => return "model_reasoning",
-        "erroroccurred" | "securitytamperdetected" | "securityrecovery" | "transactionrecoveryincident" => return "errors",
+        "erroroccurred" | "securitytamperdetected" | "securityrecovery" | "transactionrecoveryincident" | "workspacerecoverydeferred" => return "errors",
         "chatplaintextsecretapproved" | "chatsecretvaulted" => return "permissions",
         _ => {}
     }

@@ -11,8 +11,15 @@ use uuid::Uuid;
 
 const WORKER_RESULTS_DIR: &str = "worker-results";
 const PENDING_DIR: &str = "pending";
+// Dot-prefixed namespaces cannot collide with a validated run storage ID.
+const HISTORY_NAMESPACE: &str = ".history";
+const LEGACY_HISTORY_NAMESPACE: &str = ".legacy-history";
+const PENDING_NAMESPACE: &str = ".pending";
+const DELETE_PENDING_NAMESPACE: &str = ".delete-pending";
+const PENDING_ALLOCATED_FILE: &str = "pending-allocated";
 const META_FILE: &str = "pending-artifacts.json";
-const META_VERSION: u32 = 1;
+const LEGACY_META_VERSION: u32 = 1;
+const META_VERSION: u32 = 2;
 const REFERENCE_PREFIX: &str = "pending-artifact-";
 const RESULTS_DIR: &str = "results";
 const RESULT_FILE: &str = "result.json";
@@ -164,6 +171,143 @@ struct PendingArtifactMeta {
     reference: String,
 }
 
+/// Preserve every pre-existing physical path. New runs separate their result
+/// history from the mutable artifact namespace; legacy runs continue to use
+/// their original layout (including any durable transaction path references).
+#[derive(Debug, Clone)]
+struct RunStorageLayout {
+    data_root: PathBuf,
+    base: PathBuf,
+    history_parent: PathBuf,
+    run_root: PathBuf,
+    pending_root: PathBuf,
+    legacy: bool,
+    migrated: bool,
+}
+
+fn existing_storage_directory(path: &Path) -> PendingArtifactResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata_is_reparse(&metadata) => {
+            Err(PendingArtifactError::ReparsePoint(path.to_path_buf()))
+        }
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(PendingArtifactError::InvalidMetadata(format!(
+            "storage component is not a directory: {}", path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn run_storage_layout(paths: &CodeDwellerPaths, run_id: &str) -> PendingArtifactResult<RunStorageLayout> {
+    validate_run_id(run_id)?;
+    let data_root = paths.data_root.clone();
+    let base = data_root.join(WORKER_RESULTS_DIR);
+    let history = base.join(HISTORY_NAMESPACE);
+    let legacy_history = base.join(LEGACY_HISTORY_NAMESPACE);
+    let legacy_run = base.join(run_id);
+    let modern_run = history.join(run_id);
+    let migrated_run = legacy_history.join(run_id);
+    let base_exists = existing_storage_directory(&data_root)? && existing_storage_directory(&base)?;
+    let legacy = base_exists && existing_storage_directory(&legacy_run)?;
+    let modern = base_exists && existing_storage_directory(&history)? && existing_storage_directory(&modern_run)?;
+    let migrated = base_exists && existing_storage_directory(&legacy_history)? && existing_storage_directory(&migrated_run)?;
+    if modern && (legacy || migrated) {
+        return Err(PendingArtifactError::InvalidMetadata(format!(
+            "both legacy and separated result storage exist for {run_id:?}; refusing ambiguous ownership"
+        )));
+    }
+    if migrated && legacy {
+        // A migrated run may recreate its original pending path. That shell
+        // must never contain a second result history or manifest.
+        for entry in fs::read_dir(&legacy_run)? {
+            if entry?.file_name() != PENDING_DIR {
+                return Err(PendingArtifactError::InvalidMetadata(format!(
+                    "unexpected legacy storage beside migrated history for {run_id:?}"
+                )));
+            }
+        }
+    }
+    let (history_parent, run_root, pending_root) = if migrated {
+        (legacy_history, migrated_run, legacy_run.join(PENDING_DIR))
+    } else if legacy {
+        (base.clone(), legacy_run.clone(), legacy_run.join(PENDING_DIR))
+    } else {
+        (history, modern_run, base.join(PENDING_NAMESPACE).join(run_id))
+    };
+    Ok(RunStorageLayout { data_root, base, history_parent, run_root, pending_root, legacy: legacy || migrated, migrated })
+}
+
+impl RunStorageLayout {
+    fn ensure_history(&self) -> PendingArtifactResult<()> {
+        ensure_storage_directory(&self.data_root, &self.base)?;
+        if self.history_parent != self.base {
+            ensure_storage_directory(&self.base, &self.history_parent)?;
+        }
+        ensure_storage_directory(&self.history_parent, &self.run_root)
+    }
+
+    /// Missing separated payload storage is legitimate only before its first
+    /// allocation. Losing a previously allocated root is not an empty result.
+    fn pending_exists(&self) -> PendingArtifactResult<bool> {
+        for path in [&self.data_root, &self.base, &self.history_parent, &self.run_root] {
+            if !existing_storage_directory(path)? {
+                return Err(PendingArtifactError::InvalidMetadata(format!(
+                    "pending artifact history component is missing: {}", path.display()
+                )));
+            }
+        }
+        let parent = self.pending_root.parent().expect("validated pending root parent");
+        if self.migrated {
+            let historical_pending = self.run_root.join(PENDING_DIR);
+            if existing_storage_directory(&historical_pending)? && fs::read_dir(&historical_pending)?.next().is_some() {
+                return Err(PendingArtifactError::InvalidMetadata(format!("migrated history contains unexpected pending payloads: {}", historical_pending.display())));
+            }
+        }
+        let exists = existing_storage_directory(parent)? && existing_storage_directory(&self.pending_root)?;
+        if exists && !path_safety::contains(&self.data_root, &self.pending_root) {
+            return Err(PendingArtifactError::EscapesPendingRoot(self.pending_root.clone()));
+        }
+        let marker = self.run_root.join(PENDING_ALLOCATED_FILE);
+        ensure_not_reparse_if_exists(&marker)?;
+        if !exists && ((self.legacy && !self.migrated) || marker.try_exists()?) {
+            return Err(PendingArtifactError::InvalidMetadata(format!(
+                "previously allocated pending artifact root is missing: {}", self.pending_root.display()
+            )));
+        }
+        Ok(exists)
+    }
+
+    fn allocate_pending(&self) -> PendingArtifactResult<()> {
+        let exists = self.pending_exists()?;
+        if self.legacy && !self.migrated {
+            return Ok(());
+        }
+        if !exists {
+            let parent = self.pending_root.parent().expect("validated pending root parent");
+            ensure_storage_directory(&self.base, parent)?;
+            ensure_storage_directory(parent, &self.pending_root)?;
+        }
+        // Publish allocation evidence before handing out any writable path.
+        // A crash before this marker leaves an empty, harmless directory.
+        let marker = self.run_root.join(PENDING_ALLOCATED_FILE);
+        ensure_not_reparse_if_exists(&marker)?;
+        match OpenOptions::new().write(true).create_new(true).open(&marker) {
+            Ok(file) => file.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(&marker)?;
+                if metadata_is_reparse(&metadata) || !metadata.is_file() {
+                    return Err(PendingArtifactError::InvalidMetadata(format!(
+                        "invalid pending allocation marker: {}", marker.display()
+                    )));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+}
+
 /// Backend-owned pending storage for one delegated run.
 ///
 /// The physical root always lives under app data. Callers supply only the
@@ -173,7 +317,7 @@ struct PendingArtifactMeta {
 #[derive(Debug, Clone)]
 pub(crate) struct PendingArtifactStore {
     reference: String,
-    pending_root: PathBuf,
+    layout: RunStorageLayout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,30 +341,20 @@ impl PendingArtifactStore {
     /// Create the private pending store for `run_id`. Repeated creation is
     /// idempotent and reopens the same backend-owned stable reference.
     pub(crate) fn create(paths: &CodeDwellerPaths, run_id: &str) -> PendingArtifactResult<Self> {
-        validate_run_id(run_id)?;
-
-        let results_root = paths.data_root.join(WORKER_RESULTS_DIR);
-        let run_root = results_root.join(run_id);
-        let pending_root = run_root.join(PENDING_DIR);
-        let meta_path = run_root.join(META_FILE);
-
-        ensure_storage_directory(&paths.data_root, &results_root)?;
-        ensure_storage_directory(&results_root, &run_root)?;
-        ensure_storage_directory(&run_root, &pending_root)?;
-        ensure_storage_tree_is_not_reparse(
-            &paths.data_root,
-            &results_root,
-            &run_root,
-            &pending_root,
-        )?;
+        let layout = run_storage_layout(paths, run_id)?;
+        layout.ensure_history()?;
+        let meta_path = layout.run_root.join(META_FILE);
         ensure_not_reparse_if_exists(&meta_path)?;
 
         if meta_path.exists() {
             return Self::open(paths, run_id);
         }
+        if layout.legacy && !layout.migrated {
+            ensure_storage_directory(&layout.run_root, &layout.pending_root)?;
+        }
 
         let meta = PendingArtifactMeta {
-            version: META_VERSION,
+            version: if layout.legacy { LEGACY_META_VERSION } else { META_VERSION },
             run_id: run_id.to_string(),
             reference: format!("{REFERENCE_PREFIX}{}", Uuid::new_v4()),
         };
@@ -261,23 +395,14 @@ impl PendingArtifactStore {
             }
         }
 
-        Self::from_meta(paths, meta)
+        Self::from_meta(layout, meta)
     }
 
     /// Open an existing pending store using the trusted run identity.
     pub(crate) fn open(paths: &CodeDwellerPaths, run_id: &str) -> PendingArtifactResult<Self> {
-        validate_run_id(run_id)?;
-        let results_root = paths.data_root.join(WORKER_RESULTS_DIR);
-        let run_root = results_root.join(run_id);
-        let pending_root = run_root.join(PENDING_DIR);
-        let meta_path = run_root.join(META_FILE);
-
-        ensure_storage_tree_is_not_reparse(
-            &paths.data_root,
-            &results_root,
-            &run_root,
-            &pending_root,
-        )?;
+        let layout = run_storage_layout(paths, run_id)?;
+        let meta_path = layout.run_root.join(META_FILE);
+        layout.pending_exists()?;
         ensure_not_reparse_if_exists(&meta_path)?;
         let bytes = contextual_storage_io(
             "read pending-artifact metadata",
@@ -294,7 +419,7 @@ impl PendingArtifactStore {
                 meta.run_id
             )));
         }
-        Self::from_meta(paths, meta)
+        Self::from_meta(layout, meta)
     }
 
     /// Opaque backend-owned reference suitable for later persistence in a run
@@ -305,7 +430,7 @@ impl PendingArtifactStore {
     }
 
     pub(crate) fn pending_root(&self) -> &Path {
-        &self.pending_root
+        &self.layout.pending_root
     }
 
     /// Freeze candidates for every regular file currently staged in this
@@ -348,9 +473,12 @@ impl PendingArtifactStore {
             Ok(())
         }
 
-        ensure_existing_path_components_are_not_reparse(&self.pending_root, &self.pending_root)?;
+        if !self.layout.pending_exists()? {
+            return Ok(Vec::new());
+        }
+        let root = self.pending_root();
         let mut retained = Vec::new();
-        collect(&self.pending_root, &self.pending_root, &mut retained)?;
+        collect(root, root, &mut retained)?;
         retained.sort_by(|left, right| left.logical_destination.cmp(&right.logical_destination));
         Ok(retained)
     }
@@ -363,10 +491,12 @@ impl PendingArtifactStore {
         logical_cave_relative: impl AsRef<Path>,
     ) -> PendingArtifactResult<PendingArtifactPath> {
         let logical_cave_relative = validate_logical_path(logical_cave_relative.as_ref())?;
-        let pending_path = self.pending_root.join(&logical_cave_relative);
+        self.layout.allocate_pending()?;
+        let root = self.pending_root();
+        let pending_path = root.join(&logical_cave_relative);
 
-        ensure_existing_path_components_are_not_reparse(&self.pending_root, &pending_path)?;
-        if !path_safety::contains(&self.pending_root, &pending_path) {
+        ensure_existing_path_components_are_not_reparse(root, &pending_path)?;
+        if !path_safety::contains(root, &pending_path) {
             return Err(PendingArtifactError::EscapesPendingRoot(pending_path));
         }
 
@@ -377,10 +507,11 @@ impl PendingArtifactStore {
     }
 
     fn from_meta(
-        paths: &CodeDwellerPaths,
+        layout: RunStorageLayout,
         meta: PendingArtifactMeta,
     ) -> PendingArtifactResult<Self> {
-        if meta.version != META_VERSION {
+        let expected_version = if layout.legacy { LEGACY_META_VERSION } else { META_VERSION };
+        if meta.version != expected_version {
             return Err(PendingArtifactError::InvalidMetadata(format!(
                 "unsupported metadata version {}",
                 meta.version
@@ -389,26 +520,11 @@ impl PendingArtifactStore {
         validate_run_id(&meta.run_id)?;
         validate_reference(&meta.reference)?;
 
-        let results_root = paths.data_root.join(WORKER_RESULTS_DIR);
-        let run_root = results_root.join(&meta.run_id);
-        let pending_root = run_root.join(PENDING_DIR);
-        ensure_storage_tree_is_not_reparse(
-            &paths.data_root,
-            &results_root,
-            &run_root,
-            &pending_root,
-        )?;
-
-        if !pending_root.is_dir() {
-            return Err(PendingArtifactError::InvalidMetadata(format!(
-                "pending root does not exist for run {:?}",
-                meta.run_id
-            )));
-        }
+        layout.pending_exists()?;
 
         Ok(Self {
             reference: meta.reference,
-            pending_root,
+            layout,
         })
     }
 }
@@ -422,12 +538,16 @@ pub(crate) fn pending_artifact_root_for_resource_accounting(
     paths: &CodeDwellerPaths,
     run_id: &str,
 ) -> Result<Option<PathBuf>, String> {
-    validate_run_id(run_id).map_err(|error| format!("invalid run id for artifact accounting: {error}"))?;
-    let pending = paths
-        .data_root
-        .join(WORKER_RESULTS_DIR)
-        .join(run_id)
-        .join(PENDING_DIR);
+    let layout = run_storage_layout(paths, run_id).map_err(|error| error.to_string())?;
+    // Also account for orphaned payloads, even if no manifest exists.
+    let parent = layout.pending_root.parent().expect("validated pending root parent");
+    if !existing_storage_directory(parent).map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
+    accounting_pending_directory(layout.pending_root)
+}
+
+fn accounting_pending_directory(pending: PathBuf) -> Result<Option<PathBuf>, String> {
     let metadata = match fs::symlink_metadata(&pending) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -446,6 +566,9 @@ pub(crate) fn pending_artifact_roots_for_resource_accounting(
     paths: &CodeDwellerPaths,
 ) -> Result<Vec<PathBuf>, String> {
     let root = paths.data_root.join(WORKER_RESULTS_DIR);
+    if !existing_storage_directory(&root).map_err(|error| error.to_string())? {
+        return Ok(Vec::new());
+    }
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -454,6 +577,11 @@ pub(crate) fn pending_artifact_roots_for_resource_accounting(
     let mut roots = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| format!("read pending artifact accounting entry: {error}"))?;
+        let name = entry.file_name();
+        // History in the new layout is never enumerated for live storage.
+        if name == HISTORY_NAMESPACE || name == LEGACY_HISTORY_NAMESPACE || name == PENDING_NAMESPACE || name == DELETE_PENDING_NAMESPACE {
+            continue;
+        }
         let metadata = fs::symlink_metadata(entry.path())
             .map_err(|error| format!("inspect pending artifact run root {}: {error}", entry.path().display()))?;
         if metadata_is_reparse(&metadata) || !metadata.is_dir() {
@@ -462,13 +590,147 @@ pub(crate) fn pending_artifact_roots_for_resource_accounting(
         let Some(run_id) = entry.file_name().to_str().map(str::to_string) else {
             return Err("pending artifact accounting found a non-Unicode run directory".to_string());
         };
-        if let Some(pending) = pending_artifact_root_for_resource_accounting(paths, &run_id)? {
+        validate_run_id(&run_id).map_err(|error| error.to_string())?;
+        if let Some(pending) = accounting_pending_directory(entry.path().join(PENDING_DIR))? {
             roots.push(pending);
+        }
+    }
+    let separated = root.join(PENDING_NAMESPACE);
+    if existing_storage_directory(&separated).map_err(|error| error.to_string())? {
+        for entry in fs::read_dir(&separated).map_err(|error| format!("read separated pending artifact storage: {error}"))? {
+            let entry = entry.map_err(|error| format!("read separated pending artifact entry: {error}"))?;
+            let run_id = entry.file_name().into_string().map_err(|_| "non-Unicode separated pending artifact run directory".to_string())?;
+            validate_run_id(&run_id).map_err(|error| error.to_string())?;
+            if let Some(pending) = accounting_pending_directory(entry.path())? {
+                roots.push(pending);
+            }
         }
     }
     roots.sort();
     roots.dedup();
     Ok(roots)
+}
+
+/// Preserve any legacy path still mentioned by durable edit/transaction or
+/// session evidence. This runs only when there are empty legacy candidates,
+/// never on the managed-storage accounting hot path. Unknown/unreadable
+/// evidence defers migration instead of guessing that a path is unused.
+fn legacy_path_references(paths: &CodeDwellerPaths) -> Result<HashSet<String>, String> {
+    fn collect(root: &Path, references: &mut HashSet<String>) -> Result<(), String> {
+        let metadata = match fs::symlink_metadata(root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("inspect legacy reference evidence {}: {error}", root.display())),
+        };
+        if metadata_is_reparse(&metadata) {
+            return Err(format!("legacy reference evidence is a reparse point: {}", root.display()));
+        }
+        if metadata.is_dir() {
+            for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
+                collect(&entry.map_err(|error| error.to_string())?.path(), references)?;
+            }
+        } else if metadata.is_file() && root.extension().is_some_and(|extension| extension == "json") {
+            let bytes = fs::read(root).map_err(|error| format!("read legacy reference evidence {}: {error}", root.display()))?;
+            let normalized = String::from_utf8_lossy(&bytes).to_ascii_lowercase().replace("\\\\", "/").replace('\\', "/");
+            for suffix in normalized.split("worker-results/").skip(1) {
+                if let Some((run_id, _)) = suffix.split_once('/') {
+                    if validate_run_id(run_id).is_ok() {
+                        references.insert(run_id.to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut references = HashSet::new();
+    for root in [paths.sessions.clone(), paths.cache.join("tool-loop"), paths.snapshots.join("turn-edits").join("records"), paths.snapshots.join("turn-edits").join("undo-journals"), paths.snapshots.join("turn-edits").join("markers")] {
+        collect(&root, &mut references)?;
+    }
+    Ok(references)
+}
+
+/// One-time, startup-only retirement of empty legacy result directories.
+/// Rename the entire ordinary directory atomically: no result bytes or
+/// manifests are rewritten. Actual pending payloads and referenced paths stay
+/// in place. A migrated run still uses its original pending path if resumed.
+pub(crate) fn migrate_empty_legacy_result_storage(paths: &CodeDwellerPaths) -> Result<usize, String> {
+    let base = paths.data_root.join(WORKER_RESULTS_DIR);
+    if !existing_storage_directory(&base).map_err(|error| error.to_string())? {
+        return Ok(0);
+    }
+    let destination = base.join(LEGACY_HISTORY_NAMESPACE);
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&base).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if validate_run_id(&name).is_err() || !existing_storage_directory(&entry.path()).unwrap_or(false) {
+            continue;
+        }
+        let layout = match run_storage_layout(paths, &name) {
+            Ok(layout) if layout.legacy && !layout.migrated => layout,
+            _ => continue,
+        };
+        let pending = layout.pending_root;
+        let empty = match fs::symlink_metadata(&pending) {
+            Ok(metadata) if metadata.is_dir() && !metadata_is_reparse(&metadata) => {
+                matches!(fs::read_dir(&pending).map(|mut entries| entries.next()), Ok(None))
+            }
+            // A missing legacy pending root with a manifest is evidence of
+            // loss, not proof of an unused store.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => !entry.path().join(META_FILE).try_exists().unwrap_or(true),
+            _ => false,
+        };
+        if empty {
+            candidates.push((name, entry.path()));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let references = legacy_path_references(paths)?;
+    ensure_storage_directory(&base, &destination).map_err(|error| error.to_string())?;
+    let mut moved = 0;
+    for (name, source) in candidates {
+        if references.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        let target = destination.join(&name);
+        if target.try_exists().map_err(|error| error.to_string())? {
+            continue;
+        }
+        // Recheck emptiness immediately before the atomic rename. An IO error
+        // or a late file is not permission to move the payload.
+        let pending = source.join(PENDING_DIR);
+        let still_empty = match fs::symlink_metadata(&pending) {
+            Ok(metadata) if metadata.is_dir() && !metadata_is_reparse(&metadata) => matches!(fs::read_dir(&pending).map(|mut entries| entries.next()), Ok(None)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => !source.join(META_FILE).try_exists().unwrap_or(true),
+            _ => false,
+        };
+        if !still_empty || !existing_storage_directory(&source).unwrap_or(false) {
+            continue;
+        }
+        match fs::rename(&source, &target) {
+            Ok(()) => {
+                // An unexpected late write must not be hidden in history.
+                let parked = target.join(PENDING_DIR);
+                let still_empty = match fs::symlink_metadata(&parked) {
+                    Ok(metadata) if metadata.is_dir() && !metadata_is_reparse(&metadata) => matches!(fs::read_dir(&parked).map(|mut entries| entries.next()), Ok(None)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => !target.join(META_FILE).try_exists().unwrap_or(true),
+                    _ => false,
+                };
+                if still_empty {
+                    moved += 1;
+                } else {
+                    if source.try_exists().map_err(|error| error.to_string())? {
+                        return Err(format!("legacy migration found a replacement at {}; all evidence retained", source.display()));
+                    }
+                    fs::rename(&target, &source).map_err(|error| format!("restore legacy storage after unexpected payload: {error}"))?;
+                }
+            }
+            Err(error) => eprintln!("[worker-results] legacy history migration deferred for {name}: {error}"),
+        }
+    }
+    Ok(moved)
 }
 
 
@@ -480,25 +742,50 @@ pub(crate) fn purge_run_storage_for_permanent_delete(
     paths: &CodeDwellerPaths,
     run_id: &str,
 ) -> Result<(), String> {
-    validate_run_id(run_id).map_err(|error| error.to_string())?;
-    let run_root = paths.data_root.join(WORKER_RESULTS_DIR).join(run_id);
-    match fs::symlink_metadata(&run_root) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "inspect worker-result storage {} before permanent deletion: {error}",
-                run_root.display()
-            ))
+    let layout = run_storage_layout(paths, run_id).map_err(|error| error.to_string())?;
+    let mut roots = Vec::new();
+    if layout.migrated {
+        let shell = layout.pending_root.parent().expect("validated legacy pending root parent");
+        if existing_storage_directory(shell).map_err(|error| error.to_string())? {
+            roots.push(shell.to_path_buf());
+        }
+    } else if !layout.legacy {
+        let parent = layout.pending_root.parent().expect("validated pending root parent");
+        if existing_storage_directory(parent).map_err(|error| error.to_string())? {
+            roots.push(layout.pending_root);
         }
     }
-    crate::worker_filesystem::remove_tree_no_follow(&run_root).map_err(|failure| {
-        format!(
-            "remove worker-result storage {} during permanent deletion: {}",
-            run_root.display(),
-            failure.detail()
-        )
-    })
+    roots.push(layout.run_root);
+    for root in roots {
+        if !existing_storage_directory(&root).map_err(|error| error.to_string())? { continue; }
+        crate::worker_filesystem::remove_tree_no_follow(&root).map_err(|failure| {
+            format!("remove worker-result storage {} during permanent deletion: {}", root.display(), failure.detail())
+        })?;
+    }
+    Ok(())
+}
+
+/// A session moved here has crossed the explicit permanent-deletion boundary.
+/// Keep the exact session bytes until all of its backend-owned storage is
+/// removed, so a crash or an IO failure cannot orphan its result history.
+pub(crate) fn run_deletion_tombstone_directory(
+    paths: &CodeDwellerPaths,
+    create: bool,
+) -> Result<Option<PathBuf>, String> {
+    let base = paths.data_root.join(WORKER_RESULTS_DIR);
+    let root = base.join(DELETE_PENDING_NAMESPACE);
+    if create {
+        ensure_storage_directory(&paths.data_root, &base).map_err(|error| error.to_string())?;
+        ensure_storage_directory(&base, &root).map_err(|error| error.to_string())?;
+    } else if !existing_storage_directory(&base).map_err(|error| error.to_string())?
+        || !existing_storage_directory(&root).map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
+    Ok(Some(root))
+}
+
+pub(crate) fn verify_run_deletion_tombstone(root: &Path, path: &Path) -> Result<(), String> {
+    ensure_result_file_is_regular(root, path).map_err(|error| error.to_string())
 }
 
 #[derive(Debug)]
@@ -1756,13 +2043,33 @@ impl WorkerResultStore {
         Ok(materialized)
     }
 
-    /// Destructive cleanup after acceptance is legal only when the selected
-    /// immutable result says every applicable portion is durably accepted and
-    /// arbitrary subprocess fallout is no longer unresolved.
+    /// Full result settlement, including command-effect evidence. Required
+    /// when retiring result history or an obligation to a shared parent.
     pub(crate) fn accepted_result_cleanup_eligible(
         paths: &CodeDwellerPaths,
         run_id: &str,
         revision: u32,
+    ) -> WorkerResultStorageResult<bool> {
+        Self::accepted_portions_settled(paths, run_id, revision, true)
+    }
+
+    /// Only the private checkout's accepted source and retained portions.
+    /// Historical command uncertainty remains in the immutable result and
+    /// its disposition. Physical release must independently settle command
+    /// lifetimes, execution owners, grants and checkout ownership.
+    pub(crate) fn accepted_private_workspace_cleanup_eligible(
+        paths: &CodeDwellerPaths,
+        run_id: &str,
+        revision: u32,
+    ) -> WorkerResultStorageResult<bool> {
+        Self::accepted_portions_settled(paths, run_id, revision, false)
+    }
+
+    fn accepted_portions_settled(
+        paths: &CodeDwellerPaths,
+        run_id: &str,
+        revision: u32,
+        require_fallout_resolution: bool,
     ) -> WorkerResultStorageResult<bool> {
         let result = Self::load(paths, run_id, revision)?;
         let disposition = Self::load_disposition(paths, run_id, revision)?;
@@ -1787,7 +2094,8 @@ impl WorkerResultStore {
         Ok(disposition.review == WorkerResultReviewDisposition::Accepted
             && git_complete
             && retained_complete
-            && disposition.fallout != WorkerResultFalloutDisposition::Unresolved)
+            && (!require_fallout_resolution
+                || disposition.fallout != WorkerResultFalloutDisposition::Unresolved))
     }
 
     /// Destructive cleanup after an explicit discard is legal only when the
@@ -1908,13 +2216,14 @@ fn mediated_write_root_for_read(
 ) -> WorkerResultStorageResult<Option<PathBuf>> {
     validate_worker_result_run_id(run_id)?;
     ensure_existing_result_directory(&paths.data_root, &paths.data_root)?;
-    let worker_results_root = paths.data_root.join(WORKER_RESULTS_DIR);
+    let layout = result_storage_layout(paths, run_id)?;
+    let worker_results_root = layout.history_parent;
     ensure_result_not_reparse_if_exists(&worker_results_root)?;
     if !worker_results_root.exists() {
         return Ok(None);
     }
     ensure_existing_result_directory(&paths.data_root, &worker_results_root)?;
-    let run_root = worker_results_root.join(run_id);
+    let run_root = layout.run_root;
     ensure_result_not_reparse_if_exists(&run_root)?;
     if !run_root.exists() {
         return Ok(None);
@@ -2485,16 +2794,31 @@ fn validate_retained_reference(reference: &str) -> WorkerResultStorageResult<()>
     }
 }
 
+fn result_storage_layout(paths: &CodeDwellerPaths, run_id: &str) -> WorkerResultStorageResult<RunStorageLayout> {
+    run_storage_layout(paths, run_id).map_err(|error| match error {
+        PendingArtifactError::InvalidRunId(id) => WorkerResultError::InvalidRunId(id),
+        PendingArtifactError::ReparsePoint(path) => WorkerResultError::ReparsePoint(path),
+        PendingArtifactError::EscapesPendingRoot(path) => WorkerResultError::EscapesResultRoot(path),
+        PendingArtifactError::Io(error) => WorkerResultError::Io(error),
+        PendingArtifactError::ContextualIo(error) => WorkerResultError::ContextualIo(error),
+        other => WorkerResultError::InvalidRecord(other.to_string()),
+    })
+}
+
 fn ensure_result_roots_for_write(
     paths: &CodeDwellerPaths,
     run_id: &str,
 ) -> WorkerResultStorageResult<(PathBuf, PathBuf, PathBuf)> {
     let data_root = paths.data_root.clone();
     ensure_existing_result_directory(&data_root, &data_root)?;
-    let worker_results_root = data_root.join(WORKER_RESULTS_DIR);
-    let run_root = worker_results_root.join(run_id);
+    let layout = result_storage_layout(paths, run_id)?;
+    let worker_results_root = layout.history_parent;
+    let run_root = layout.run_root;
     let results_root = run_root.join(RESULTS_DIR);
-    ensure_result_directory(&data_root, &worker_results_root)?;
+    ensure_result_directory(&data_root, &layout.base)?;
+    if worker_results_root != layout.base {
+        ensure_result_directory(&layout.base, &worker_results_root)?;
+    }
     ensure_result_directory(&worker_results_root, &run_root)?;
     ensure_result_directory(&run_root, &results_root)?;
     Ok((worker_results_root, run_root, results_root))
@@ -2508,8 +2832,9 @@ fn result_revision_root_for_read(
     validate_worker_result_run_id(run_id)?;
     validate_worker_result_revision(revision)?;
     ensure_existing_result_directory(&paths.data_root, &paths.data_root)?;
-    let worker_results_root = paths.data_root.join(WORKER_RESULTS_DIR);
-    let run_root = worker_results_root.join(run_id);
+    let layout = result_storage_layout(paths, run_id)?;
+    let worker_results_root = layout.history_parent;
+    let run_root = layout.run_root;
     let results_root = run_root.join(RESULTS_DIR);
     let revision_root = results_root.join(revision.to_string());
 
@@ -2539,8 +2864,9 @@ fn published_result_revisions(
 ) -> WorkerResultStorageResult<Vec<u32>> {
     validate_worker_result_run_id(run_id)?;
     ensure_existing_result_directory(&paths.data_root, &paths.data_root)?;
-    let worker_results_root = paths.data_root.join(WORKER_RESULTS_DIR);
-    let run_root = worker_results_root.join(run_id);
+    let layout = result_storage_layout(paths, run_id)?;
+    let worker_results_root = layout.history_parent;
+    let run_root = layout.run_root;
     let results_root = run_root.join(RESULTS_DIR);
 
     ensure_result_not_reparse_if_exists(&worker_results_root)?;
@@ -2953,32 +3279,6 @@ fn validate_logical_path(path: &Path) -> PendingArtifactResult<PathBuf> {
     }
 }
 
-fn ensure_storage_tree_is_not_reparse(
-    data_root: &Path,
-    results_root: &Path,
-    run_root: &Path,
-    pending_root: &Path,
-) -> PendingArtifactResult<()> {
-    if !data_root.exists() {
-        return Err(PendingArtifactError::InvalidMetadata(format!(
-            "data root does not exist: {}",
-            data_root.display()
-        )));
-    }
-    for path in [results_root, run_root, pending_root] {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata_is_reparse(&metadata) {
-            return Err(PendingArtifactError::ReparsePoint(path.to_path_buf()));
-        }
-    }
-    if !path_safety::contains(data_root, pending_root) {
-        return Err(PendingArtifactError::EscapesPendingRoot(
-            pending_root.to_path_buf(),
-        ));
-    }
-    Ok(())
-}
-
 fn ensure_storage_directory(parent: &Path, directory: &Path) -> PendingArtifactResult<()> {
     ensure_not_reparse_if_exists(parent)?;
     ensure_not_reparse_if_exists(directory)?;
@@ -3372,6 +3672,132 @@ mod tests {
     }
 
     #[test]
+    fn separated_pending_accounting_ignores_new_history_and_preserves_legacy_paths() {
+        let (_temp, paths) = test_paths();
+        let base = paths.data_root.join(WORKER_RESULTS_DIR);
+        let old_run = "sess-legacy-artifact";
+        let old_root = base.join(old_run);
+        let old_pending = old_root.join(PENDING_DIR);
+        fs::create_dir_all(&old_pending).unwrap();
+        let old_meta = PendingArtifactMeta {
+            version: LEGACY_META_VERSION,
+            run_id: old_run.to_string(),
+            reference: format!("{REFERENCE_PREFIX}{}", Uuid::new_v4()),
+        };
+        let old_bytes = serde_json::to_vec_pretty(&old_meta).unwrap();
+        fs::write(old_root.join(META_FILE), &old_bytes).unwrap();
+        fs::write(old_pending.join("existing.txt"), b"legacy bytes").unwrap();
+        let legacy = PendingArtifactStore::open(&paths, old_run).unwrap();
+        assert_eq!(legacy.reference(), old_meta.reference);
+        assert_eq!(legacy.pending_root(), old_pending);
+        assert_eq!(PendingArtifactStore::create(&paths, old_run).unwrap().reference(), old_meta.reference);
+        WorkerResultStore::publish(&paths, old_run, 1, result_draft(false), &legacy.retained_inputs().unwrap()).unwrap();
+        assert!(old_root.join(RESULTS_DIR).join("1").join(RESULT_FILE).exists());
+        assert_eq!(fs::read(old_root.join(META_FILE)).unwrap(), old_bytes);
+
+        for index in 0..32 {
+            let run_id = format!("sess-history-{index}");
+            let store = PendingArtifactStore::create(&paths, &run_id).unwrap();
+            let reopened = PendingArtifactStore::open(&paths, &run_id).unwrap();
+            assert_eq!(store.reference(), reopened.reference());
+            assert!(!store.pending_root().exists());
+            assert!(reopened.retained_inputs().unwrap().is_empty());
+            WorkerResultStore::publish(&paths, &run_id, 1, result_draft(false), &[]).unwrap();
+            assert_eq!(WorkerResultStore::latest_published_revision(&paths, &run_id).unwrap(), Some(1));
+            assert_eq!(pending_artifact_root_for_resource_accounting(&paths, &run_id).unwrap(), None);
+        }
+        assert!(!base.join(PENDING_NAMESPACE).exists());
+        assert_eq!(pending_artifact_roots_for_resource_accounting(&paths).unwrap(), vec![old_pending.clone()]);
+
+        let new_run = "sess-modern-artifact";
+        let modern = PendingArtifactStore::create(&paths, new_run).unwrap();
+        let output = modern.resolve_cave_relative("output.txt").unwrap();
+        fs::write(output.pending_path(), b"modern bytes").unwrap();
+        assert_eq!(modern.pending_root(), base.join(PENDING_NAMESPACE).join(new_run));
+        let modern_history = base.join(HISTORY_NAMESPACE).join(new_run);
+        assert!(modern_history.join(PENDING_ALLOCATED_FILE).is_file());
+        assert_eq!(PendingArtifactStore::open(&paths, new_run).unwrap().retained_inputs().unwrap().len(), 1);
+        let mut expected = vec![old_pending.clone(), modern.pending_root().to_path_buf()];
+        expected.sort();
+        assert_eq!(pending_artifact_roots_for_resource_accounting(&paths).unwrap(), expected);
+        WorkerResultStore::publish(&paths, new_run, 1, result_draft(false), &modern.retained_inputs().unwrap()).unwrap();
+        purge_run_storage_for_permanent_delete(&paths, new_run).unwrap();
+        assert!(!modern_history.exists());
+        assert!(!modern.pending_root().exists());
+        assert_eq!(fs::read(old_pending.join("existing.txt")).unwrap(), b"legacy bytes");
+        assert_eq!(pending_artifact_roots_for_resource_accounting(&paths).unwrap(), vec![old_pending]);
+        purge_run_storage_for_permanent_delete(&paths, old_run).unwrap();
+        assert!(!old_root.exists());
+    }
+
+    #[test]
+    fn missing_allocated_pending_root_never_becomes_an_empty_result() {
+        let (_temp, paths) = test_paths();
+        let run_id = "sess-lost-artifact";
+        let store = PendingArtifactStore::create(&paths, run_id).unwrap();
+        assert!(store.retained_inputs().unwrap().is_empty());
+        let output = store.resolve_cave_relative("output.txt").unwrap();
+        fs::write(output.pending_path(), b"recoverable bytes").unwrap();
+        let parked = paths.data_root.join("parked-payload");
+        fs::rename(store.pending_root(), &parked).unwrap();
+        assert!(PendingArtifactStore::open(&paths, run_id).is_err());
+        assert!(PendingArtifactStore::create(&paths, run_id).is_err());
+        assert!(store.retained_inputs().is_err());
+        assert!(store.resolve_cave_relative("new.txt").is_err());
+        assert_eq!(fs::read(parked.join("output.txt")).unwrap(), b"recoverable bytes");
+        fs::rename(&parked, store.pending_root()).unwrap();
+        assert_eq!(PendingArtifactStore::open(&paths, run_id).unwrap().retained_inputs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_history_migration_preserves_result_bytes_and_old_artifact_paths() {
+        let (_temp, paths) = test_paths();
+        let base = paths.data_root.join(WORKER_RESULTS_DIR);
+        let mut legacy_paths = Vec::new();
+        for id in ["sess-empty-history", "sess-referenced-history", "sess-live-payload"] {
+            let root = base.join(id);
+            fs::create_dir_all(root.join(PENDING_DIR)).unwrap();
+            let meta = PendingArtifactMeta { version: LEGACY_META_VERSION, run_id: id.into(), reference: format!("{REFERENCE_PREFIX}{}", Uuid::new_v4()) };
+            fs::write(root.join(META_FILE), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+            WorkerResultStore::publish(&paths, id, 1, result_draft(false), &[]).unwrap();
+            legacy_paths.push((id, root, meta.reference));
+        }
+        let (_, empty, reference) = &legacy_paths[0];
+        let (_, referenced, _) = &legacy_paths[1];
+        let (_, live, _) = &legacy_paths[2];
+        let relative_result = Path::new(RESULTS_DIR).join("1").join(RESULT_FILE);
+        let before = fs::read(empty.join(&relative_result)).unwrap();
+        fs::create_dir_all(&paths.sessions).unwrap();
+        fs::write(paths.sessions.join("reference.json"), serde_json::to_vec(&serde_json::json!({"path": referenced.join(PENDING_DIR).join("future.txt")})).unwrap()).unwrap();
+        fs::write(live.join(PENDING_DIR).join("payload.bin"), b"retained payload").unwrap();
+        assert_eq!(pending_artifact_roots_for_resource_accounting(&paths).unwrap().len(), 3);
+        assert_eq!(migrate_empty_legacy_result_storage(&paths).unwrap(), 1);
+        assert_eq!(migrate_empty_legacy_result_storage(&paths).unwrap(), 0);
+        assert!(!empty.exists());
+        let migrated = base.join(LEGACY_HISTORY_NAMESPACE).join(legacy_paths[0].0);
+        assert_eq!(fs::read(migrated.join(&relative_result)).unwrap(), before);
+        assert_eq!(WorkerResultStore::latest_published_revision(&paths, legacy_paths[0].0).unwrap(), Some(1));
+        assert_eq!(pending_artifact_roots_for_resource_accounting(&paths).unwrap().len(), 2);
+        let reopened = PendingArtifactStore::open(&paths, legacy_paths[0].0).unwrap();
+        assert_eq!(reopened.reference(), reference);
+        assert_eq!(reopened.pending_root(), empty.join(PENDING_DIR));
+        assert!(reopened.retained_inputs().unwrap().is_empty());
+        let output = reopened.resolve_cave_relative("resumed.txt").unwrap();
+        fs::write(output.pending_path(), b"resumed").unwrap();
+        let reopened = PendingArtifactStore::open(&paths, legacy_paths[0].0).unwrap();
+        assert_eq!(reopened.retained_inputs().unwrap().len(), 1);
+        WorkerResultStore::publish(&paths, legacy_paths[0].0, 2, result_draft(false), &reopened.retained_inputs().unwrap()).unwrap();
+        assert_eq!(WorkerResultStore::latest_published_revision(&paths, legacy_paths[0].0).unwrap(), Some(2));
+        assert_eq!(pending_artifact_roots_for_resource_accounting(&paths).unwrap().len(), 3);
+        assert_eq!(migrate_empty_legacy_result_storage(&paths).unwrap(), 0);
+        purge_run_storage_for_permanent_delete(&paths, legacy_paths[0].0).unwrap();
+        assert!(!migrated.exists());
+        assert!(!empty.exists());
+        assert_eq!(fs::read(live.join(PENDING_DIR).join("payload.bin")).unwrap(), b"retained payload");
+        assert!(referenced.exists());
+    }
+
+    #[test]
     fn creating_pending_store_does_not_touch_parent_the_cave() {
         let (_temp, paths) = test_paths();
         fs::create_dir_all(&paths.the_cave).expect("parent cave");
@@ -3464,6 +3890,7 @@ mod tests {
         let result_path = paths
             .data_root
             .join(WORKER_RESULTS_DIR)
+            .join(HISTORY_NAMESPACE)
             .join(run_id)
             .join(RESULTS_DIR)
             .join("1")
@@ -3594,6 +4021,7 @@ mod tests {
         let result_path = paths
             .data_root
             .join(WORKER_RESULTS_DIR)
+            .join(HISTORY_NAMESPACE)
             .join(run_id)
             .join(RESULTS_DIR)
             .join("1")
@@ -3629,6 +4057,7 @@ mod tests {
         let revision_root = paths
             .data_root
             .join(WORKER_RESULTS_DIR)
+            .join(HISTORY_NAMESPACE)
             .join(run_id)
             .join(RESULTS_DIR)
             .join("1");
@@ -3666,6 +4095,7 @@ mod tests {
         let result_path = paths
             .data_root
             .join(WORKER_RESULTS_DIR)
+            .join(HISTORY_NAMESPACE)
             .join(run_id)
             .join(RESULTS_DIR)
             .join("1")
@@ -4080,6 +4510,7 @@ mod tests {
 
         let (_temp, paths) = test_paths();
         let store = PendingArtifactStore::create(&paths, "sess-700").expect("store");
+        store.resolve_cave_relative("allocate.txt").unwrap();
         let outside = paths.source_root.join("outside");
         fs::create_dir_all(&outside).expect("outside dir");
         symlink(&outside, store.pending_root().join("escape")).expect("symlink");
@@ -4097,6 +4528,7 @@ mod tests {
 
         let (_temp, paths) = test_paths();
         let store = PendingArtifactStore::create(&paths, "sess-700").expect("store");
+        store.resolve_cave_relative("allocate.txt").unwrap();
         let outside = paths.source_root.join("outside");
         fs::create_dir_all(&outside).expect("outside dir");
         let link = store.pending_root().join("escape");

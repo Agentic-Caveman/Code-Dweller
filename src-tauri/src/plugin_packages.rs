@@ -8,7 +8,7 @@
 // precise diagnostic, never guessed into behavior).
 //
 // Validation is deny-by-default: symlinks anywhere in a package are rejected
-// (they can escape containment), file and total size caps are enforced, ids
+// (they can escape containment), approved file identities are verified, ids
 // are charset-checked so they can never traverse out of `plugins/`, and every
 // declared component directory must exist and be a directory. Nothing in a
 // package executes merely by being installed — executable hooks additionally
@@ -19,21 +19,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
-
-/// Per-file cap inside a package. The skill entry point has its own tighter cap.
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_SKILL_BYTES: u64 = 256 * 1024;
-/// Whole-package ceiling, installed from any source.
-const MAX_PACKAGE_BYTES: u64 = 20 * 1024 * 1024;
-const MAX_PACKAGE_FILES: usize = 4096;
-const MAX_SKILLS: usize = 64;
-const MAX_COMMANDS: usize = 64;
-const MAX_HOOKS: usize = 32;
-const MAX_MCP_SERVERS: usize = 16;
-const MAX_AGENTS: usize = 16;
 
 pub(crate) const MANIFEST_PATHS: &[&str] = &[
     ".code-dweller/plugin.json",
@@ -166,18 +154,14 @@ pub(crate) fn parse_manifest(root: &Path) -> Result<ParsedManifest, String> {
         if !path.is_file() {
             return Err(format!("manifest {relative} is not a regular file"));
         }
-        let bytes = read_bounded_file(&path, MAX_FILE_BYTES)?;
-        let raw = String::from_utf8(bytes).map_err(|error| format!("manifest {relative} is not UTF-8: {error}"))?;
-        let mut value: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|error| format!("parse {relative}: {error}"))?;
+        let mut value = read_package_json(&path)?;
         let is_codex = *relative == ".codex-plugin/plugin.json";
         let mut diagnostics = Vec::new();
         if is_codex {
-            // Some Codex packages embed hooks or MCP declarations directly.
-            // The importer accepts only safe, file-backed components. Preserve
-            // these incompatibilities as inspection diagnostics instead of
-            // rejecting an otherwise usable skill package.
-            for field in ["hooks", "mcpServers", "mcp_servers", "commands", "agents"] {
+            // Unsupported vendor hook/command/agent semantics remain notes.
+            // Inline MCP maps use the same validated MCP declaration path as
+            // file-backed configurations, with explicit activation approval.
+            for field in ["hooks", "commands", "agents"] {
                 if value.get(field).is_some_and(|v| !v.is_string()) {
                     value.as_object_mut().expect("JSON object").remove(field);
                     diagnostics.push(PackageDiagnostic {
@@ -195,12 +179,13 @@ pub(crate) fn parse_manifest(root: &Path) -> Result<ParsedManifest, String> {
                 });
             }
         }
-        let (mut manifest, mut mapped_diagnostics) = manifest_from_json(&value, *relative != ".code-dweller/plugin.json")?;
+        let (mut manifest, mut mapped_diagnostics) = manifest_from_json(&value, relative)?;
         diagnostics.append(&mut mapped_diagnostics);
-        if *relative == ".codex-plugin/plugin.json" {
-            // Codex resolves ./ paths from the package root, not from
-            // .codex-plugin/. Normalize only the documented leading ./ and
-            // trailing /; the containment validator still rejects traversal.
+        if matches!(*relative, ".codex-plugin/plugin.json" | ".claude-plugin/plugin.json") {
+            // Both vendor formats resolve ./ paths from the package root.
+            // Normalize only the conventional prefix and trailing slash;
+            // the containment validator still rejects traversal.
+            let explicit_skill_list = !manifest.skill_paths.is_empty();
             for (field, pointer) in [
                 ("skills", &mut manifest.skills),
                 ("commands", &mut manifest.commands),
@@ -208,10 +193,14 @@ pub(crate) fn parse_manifest(root: &Path) -> Result<ParsedManifest, String> {
                 ("mcpServers", &mut manifest.mcp_servers),
                 ("agents", &mut manifest.agents),
             ] {
+                if field == "skills" && explicit_skill_list { continue; }
                 if let Some(path) = pointer {
-                    *path = codex_package_pointer(path, field)?;
+                    if field == "skills" && *relative == ".claude-plugin/plugin.json" && path == "." { continue; }
+                    *path = vendor_package_pointer(path, field)?;
                 }
             }
+        }
+        if is_codex {
             // The Codex convention permits a bundled MCP configuration even
             // when the manifest omits its optional mcpServers key.
             if manifest.mcp_servers.is_none() {
@@ -274,9 +263,7 @@ pub(crate) fn parse_manifest(root: &Path) -> Result<ParsedManifest, String> {
             }
             if manifest.hooks.is_none() {
                 if let Some(hooks_file) = safe_package_path(&root, "hooks/hooks.json", true)? {
-                    let raw = read_bounded_file(&hooks_file, MAX_FILE_BYTES)?;
-                    let hooks: serde_json::Value = serde_json::from_slice(&raw)
-                        .map_err(|error| format!("parse imported hooks/hooks.json: {error}"))?;
+                    let hooks = read_package_json(&hooks_file)?;
                     let vendor_events = hooks.get("hooks").is_some_and(serde_json::Value::is_object);
                     diagnostics.push(PackageDiagnostic {
                         severity: "note",
@@ -297,7 +284,7 @@ pub(crate) fn parse_manifest(root: &Path) -> Result<ParsedManifest, String> {
         if !path.is_file() {
             return Err("standalone SKILL.md entry point is not a regular file".to_string());
         }
-        let raw = String::from_utf8(read_bounded_file(&path, MAX_SKILL_BYTES)?)
+        let raw = String::from_utf8(read_package_file(&path)?)
             .map_err(|error| format!("standalone SKILL.md is not UTF-8: {error}"))?;
         let metadata = crate::skills::package_metadata(&raw)
             .map_err(|error| format!("standalone SKILL.md is invalid: {error}"))?;
@@ -326,12 +313,12 @@ pub(crate) fn parse_manifest(root: &Path) -> Result<ParsedManifest, String> {
     Err("no plugin manifest found (expected .code-dweller/plugin.json, .codex-plugin/plugin.json, an imported manifest flavor, or a standalone SKILL.md)".to_string())
 }
 
-fn codex_package_pointer(pointer: &str, field: &str) -> Result<String, String> {
+fn vendor_package_pointer(pointer: &str, field: &str) -> Result<String, String> {
     // Strip only the *single* conventional prefix. Other dot components,
     // traversal and absolute paths must remain visible to validation.
     let normalized = pointer.strip_prefix("./").unwrap_or(pointer).trim_end_matches('/');
     if normalized.is_empty() || normalized == "." {
-        return Err(format!("Codex {field} pointer {pointer:?} must name a package component"));
+        return Err(format!("Imported {field} pointer {pointer:?} must name a package component"));
     }
     Ok(normalized.to_string())
 }
@@ -382,26 +369,150 @@ fn canonical_package_root(root: &Path) -> Result<PathBuf, String> {
     root.canonicalize().map_err(|error| format!("resolve package root: {error}"))
 }
 
-fn read_bounded_file(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_package_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_package_file_with_admission(path, |_| Ok(()))
+}
+
+fn read_package_file_with_admission(path: &Path, admit: impl FnOnce(u64) -> Result<(), String>) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path).map_err(|error| format!("read {}: {error}", path.display()))?;
     let metadata = file.metadata().map_err(|error| format!("stat {}: {error}", path.display()))?;
     if !metadata.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    if metadata.len() > cap {
-        return Err(format!("{} exceeds {cap} byte cap", path.display()));
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(cap.saturating_add(1))
+    // The observed length is an integrity check, not an installation quota.
+    // Reserve fallibly before reading; a single extra byte detects growth.
+    let capacity = metadata.len().checked_add(1).ok_or("package file length overflow")?;
+    admit(capacity)?;
+    let capacity = usize::try_from(capacity).map_err(|_| "package file cannot fit the process address space")?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).map_err(|error| format!("allocate {}: {error}", path.display()))?;
+    file.take(capacity as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > cap {
-        return Err(format!("{} exceeds {cap} byte cap", path.display()));
-    }
     if bytes.len() as u64 != metadata.len() {
         return Err(format!("{} changed while being read", path.display()));
     }
     Ok(bytes)
+}
+
+// Serialize the allocation-heavy read/parse phases. Each subsequent read
+// observes memory consumed by JSON trees that are still alive. This is a
+// resource admission check, not a fixed package-size or declaration-count cap.
+static PACKAGE_JSON_PARSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn available_json_memory() -> Result<u64, String> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = unsafe { std::mem::zeroed::<MEMORYSTATUSEX>() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return Err(format!("measure available memory: {}", std::io::Error::last_os_error()));
+    }
+    Ok(status.ullAvailPhys.min(status.ullAvailPageFile).min(status.ullAvailVirtual))
+}
+
+#[cfg(target_os = "linux")]
+fn available_json_memory() -> Result<u64, String> {
+    let info = fs::read_to_string("/proc/meminfo").map_err(|error| format!("measure available memory: {error}"))?;
+    let field = |name: &str| -> Option<u64> {
+        info.lines().find_map(|line| {
+            line.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
+        })
+    };
+    let available = field("MemAvailable:").ok_or("available physical memory is not reported")?;
+    // Linux's commit limit is authoritative only under strict overcommit.
+    if fs::read_to_string("/proc/sys/vm/overcommit_memory").is_ok_and(|mode| mode.trim() == "2") {
+        let limit = field("CommitLimit:").ok_or("commit limit is not reported")?;
+        let committed = field("Committed_AS:").ok_or("committed memory is not reported")?;
+        return Ok(available.min(limit.saturating_sub(committed)));
+    }
+    Ok(available)
+}
+
+#[cfg(target_os = "macos")]
+fn available_json_memory() -> Result<u64, String> {
+    // Mach supplies page counts; use free pages conservatively rather than
+    // claiming compressed or occupied memory as immediately available.
+    extern "C" {
+        fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
+    }
+    let mut stats = unsafe { std::mem::zeroed::<libc::vm_statistics64_data_t>() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    let host = unsafe { libc::mach_host_self() };
+    let result = unsafe {
+        let result = libc::host_statistics64(host, libc::HOST_VM_INFO64, (&mut stats as *mut libc::vm_statistics64_data_t).cast(), &mut count);
+        mach_port_deallocate(libc::mach_task_self(), host);
+        result
+    };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if result != 0 || count != libc::HOST_VM_INFO64_COUNT || page_size <= 0 {
+        return Err("measure available memory: Mach VM statistics unavailable".into());
+    }
+    Ok(u64::from(stats.free_count).saturating_mul(page_size as u64))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn available_json_memory() -> Result<u64, String> {
+    Err("available-memory measurement is unavailable on this platform".into())
+}
+
+fn admit_json_memory(path: &Path, phase: &str, required: u64, available: u64) -> Result<(), String> {
+    if required > available {
+        return Err(format!("insufficient available memory to {phase} JSON {}: estimated {required} bytes required, {available} bytes available; free memory and retry", path.display()));
+    }
+    Ok(())
+}
+
+/// Estimate additional heap allocation from the shape of the actual JSON.
+/// Strings need decoded storage and may be copied during normalization;
+/// structural tokens need Value/Vec/map storage, including container growth,
+/// key allocations and temporary copies. The estimate intentionally errs
+/// high, but whitespace and large binary package files do not inflate it.
+fn json_parse_heap_estimate(raw: &[u8]) -> u64 {
+    let mut structural = 1u64;
+    let mut string_bytes = 0u64;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in raw {
+        if in_string {
+            if escaped {
+                escaped = false;
+                string_bytes = string_bytes.saturating_add(1);
+            } else if byte == b'\\' {
+                escaped = true;
+                string_bytes = string_bytes.saturating_add(1);
+            } else if byte == b'"' {
+                in_string = false;
+            } else {
+                string_bytes = string_bytes.saturating_add(1);
+            }
+        } else {
+            match byte {
+                b'"' => { in_string = true; structural = structural.saturating_add(1); }
+                b'{' | b'[' | b',' | b':' => structural = structural.saturating_add(1),
+                _ => {}
+            }
+        }
+    }
+    // Account for parser nodes, map/array spare capacity and normalization
+    // copies. This is an allocation estimate, not a maximum input length.
+    let per_token = (8 * std::mem::size_of::<serde_json::Value>() + 4 * std::mem::size_of::<String>()) as u64;
+    structural.saturating_mul(per_token).saturating_add(string_bytes.saturating_mul(4))
+}
+
+fn read_package_json_with_memory(path: &Path, available: impl Fn() -> Result<u64, String>) -> Result<serde_json::Value, String> {
+    let _parse_guard = PACKAGE_JSON_PARSE.lock().map_err(|_| "package JSON parser lock poisoned")?;
+    let raw = read_package_file_with_admission(path, |bytes| {
+        admit_json_memory(path, "read", bytes, available()?)
+    })?;
+    // Measure again after allocating the input buffer. A dense collection
+    // of tiny JSON elements can consume far more memory than its file size.
+    admit_json_memory(path, "parse", json_parse_heap_estimate(&raw), available()?)?;
+    serde_json::from_slice(&raw).map_err(|error| format!("parse JSON {}: {error}", path.display()))
+}
+
+pub(crate) fn read_package_json(path: &Path) -> Result<serde_json::Value, String> {
+    read_package_json_with_memory(path, available_json_memory)
 }
 
 fn aliased_field<'a>(value: &'a serde_json::Value, camel: &str, snake: &str) -> Result<Option<&'a serde_json::Value>, String> {
@@ -424,7 +535,8 @@ fn string_field(value: &serde_json::Value, field: &str) -> Result<Option<String>
 
 /// Translate accepted manifests into the native subset and report every
 /// other top-level field instead of silently discarding it.
-fn manifest_from_json(value: &serde_json::Value, imported: bool) -> Result<(PluginManifest, Vec<PackageDiagnostic>), String> {
+fn manifest_from_json(value: &serde_json::Value, manifest_path: &str) -> Result<(PluginManifest, Vec<PackageDiagnostic>), String> {
+    let imported = manifest_path != ".code-dweller/plugin.json";
     if !value.is_object() {
         return Err("manifest must be a JSON object".to_string());
     }
@@ -448,8 +560,8 @@ fn manifest_from_json(value: &serde_json::Value, imported: bool) -> Result<(Plug
         None => (None, Vec::new()),
         Some(serde_json::Value::String(pointer)) => (Some(pointer.clone()), Vec::new()),
         Some(serde_json::Value::Array(paths)) if imported => {
-            if paths.is_empty() || paths.len() > MAX_SKILLS {
-                return Err(format!("imported skills list must contain 1-{MAX_SKILLS} directories"));
+            if paths.is_empty() {
+                return Err("imported skills list must contain at least one directory".into());
             }
             let mut selected = Vec::with_capacity(paths.len());
             for (index, path) in paths.iter().enumerate() {
@@ -470,9 +582,14 @@ fn manifest_from_json(value: &serde_json::Value, imported: bool) -> Result<(Plug
     };
     let commands = string_field(value, "commands")?;
     let hooks = string_field(value, "hooks")?;
-    let mcp_servers = aliased_field(value, "mcpServers", "mcp_servers")?
-        .map(|value| value.as_str().map(str::to_string).ok_or("manifest field mcpServers must be a string path"))
-        .transpose()?;
+    let mcp_servers = match aliased_field(value, "mcpServers", "mcp_servers")? {
+        None => None,
+        Some(serde_json::Value::String(path)) => Some(path.clone()),
+        // Point at the original digest-pinned manifest rather than copying
+        // potentially sensitive server configuration into registry metadata.
+        Some(serde_json::Value::Object(_)) if imported => Some(manifest_path.to_string()),
+        Some(_) => return Err("manifest field mcpServers must be a string path or, in an imported plugin, an inline server object".into()),
+    };
     let agents = string_field(value, "agents")?;
     let always_on_value = aliased_field(value, "alwaysOn", "always_on")?;
     let always_on = always_on_value
@@ -498,24 +615,53 @@ fn manifest_from_json(value: &serde_json::Value, imported: bool) -> Result<(Plug
         "skills", "commands", "hooks", "mcpServers", "mcp_servers", "agents",
         "alwaysOn", "always_on",
     ];
-    let diagnostics = value.as_object().into_iter().flat_map(|fields| fields.keys())
+    let mut diagnostics: Vec<PackageDiagnostic> = value.as_object().into_iter().flat_map(|fields| fields.keys())
         .filter(|field| !supported.contains(&field.as_str()))
         .map(|field| PackageDiagnostic {
             severity: "note",
             message: format!("unsupported manifest field {field:?} is ignored"),
         })
         .collect();
+    if imported && aliased_field(value, "mcpServers", "mcp_servers")?.is_some_and(serde_json::Value::is_object) {
+        diagnostics.push(PackageDiagnostic { severity: "note", message: "Imported inline MCP declarations from the manifest; servers require explicit approval before activation".into() });
+    }
     Ok((manifest, diagnostics))
+}
+
+/// Hash a regular file while optionally copying its exact bytes. The only
+/// length boundary is the observed/approved file length, never a static cap.
+fn stream_package_file(path: &Path, expected_bytes: u64, output: &mut impl Write) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let meta = file.metadata().map_err(|error| format!("stat {}: {error}", path.display()))?;
+    if !meta.is_file() || meta.len() != expected_bytes {
+        return Err(format!("{} changed after validation or is not a regular file", path.display()));
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| format!("read {}: {error}", path.display()))?;
+        if read == 0 { break; }
+        bytes = bytes.checked_add(read as u64).ok_or("package file size overflow")?;
+        if bytes > expected_bytes {
+            return Err(format!("{} grew after validation", path.display()));
+        }
+        hasher.update(&buffer[..read]);
+        output.write_all(&buffer[..read]).map_err(|error| format!("copy {}: {error}", path.display()))?;
+    }
+    if bytes != expected_bytes {
+        return Err(format!("{} changed after validation", path.display()));
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Walk `dir` collecting every regular file (relative, forward-slashed).
 /// Rejects symlinks outright — a package that links outside itself can
-/// smuggle content past the digest and the size caps.
+/// smuggle content past the approved inventory.
 fn collect_files(
     dir: &Path,
     base: &Path,
     out: &mut Vec<PackageFile>,
-    total: &mut u64,
 ) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|error| format!("read {}: {error}", dir.display()))?;
     let mut children: Vec<PathBuf> = entries
@@ -532,39 +678,23 @@ fn collect_files(
             ));
         }
         if file_type.is_dir() {
-            // Never copy mutable plugin data or VCS noise into an install.
+            // Runtime dependencies are part of the reviewed package bytes.
+            // Only repository metadata and mutable plugin data are excluded.
             let name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, ".git" | "node_modules" | ".code-dweller-data") {
+            if matches!(name, ".git" | ".code-dweller-data") {
                 continue;
             }
-            collect_files(&child, base, out, total)?;
+            collect_files(&child, base, out)?;
         } else if file_type.is_file() {
-            if out.len() >= MAX_PACKAGE_FILES {
-                return Err(format!("package exceeds {MAX_PACKAGE_FILES} file cap"));
-            }
             let relative = child.strip_prefix(base).map_err(|error| error.to_string())?;
             let relative_string = relative.to_str().ok_or_else(|| "package contains a non-UTF-8 path".to_string())?
                 .replace('\\', "/");
-            let file_cap = if child.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") {
-                MAX_SKILL_BYTES
-            } else {
-                MAX_FILE_BYTES
-            };
-            let content = read_bounded_file(&child, file_cap)?;
-            let bytes = content.len() as u64;
-            if bytes != meta.len() {
-                return Err(format!("{} changed while being inventoried", relative.display()));
-            }
-            *total = total.checked_add(bytes).ok_or("package size overflow")?;
-            if *total > MAX_PACKAGE_BYTES {
-                return Err("package exceeds 20 MiB cap".to_string());
-            }
-            let mut hasher = Sha256::new();
-            hasher.update(&content);
+            let bytes = meta.len();
+            let sha256 = stream_package_file(&child, bytes, &mut std::io::sink())?;
             out.push(PackageFile {
                 path: relative_string,
                 bytes,
-                sha256: format!("{:x}", hasher.finalize()),
+                sha256,
             });
         } else {
             return Err(format!("unsupported filesystem entry in package: {}", child.display()));
@@ -655,7 +785,7 @@ pub(crate) fn validate_package(root: &Path) -> Result<ValidatedPackage, String> 
                 }
                 let name = path.file_name().and_then(|part| part.to_str())
                     .ok_or_else(|| format!("declared skill {relative:?} has no valid directory name"))?;
-                let content = String::from_utf8(read_bounded_file(&path.join("SKILL.md"), MAX_SKILL_BYTES)?)
+                let content = String::from_utf8(read_package_file(&path.join("SKILL.md"))?)
                     .map_err(|_| format!("declared skill {relative:?} is not UTF-8"))?;
                 let metadata = crate::skills::package_metadata(&content)?;
                 if metadata.name != name {
@@ -680,22 +810,12 @@ pub(crate) fn validate_package(root: &Path) -> Result<ValidatedPackage, String> 
                         message: "skills directory contains no SKILL.md packages".to_string(),
                     });
                 }
-                if count > MAX_SKILLS {
-                    errors.push(PackageDiagnostic {
-                        severity: "error",
-                        message: format!("package declares {count} skills (cap {MAX_SKILLS})"),
-                    });
-                }
             }
             Err(error) => errors.push(PackageDiagnostic { severity: "error", message: error }),
         }
     }
     if let Some(dir) = &commands_dir {
         match count_command_files(dir) {
-            Ok(count) if count > MAX_COMMANDS => errors.push(PackageDiagnostic {
-                severity: "error",
-                message: format!("package declares {count} commands (cap {MAX_COMMANDS})"),
-            }),
             Ok(_) => {}
             Err(error) => errors.push(PackageDiagnostic { severity: "error", message: error }),
         }
@@ -707,14 +827,7 @@ pub(crate) fn validate_package(root: &Path) -> Result<ValidatedPackage, String> 
             // Parse now so install reports hook problems up front; the
             // registry layer owns approval, we only shape-check.
             match crate::hooks_engine::parse_hooks_file(&hooks_file) {
-                Ok(declarations) => {
-                    if declarations.len() > MAX_HOOKS {
-                        errors.push(PackageDiagnostic {
-                            severity: "error",
-                            message: format!("package declares {} hooks (cap {MAX_HOOKS})", declarations.len()),
-                        });
-                    }
-                }
+                Ok(_) => {}
                 Err(error) => errors.push(PackageDiagnostic {
                     severity: "error",
                     message: format!("hooks.json is invalid: {error}"),
@@ -727,15 +840,9 @@ pub(crate) fn validate_package(root: &Path) -> Result<ValidatedPackage, String> 
     if let Some(mcp_path) = &mcp_pointer {
         match component_file(&root, mcp_path, ".mcp.json", "mcpServers") {
             Ok(mcp_file) => {
-            match read_mcp_declarations(&mcp_file) {
-                Ok(servers) => {
-                    if servers > MAX_MCP_SERVERS {
-                        errors.push(PackageDiagnostic {
-                            severity: "error",
-                            message: format!("package declares {servers} MCP servers (cap {MAX_MCP_SERVERS})"),
-                        });
-                    }
-                }
+            let inline = manifest.mcp_servers.as_deref() == Some(parsed.kind.as_str());
+            match read_mcp_server_values(&mcp_file, inline).map(|values| values.len()) {
+                Ok(_) => {}
                 Err(error) => errors.push(PackageDiagnostic {
                     severity: "error",
                     message: format!("MCP declaration file is invalid: {error}"),
@@ -748,12 +855,6 @@ pub(crate) fn validate_package(root: &Path) -> Result<ValidatedPackage, String> 
     if let Some(dir) = &agents_dir {
         match count_agent_files(dir) {
             Ok(count) => {
-                if count > MAX_AGENTS {
-                    errors.push(PackageDiagnostic {
-                        severity: "error",
-                        message: format!("package declares {count} agents (cap {MAX_AGENTS})"),
-                    });
-                }
                 diagnostics.push(PackageDiagnostic {
                     severity: "note",
                     message: format!("{count} agent declaration(s) recorded; plugin-contributed agent execution is not yet supported"),
@@ -786,8 +887,7 @@ pub(crate) fn validate_package(root: &Path) -> Result<ValidatedPackage, String> 
     }
 
     let mut files = Vec::new();
-    let mut total = 0u64;
-    collect_files(&root, &root, &mut files, &mut total)?;
+    collect_files(&root, &root, &mut files)?;
     files.sort_by(|left, right| left.path.cmp(&right.path));
 
     let digest = package_digest(&files);
@@ -905,34 +1005,34 @@ fn package_digest(files: &[PackageFile]) -> String {
 /// MCP declaration file: `{ "servers": [ ... ] }` in Code Dweller's config
 /// shape (the shape `config/mcp_servers.json` uses). Vendor shapes with a
 /// top-level map are also accepted and normalized.
-pub(crate) fn read_mcp_declarations(path: &Path) -> Result<usize, String> {
-    Ok(read_mcp_server_values(path)?.len())
+#[cfg(test)]
+fn read_mcp_declarations(path: &Path) -> Result<usize, String> {
+    Ok(read_mcp_server_values(path, false)?.len())
 }
 
 /// Read the MCP server definitions from a package's declaration file into
 /// `McpServerConfig`-shaped JSON values (id/name/transport/command/args/env/
 /// url/enabled), so the MCP manager can own registration.
-pub(crate) fn read_mcp_server_values(path: &Path) -> Result<Vec<serde_json::Value>, String> {
-    let raw = String::from_utf8(read_bounded_file(path, MAX_FILE_BYTES)?)
-        .map_err(|error| format!("MCP declaration file is not UTF-8: {error}"))?;
-    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+pub(crate) fn read_mcp_server_values(path: &Path, inline_manifest: bool) -> Result<Vec<serde_json::Value>, String> {
+    let value = read_package_json(path)?;
     let map = value.as_object().ok_or("MCP declaration file must be a JSON object")?;
-    let mut servers = if let Some(list) = map.get("servers") {
+    // For inline manifests, read exactly the vendor map, not unrelated
+    // metadata named servers. Preserve native file-backed precedence.
+    let mut servers = if let Some(list) = map.get("servers").filter(|_| !inline_manifest) {
         list.as_array().cloned().ok_or("servers must be an array")?
-    } else if let Some(definitions) = map.get("mcpServers") {
+    } else if let Some(definitions) = aliased_field(&value, "mcpServers", "mcp_servers")? {
         match definitions {
             serde_json::Value::Object(inner) => inner.iter().map(|(name, config)| with_server_id(name, config)).collect::<Result<_, _>>()?,
             serde_json::Value::Array(inner) => inner.clone(),
             _ => return Err("mcpServers must be an object or array".to_string()),
         }
+    } else if inline_manifest {
+        return Err("inline MCP declaration is missing".to_string());
     } else {
         map.iter().map(|(name, config)| with_server_id(name, config)).collect::<Result<_, _>>()?
     };
     if servers.iter().any(|server| !server.is_object()) {
         return Err("each MCP server declaration must be an object".to_string());
-    }
-    if servers.len() > MAX_MCP_SERVERS {
-        return Err(format!("package declares {} MCP servers (cap {MAX_MCP_SERVERS})", servers.len()));
     }
     for server in &mut servers {
         if let Some(id) = server.get("id") {
@@ -977,18 +1077,16 @@ pub(crate) fn stage_package(package: &ValidatedPackage, destination: &Path) -> R
         for file in &current.files {
             let source = safe_package_path(&current.root, &file.path, false)?
                 .ok_or_else(|| format!("package file disappeared: {}", file.path))?;
-            let source_bytes = read_bounded_file(&source, file.bytes.max(1))?;
-            let mut hasher = Sha256::new();
-            hasher.update(&source_bytes);
-            if source_bytes.len() as u64 != file.bytes || format!("{:x}", hasher.finalize()) != file.sha256 {
-                return Err(format!("package file changed after validation: {}", file.path));
-            }
             let relative = safe_relative_path(&file.path)?;
             let target = destination.join(relative);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
             }
-            fs::write(&target, source_bytes).map_err(|error| format!("copy {}: {error}", file.path))?;
+            let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&target)
+                .map_err(|error| format!("copy {}: {error}", target.display()))?;
+            if stream_package_file(&source, file.bytes, &mut output)? != file.sha256 {
+                return Err(format!("package file changed after validation: {}", file.path));
+            }
         }
         if package_digest(&current.files) != package.digest {
             return Err("validated package digest is inconsistent".to_string());
@@ -1155,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_inline_vendor_components_do_not_block_usable_skills() {
+    fn codex_inline_mcp_imports_without_enabling_vendor_hooks() {
         let root = temp_root("codex-inline");
         write(&root.join(".codex-plugin/plugin.json"),
             r#"{"name":"codex-inline","skills":"./skills/","hooks":{"SessionStart":["echo unsafe"]},"mcpServers":{"docs":{"url":"https://example.invalid/mcp"}}}"#);
@@ -1164,9 +1262,10 @@ mod tests {
         let package = validate_package(&root).unwrap();
         assert!(package.errors.is_empty(), "{:?}", package.errors);
         assert!(package.manifest.hooks.is_none());
-        assert!(package.manifest.mcp_servers.is_none());
+        assert_eq!(package.manifest.mcp_servers.as_deref(), Some(".codex-plugin/plugin.json"));
+        assert_eq!(read_mcp_server_values(&root.join(".codex-plugin/plugin.json"), true).unwrap().len(), 1);
         assert!(package.diagnostics.iter().any(|d| d.message.contains("Codex hooks inline declaration")));
-        assert!(package.diagnostics.iter().any(|d| d.message.contains("Codex mcpServers inline declaration")));
+        assert!(package.diagnostics.iter().any(|d| d.message.contains("Imported inline MCP")));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1395,14 +1494,62 @@ mod tests {
     }
 
     #[test]
-    fn rejects_skill_entry_points_over_the_package_cap() {
-        let root = temp_root("large-skill");
-        write(&root.join(".code-dweller/plugin.json"), r#"{"schemaVersion":1,"id":"large-skill","version":"1","skills":"skills"}"#);
-        fs::create_dir_all(root.join("skills/large")).unwrap();
-        fs::write(root.join("skills/large/SKILL.md"), vec![b'x'; MAX_SKILL_BYTES as usize + 1]).unwrap();
+    fn json_admission_uses_available_memory_not_a_fixed_manifest_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".code-dweller/plugin.json");
+        let raw = format!("{}{}", " ".repeat(1024 * 1024 + 1), r#"{"id":"large","version":"1"}"#);
+        write(&path, &raw);
+        // Same manifest: denied before reading on a low-memory host and
+        // admitted when the host can afford both input and parsed data.
+        let error = read_package_json_with_memory(&path, || Ok(1024)).unwrap_err();
+        assert!(error.contains("to read JSON") && error.contains("1024 bytes available"), "{error}");
+        let parsed = read_package_json_with_memory(&path, || Ok(raw.len() as u64 + 65536)).unwrap();
+        assert_eq!(parsed["id"], "large");
+        assert!(validate_package(temp.path()).unwrap().errors.is_empty());
 
-        assert!(validate_package(&root).unwrap_err().contains("byte cap"));
-        let _ = fs::remove_dir_all(&root);
+        let dense = format!("[{}0]", "0,".repeat(4096));
+        write(&path, &dense);
+        let available = dense.len() as u64 + 1024;
+        let error = read_package_json_with_memory(&path, || Ok(available)).unwrap_err();
+        assert!(error.contains("to parse JSON") && error.contains(&format!("{available} bytes available")), "{error}");
+        assert!(read_package_json_with_memory(&path, || Ok(json_parse_heap_estimate(dense.as_bytes()) + dense.len() as u64 + 1)).is_ok());
+        write(&path, "{invalid json}");
+        assert!(read_package_json_with_memory(&path, || Ok(u64::MAX)).unwrap_err().contains("parse JSON"));
+    }
+
+    #[test]
+    fn packages_can_exceed_all_former_size_and_contribution_caps() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        let skills: Vec<_> = (0..65).map(|i| format!("skills/skill-{i}")).collect();
+        write(&root.join(".claude-plugin/plugin.json"), &serde_json::json!({
+            "name":"large-plugin", "version":"1", "skills":skills,
+            "commands":"commands", "hooks":"hooks.json", "mcpServers":".mcp.json", "agents":"agents"
+        }).to_string());
+        for (i, path) in skills.iter().enumerate() {
+            let body = if i == 0 { "x".repeat(300 * 1024) } else { "Instructions".into() };
+            write(&root.join(path).join("SKILL.md"), &format!("---\nname: skill-{i}\ndescription: Example\n---\n{body}"));
+            write(&root.join(format!("commands/command-{i}.md")), "Review.");
+        }
+        let hooks: Vec<_> = (0..33).map(|i| serde_json::json!({"id":format!("hook-{i}"),"event":"Stop","type":"notify"})).collect();
+        write(&root.join("hooks.json"), &serde_json::json!({"hooks":hooks}).to_string());
+        let servers: Vec<_> = (0..17).map(|i| serde_json::json!({"id":format!("server-{i}"),"transport":"stdio","command":"node"})).collect();
+        write(&root.join(".mcp.json"), &serde_json::json!({"servers":servers}).to_string());
+        for i in 0..17 { write(&root.join(format!("agents/agent-{i}.md")), "Agent declaration."); }
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::File::create(root.join("assets/large.bin")).unwrap().set_len(21 * 1024 * 1024).unwrap();
+        for i in 0..4097 { fs::File::create(root.join(format!("assets/file-{i}"))).unwrap(); }
+        let package = validate_package(&root).unwrap();
+        assert!(package.errors.is_empty(), "{:?}", package.errors);
+        assert_eq!(package.manifest.skill_paths.len(), 65);
+        assert!(package.files.len() > 4096);
+        assert!(package.files.iter().map(|f| f.bytes).sum::<u64>() > 20 * 1024 * 1024);
+        assert_eq!(read_mcp_declarations(&root.join(".mcp.json")), Ok(17));
+        let staged = temp.path().join("staged");
+        stage_package(&package, &staged).unwrap();
+        let installed = validate_package(&staged).unwrap();
+        assert_eq!(installed.digest, package.digest);
+        assert_eq!(installed.files, package.files);
     }
 
     #[cfg(unix)]

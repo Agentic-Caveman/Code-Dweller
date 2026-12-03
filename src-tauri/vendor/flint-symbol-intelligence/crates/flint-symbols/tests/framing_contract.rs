@@ -477,3 +477,35 @@ async fn wait_for_diagnostic(
     .await
     .expect("diagnostic should arrive");
 }
+
+#[tokio::test]
+async fn completed_progress_tokens_release_registry_capacity() {
+    let (client_io, peer_io) = client_pair(4096);
+    let mut peer = ScriptedPeer::new(peer_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let _client = LspClient::start(client_read, client_write, ClientHooks::default());
+    for index in 0..flint_symbols::limits::MAX_PROGRESS_TOKENS * 2 {
+        peer.send_frame(&json!({
+            "jsonrpc":"2.0","id":index,"method":"window/workDoneProgress/create","params":{"token":index}
+        })).await;
+        let reply = peer.recv_frame().await;
+        assert!(reply.get("result").is_some(), "token {index}: {reply}");
+        peer.send_frame(&json!({
+            "jsonrpc":"2.0","method":"$/progress","params":{"token":index,"value":{"kind":"end"}}
+        })).await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_last_client_releases_reader_and_notification_handler() {
+    let (client_io, _peer_io) = client_pair(4096);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+    let client = LspClient::start(client_read, client_write, ClientHooks::default()
+        .with_notification_handler(std::sync::Arc::new(move |_, _| { let _ = tx.try_send(()); })));
+    let clone = client.clone();
+    drop(client);
+    assert!(tokio::time::timeout(Duration::from_millis(20), rx.recv()).await.is_err());
+    drop(clone);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap(), None);
+}

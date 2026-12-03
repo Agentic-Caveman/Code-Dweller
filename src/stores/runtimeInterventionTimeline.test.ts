@@ -18,7 +18,9 @@ describe("runtime interventions appear in the owned assistant timeline", () => {
 
     const nudge = {
       type: "toolRetrievalRedundancyNudge", eventId: "nudge-1", sessionId, requestId,
-      message: "These results seem redundant", toolNames: ["read_tool_output"], streakLength: 3,
+      message: "These results seem redundant", toolNames: ["read_file_range"], streakLength: 3,
+      reason: "overlapping_retrieval",
+      triggers: [{ toolCallId: "read-3", toolName: "read_file_range", ranges: [{ path: "src/main.rs", startLine: 120, endLine: 137 }] }],
     };
     ingestExecutionEvent(nudge);
     ingestExecutionEvent(nudge); // duplicated event must not create another row
@@ -32,9 +34,12 @@ describe("runtime interventions appear in the owned assistant timeline", () => {
     const entries = store.getState().messages.find((message) => message.id === assistantId)?.toolTimeline?.items ?? [];
     expect(entries).toHaveLength(3);
     expect(entries[0]).toMatchObject({ kind: "runtimeIntervention", category: "nudge", message: "These results seem redundant" });
+    expect(entries[0]).toMatchObject({ reason: nudge.reason, triggers: nudge.triggers });
     expect(entries[1]).toMatchObject({ kind: "runtimeIntervention", category: "reasoning", reason: "thinking_repeat" });
     expect(entries[2]).toMatchObject({ kind: "runtimeIntervention", category: "stop", reason: "tool_loop_no_progress" });
-    expect(normalizeToolTimeline(JSON.parse(JSON.stringify(store.getState().messages[0].toolTimeline)))?.items).toHaveLength(3);
+    const restored = normalizeToolTimeline(JSON.parse(JSON.stringify(store.getState().messages[0].toolTimeline)))?.items;
+    expect(restored).toHaveLength(3);
+    expect(restored?.[0]).toMatchObject({ triggers: nudge.triggers });
   });
 });
 

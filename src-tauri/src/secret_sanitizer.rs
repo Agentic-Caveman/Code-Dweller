@@ -443,6 +443,24 @@ fn is_diagnostic_code(key: &str, value: &str) -> bool {
     !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
 }
 
+/// Named gRPC status codes are public diagnostics only when explicitly
+/// labelled as an error/status code. Bare `code` and credential-specific
+/// assignments remain protected, even when their value is a status word.
+fn is_named_status_diagnostic_code(prefix: &str, key: &str, value: &str) -> bool {
+    key.eq_ignore_ascii_case("code")
+        && prefix.trim_end().rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-').next().is_some_and(|word| {
+            word.eq_ignore_ascii_case("error") || word.eq_ignore_ascii_case("status")
+        })
+        && matches!(
+            value.trim().trim_end_matches([')', ']', '.', ',']),
+            "OK" | "CANCELLED" | "UNKNOWN" | "INVALID_ARGUMENT"
+                | "DEADLINE_EXCEEDED" | "NOT_FOUND" | "ALREADY_EXISTS"
+                | "PERMISSION_DENIED" | "RESOURCE_EXHAUSTED" | "FAILED_PRECONDITION"
+                | "ABORTED" | "OUT_OF_RANGE" | "UNIMPLEMENTED" | "INTERNAL"
+                | "UNAVAILABLE" | "DATA_LOSS" | "UNAUTHENTICATED"
+        )
+}
+
 /// `Debug` output from Flint uses named, non-secret error variants:
 /// `FlintError { code: ExecutionFailed, message: ... }`. The bare `code`
 /// assignment is also used for OAuth credentials, so never allowlist these
@@ -585,7 +603,9 @@ fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<Sec
                 if let Some(escaped_break) = line[start..].find("\\n") {
                     let prefix = &line[start..start + escaped_break];
                     let prefix = prefix.strip_suffix("\\r").unwrap_or(prefix);
-                    if is_diagnostic_code(assignment_key, prefix) {
+                    if is_diagnostic_code(assignment_key, prefix)
+                        || is_named_status_diagnostic_code(&line[..k], assignment_key, prefix)
+                    {
                         i = start + escaped_break + 2;
                         continue;
                     }
@@ -621,6 +641,7 @@ fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<Sec
         if value_end > value_start
             && is_vaultable_assignment_value(&line[value_start..value_end])
             && !is_diagnostic_code(assignment_key, &line[value_start..value_end])
+            && !is_named_status_diagnostic_code(&line[..k], assignment_key, &line[value_start..value_end])
             && !is_flint_error_diagnostic_code(
                 &line[..k],
                 assignment_key,
@@ -1505,6 +1526,43 @@ mod tests {
         // Escaped newlines are still boundaries between independent values;
         // ignoring an exit code must not suppress an adjacent real secret.
         assert!(kinds(r#"exit code: 101)\napi_key=hunter2"#).contains(&"keyword-assignment"));
+    }
+
+    #[test]
+    fn named_grpc_error_codes_survive_without_exempting_credentials() {
+        let vault = SecretVault::in_memory_for_test();
+        for line in [
+            "UNAVAILABLE: Error code: UNAVAILABLE; Error: McpServerError: MCP SSE probe returned 501 from example.invalid",
+            "status code: INTERNAL",
+            "Error code: UNKNOWN",
+            "error code: \"UNAVAILABLE\"",
+            "(error code: UNAVAILABLE)",
+            r"Error code: UNAVAILABLE\nError: MCP probe failed",
+        ] {
+            assert!(!detect(line).has_secret(), "false positive: {line}");
+            assert_eq!(redact_detected(line), line);
+            assert_eq!(commit(line, &vault).unwrap().text, line);
+            let mut structured = serde_json::json!({"message": line});
+            assert!(!detect_json_value(&structured));
+            redact_detected_json_value(&mut structured);
+            assert_eq!(structured["message"], line);
+        }
+        for secret in [
+            "code: UNAVAILABLE", "authorization_code: UNAVAILABLE", "password: INTERNAL",
+            "error code: realOpaqueAuthCode123", "status code: UNAVAILABLE123",
+        ] {
+            assert!(detect(secret).has_secret(), "credential escaped: {secret}");
+        }
+        assert!(detect_json_value(&serde_json::json!({"code":"UNAVAILABLE"})));
+        for line in [
+            "Error code: UNAVAILABLE; password=hunter2",
+            r"Error code: UNAVAILABLE\napi_key=hunter2",
+            r"Error code: UNAVAILABLE\r\napi_key=hunter2",
+        ] {
+            let matches = detect(line).matches;
+            assert_eq!(matches.len(), 1, "wrong detection count: {line}");
+            assert_eq!(&line[matches[0].start..matches[0].end], "hunter2");
+        }
     }
 
     #[test]

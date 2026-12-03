@@ -31,9 +31,9 @@ function fixture(run: (args: { src: string; root: string; pack: (...extra: strin
       ),
     }));
     writeFileSync(join(src, "context-calibration.json"), JSON.stringify({
-      schema: 1, protocol: "context-calibration-v7", pipelineControl: true,
+      schema: 1, protocol: "context-calibration-v8", pipelineControl: true,
       embeddedMtpMetadata: true, embeddedMtpRetainedWeights: true,
-      retainedAllocationProof: true, retainedPipelineBatch: true, retainedInteractiveComparison: true,
+      retainedAllocationProof: true, retainedPipelineBatch: true, retainedInteractiveComparison: true, retainedVisionExecution: true,
       files: Object.fromEntries(names.filter((name) => /\.(dll|exe)$/.test(name)).map((name) => [name, sha(readFileSync(join(src, name)))])),
     }));
     run({ src, root, pack: (...extra) => spawnSync(process.execPath, [script, "--lane", "cuda", "--src", src, ...extra], { encoding: "utf8" }) });

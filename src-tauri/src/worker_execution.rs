@@ -4614,6 +4614,10 @@ fn execution_capacity_usage_by_role(
     paths: &crate::paths::CodeDwellerPaths,
     target_fingerprint: &str,
 ) -> Result<ExecutionCapacityUsage, String> {
+    // Admission and retirement share the store lock. A terminal record
+    // cannot disappear between this enumeration and its live-record read.
+    let _guard = execution_owner_store_lock().lock()
+        .map_err(|_| "execution owner store lock poisoned".to_string())?;
     let root = execution_owners_root(paths);
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
@@ -4662,7 +4666,7 @@ fn execution_capacity_usage_by_role(
         let Some(owner_id) = name.strip_suffix(".json") else {
             continue;
         };
-        let owner = load_execution_owner(paths, owner_id).map_err(|error| {
+        let owner = load_execution_owner_unlocked(paths, owner_id).map_err(|error| {
             format!(
                 "execution owner {owner_id} is unreadable during capacity admission: {error}"
             )
@@ -4943,6 +4947,83 @@ fn execution_owner_path(
     Ok(execution_owners_root(paths).join(format!("{owner_id}.json")))
 }
 
+/// Historical terminal evidence is not part of the live admission/recovery
+/// namespace. Keep exact record bytes and an ID-addressable lookup for
+/// durable background-write and ACL ledgers that may still reference them.
+fn execution_owner_history_path(
+    paths: &crate::paths::CodeDwellerPaths,
+    owner_id: &str,
+) -> Result<PathBuf, String> {
+    validate_storage_id(owner_id, "execution owner id")?;
+    Ok(paths.data_root.join("worker-execution-history").join(format!("{owner_id}.json")))
+}
+
+/// Caller has positively settled the process and its execution-owned runtime
+/// cleanup. Moving terminal evidence is optional maintenance; a failure must
+/// leave the active record available for the existing recovery process.
+pub(crate) fn retire_settled_execution_owner(
+    paths: &crate::paths::CodeDwellerPaths,
+    owner_id: &str,
+) -> Result<(), String> {
+    let _guard = execution_owner_store_lock().lock()
+        .map_err(|_| "execution owner store lock poisoned".to_string())?;
+    let source = execution_owner_path(paths, owner_id)?;
+    let destination = execution_owner_history_path(paths, owner_id)?;
+    let bytes = match fs::read(&source) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let archived = read_execution_owner_at(&destination, owner_id)?;
+            return if matches!(archived.state, ExecutionOwnershipState::Finalized { .. }) { Ok(()) }
+                else { Err("history contains a non-finalized execution owner".into()) };
+        }
+        Err(error) => return Err(format!("read execution owner for retirement: {error}")),
+    };
+    let owner = decode_execution_owner_at(&source, owner_id, &bytes)?;
+    if !matches!(owner.state, ExecutionOwnershipState::Finalized { .. }) {
+        return Err("cannot retire an unsettled execution owner".into());
+    }
+    // Never hide a leftover runtime facade from per-owner resource accounting.
+    let runtime = paths.data_root.join("worker-runtime").join(owner_id);
+    match fs::symlink_metadata(&runtime) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Ok(_) => return Err("execution runtime remains present; retirement deferred".into()),
+        Err(error) => return Err(format!("inspect execution runtime before retirement: {error}")),
+    }
+    let parent = destination.parent().ok_or("execution history path has no parent")?;
+    fs::create_dir_all(parent).map_err(|error| format!("create execution history: {error}"))?;
+    let metadata = fs::symlink_metadata(parent).map_err(|error| format!("inspect execution history: {error}"))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("execution history is not an ordinary directory".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("execution history is a reparse point".into());
+        }
+    }
+    // Link the already durable bytes without replacing an existing archive.
+    // A crash between link and unlink leaves both names, and the identical
+    // destination makes the next retirement idempotent. A conflict never
+    // discards or overwrites evidence. The directories share a data volume.
+    match fs::hard_link(&source, &destination) {
+        Ok(()) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let archived = fs::read(&destination).map_err(|error| format!("read existing execution history: {error}"))?;
+            if archived != bytes { return Err("execution history collision; both records retained".into()); }
+        }
+        Err(error) => return Err(format!("archive execution owner: {error}")),
+    }
+    fs::remove_file(&source).map_err(|error| format!("retire archived execution owner: {error}"))?;
+    Ok(())
+}
+
+pub(crate) fn retire_settled_execution_owner_best_effort(paths: &crate::paths::CodeDwellerPaths, owner_id: &str) {
+    if let Err(error) = retire_settled_execution_owner(paths, owner_id) {
+        eprintln!("[worker-execution] settled owner {owner_id} retirement deferred: {error}");
+    }
+}
+
 fn encode_execution_owner(owner: &DurableExecutionOwner) -> Result<Vec<u8>, String> {
     validate_execution_owner(owner)?;
     serde_json::to_vec_pretty(owner)
@@ -5036,9 +5117,17 @@ fn load_execution_owner_unlocked(
     owner_id: &str,
 ) -> Result<DurableExecutionOwner, String> {
     let path = execution_owner_path(paths, owner_id)?;
-    let bytes = fs::read(&path)
+    read_execution_owner_at(&path, owner_id)
+}
+
+fn read_execution_owner_at(path: &Path, owner_id: &str) -> Result<DurableExecutionOwner, String> {
+    let bytes = fs::read(path)
         .map_err(|error| format!("read execution owner {}: {error}", path.display()))?;
-    let owner: DurableExecutionOwner = match serde_json::from_slice(&bytes) {
+    decode_execution_owner_at(path, owner_id, &bytes)
+}
+
+fn decode_execution_owner_at(path: &Path, owner_id: &str, bytes: &[u8]) -> Result<DurableExecutionOwner, String> {
+    let owner: DurableExecutionOwner = match serde_json::from_slice(bytes) {
         Ok(owner) => owner,
         // A schema-v1 Launching record was written as a bare
         // `{"phase":"launching"}` — the variant was a unit variant then, so
@@ -5048,7 +5137,7 @@ fn load_execution_owner_unlocked(
         // admission and to restart reconciliation, which would silently
         // treat unresolved ownership as free capacity. Only that one exact
         // shape is widened; anything else still surfaces its parse error.
-        Err(error) => match widen_bare_schema_v1_launching(&bytes) {
+        Err(error) => match widen_bare_schema_v1_launching(bytes) {
             Ok(owner) => owner,
             Err(widen_error) => {
                 return Err(format!(
@@ -5100,10 +5189,35 @@ pub(crate) fn load_execution_owner(
     let _guard = execution_owner_store_lock()
         .lock()
         .map_err(|_| "execution owner store lock poisoned".to_string())?;
-    load_execution_owner_unlocked(paths, owner_id)
+    let path = execution_owner_path(paths, owner_id)?;
+    match fs::read(&path) {
+        Ok(bytes) => decode_execution_owner_at(&path, owner_id, &bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let archived = read_execution_owner_at(&execution_owner_history_path(paths, owner_id)?, owner_id)?;
+            if !matches!(archived.state, ExecutionOwnershipState::Finalized { .. }) {
+                return Err("execution history contains a non-finalized owner".into());
+            }
+            Ok(archived)
+        }
+        Err(error) => Err(format!("read execution owner {}: {error}", path.display())),
+    }
+}
+
+/// Check durable execution ownership without terminating any process.
+pub(crate) fn has_run_execution_owner(paths: &crate::paths::CodeDwellerPaths, run_id: &str) -> Result<bool, String> {
+    for owner_id in execution_owner_ids(paths)? {
+        if load_execution_owner(paths, &owner_id)?.permit.admission.run_session_id == run_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn execution_owner_ids(paths: &crate::paths::CodeDwellerPaths) -> Result<Vec<String>, String> {
+    // The returned IDs are a snapshot. Later ID lookups can resolve retired
+    // terminal evidence, but enumeration itself must not race retirement.
+    let _guard = execution_owner_store_lock().lock()
+        .map_err(|_| "execution owner store lock poisoned".to_string())?;
     let root = execution_owners_root(paths);
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
@@ -5804,11 +5918,13 @@ fn prepare_worker_execution_launch_with_role(
         permission_fingerprint,
         command_fingerprint,
     )?;
-    crate::runtime_facade::ensure_workspace_cache(&paths.data_root, &assignment.workspace)
-        .map_err(|error| format!("workspace runtime cache unavailable: {error}"))?;
     let (workspace_sid, source_workspace_sid) = if containment_mode
         == crate::execution_containment::ContainmentMode::Contained
     {
+        // Contained execution needs a real cache root for its durable ACL
+        // grant. Host execution allocates the cache only at facade creation.
+        crate::runtime_facade::ensure_workspace_cache(&paths.data_root, &assignment.workspace)
+            .map_err(|error| format!("workspace runtime cache unavailable: {error}"))?;
         let source_workspace_sid = ensure_workspace_source_capability(paths, &assignment)?;
         // Semantic authority is captured before any SID/ACE change. A delegated
         // owner lacking command/validation authority therefore leaves no filesystem
@@ -6811,7 +6927,9 @@ fn cleanup_execution_runtime_after_restart(
         owner_id,
     )?;
     crate::runtime_facade::remove_execution_facade_by_owner(&paths.data_root, owner_id)
-        .map_err(|error| format!("remove settled execution runtime facade: {error}"))
+        .map_err(|error| format!("remove settled execution runtime facade: {error}"))?;
+    retire_settled_execution_owner_best_effort(paths, owner_id);
+    Ok(())
 }
 
 pub(crate) fn recheck_execution_owners(
@@ -7392,6 +7510,67 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn settled_execution_retirement_preserves_exact_history_and_excludes_it_from_active_scans() {
+        let temp = TempDir::new().unwrap();
+        let paths = crate::worker_workspace::paths_for_test(temp.path());
+        let queued = queue_execution_owner(&paths, issue_execution_permit(admission_fixture()).unwrap()).unwrap();
+        assert!(retire_settled_execution_owner(&paths, &queued.owner_id).is_err());
+        let finished = finalize_execution_owner(&paths, &queued.owner_id, queued.revision,
+            ExecutionFinalizationKind::CancelledBeforeLaunch, "test terminal evidence").unwrap();
+        let source = execution_owner_path(&paths, &queued.owner_id).unwrap();
+        let archive = execution_owner_history_path(&paths, &queued.owner_id).unwrap();
+        let before = fs::read(&source).unwrap();
+        let runtime = paths.data_root.join("worker-runtime").join(&queued.owner_id);
+        fs::create_dir_all(&runtime).unwrap();
+        assert!(retire_settled_execution_owner(&paths, &queued.owner_id).is_err());
+        assert!(source.exists());
+        fs::remove_dir(&runtime).unwrap();
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        fs::write(&archive, b"conflicting historical evidence").unwrap();
+        assert!(retire_settled_execution_owner(&paths, &queued.owner_id).is_err());
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read(&archive).unwrap(), b"conflicting historical evidence");
+        fs::remove_file(&archive).unwrap();
+        // Simulate interruption after archive publication but before active unlink.
+        fs::hard_link(&source, &archive).unwrap();
+        retire_settled_execution_owner(&paths, &queued.owner_id).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&archive).unwrap(), before);
+        assert_eq!(load_execution_owner(&paths, &queued.owner_id).unwrap(), finished);
+        assert!(execution_owner_ids(&paths).unwrap().is_empty());
+        assert_eq!(active_execution_capacity_host_usage(&paths).unwrap(), 0);
+        retire_settled_execution_owner(&paths, &queued.owner_id).unwrap();
+        // An archived terminal record cannot be mutated back into a live one.
+        assert!(mutate_execution_owner(&paths, &queued.owner_id, finished.revision, |_| Ok(())).is_err());
+        // A corrupt live record must never be masked by the historical copy.
+        fs::write(&source, b"corrupt live evidence").unwrap();
+        assert!(load_execution_owner(&paths, &queued.owner_id).is_err());
+        assert!(retire_settled_execution_owner(&paths, &queued.owner_id).is_err());
+        assert!(source.exists());
+    }
+
+    #[test]
+    fn restart_retires_finalized_execution_history_after_runtime_cleanup() {
+        let temp = TempDir::new().unwrap();
+        let paths = crate::worker_workspace::paths_for_test(temp.path());
+        let mut expected = Vec::new();
+        for _ in 0..24 {
+            let queued = queue_execution_owner(&paths, issue_execution_permit(admission_fixture()).unwrap()).unwrap();
+            finalize_execution_owner(&paths, &queued.owner_id, queued.revision,
+                ExecutionFinalizationKind::CancelledBeforeLaunch, "old terminal record").unwrap();
+            expected.push((queued.owner_id.clone(), fs::read(execution_owner_path(&paths, &queued.owner_id).unwrap()).unwrap()));
+        }
+        assert_eq!(execution_owner_ids(&paths).unwrap().len(), expected.len());
+        recover_all_execution_owners_after_restart(&paths).unwrap();
+        assert!(execution_owner_ids(&paths).unwrap().is_empty());
+        for (id, bytes) in &expected {
+            assert_eq!(fs::read(execution_owner_history_path(&paths, id).unwrap()).unwrap(), *bytes);
+            assert!(matches!(load_execution_owner(&paths, id).unwrap().state, ExecutionOwnershipState::Finalized { .. }));
+        }
+        assert!(recover_all_execution_owners_after_restart(&paths).unwrap().is_empty());
+    }
+
     /// A disposable-state grant authorization for TEMP-rooted test paths.
     fn disposable_grant_authorization(
         roots: &[String],
@@ -7933,7 +8112,8 @@ mod tests {
 
         let pending = crate::worker_results::PendingArtifactStore::open(&paths, &run_id).unwrap();
         let pending_bytes = vec![b'p'; 4096];
-        std::fs::write(pending.pending_root().join("resource-accounting.bin"), &pending_bytes).unwrap();
+        let pending_file = pending.resolve_cave_relative("resource-accounting.bin").unwrap();
+        std::fs::write(pending_file.pending_path(), &pending_bytes).unwrap();
         let (main_after_artifact, _) =
             worker_resource_snapshot(&paths, parent, ResourcePolicyLimits::current()).unwrap();
         let (child_after_artifact, _) =
@@ -9060,7 +9240,7 @@ mod tests {
         )
         .expect("host-side Worker Result publication must succeed");
 
-        let run_root = worker_results_root.join(&child);
+        let run_root = worker_results_root.join(".history").join(&child);
         let revision_root = run_root.join("results").join("1");
         assert!(revision_root.join("result.json").is_file());
         assert!(revision_root.join("disposition.json").is_file());
@@ -10911,6 +11091,7 @@ mod tests {
             process.clone(),
         )
         .unwrap();
+        background_writes::begin(&paths, "cmd-background-1", background_writes::Scope::Unbounded).unwrap();
         let background = transfer_execution_to_background(
             &paths,
             &queued.owner_id,
@@ -10954,6 +11135,12 @@ mod tests {
             }
             other => panic!("expected finalized owner, got {other:?}"),
         }
+        // The still-open durable background window must be able to settle
+        // using archived terminal evidence, without re-adding a live record.
+        retire_settled_execution_owner(&paths, &queued.owner_id).unwrap();
+        assert!(execution_owner_ids(&paths).unwrap().is_empty());
+        background_writes::finish(&paths, "cmd-background-1").unwrap();
+        assert!(!background_writes::command_active(&paths, "cmd-background-1").unwrap());
     }
 
     #[test]
