@@ -20,7 +20,7 @@ jobs:
         with:
           bun-version: '1.4.0'
       - name: Install native Rust toolchain
-        run: rustup toolchain install 1.98.0 --profile minimal --default-host x86_64-pc-windows-msvc
+        run: rustup toolchain install 1.98.0-x86_64-pc-windows-msvc --profile minimal
       - name: Select native Rust toolchain
         run: rustup default 1.98.0-x86_64-pc-windows-msvc
       - name: Run public verification
