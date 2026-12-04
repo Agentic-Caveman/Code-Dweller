@@ -136,7 +136,7 @@ async function runCommand(sessionId, command, cwd) {
     window.__cdwRun = { result: null, failure: null };
     invoke("tools_execute_call", { request: {
       call: { id: ${JSON.stringify(callId)}, name: "run_command", source: "native",
-        arguments: { command: ${JSON.stringify(command)}, cwd: ${JSON.stringify(cwd)}, runtime: "flint" } },
+        arguments: { command: ${JSON.stringify(command)}, cwd: ${JSON.stringify(cwd)}, runtime: "flint", activityTitle: "Checking shell admission", agentIntent: "Exercise the disposable shell admission fixture." } },
       metadata: { sessionId: ${JSON.stringify(sessionId)}, hostMessageId: "release-msys-${callId}",
         requestId: ${JSON.stringify(callId)}, toolCallId: ${JSON.stringify(callId)} },
     } }).then(

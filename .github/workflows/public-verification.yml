@@ -1,0 +1,27 @@
+name: Public verification
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CODE_DWELLER_INTERNAL_FLINT_ORACLE: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.0'
+      - name: Install native Rust toolchain
+        run: rustup toolchain install 1.98.0-x86_64-pc-windows-msvc --profile minimal
+      - name: Select native Rust toolchain
+        run: rustup default 1.98.0-x86_64-pc-windows-msvc
+      - name: Run public verification
+        run: bun run verify:public

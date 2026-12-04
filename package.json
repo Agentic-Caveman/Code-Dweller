@@ -11,6 +11,7 @@
     "updater:stage": "bun scripts/prepare-updater-release.mjs",
     "build:msys-shim": "bun scripts/build-msys-shim.mjs",
     "release:gate": "bun scripts/release-gate.mjs",
+    "verify:public": "bun scripts/verify-public.mjs",
     "build:voice-runtime": "bun run scripts/build-voice-runtime.mjs --release",
     "build:voice-runtime:debug": "bun run scripts/build-voice-runtime.mjs",
     "test": "bun run scripts/run-tests.mjs",

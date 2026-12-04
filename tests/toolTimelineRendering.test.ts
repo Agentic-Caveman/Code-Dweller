@@ -505,6 +505,51 @@ describe("ToolTimelineBlock rendering", () => {
     expect(waitingMarkup).toContain("waiting");
   });
 
+  test("the execution stream replaces raw scaffolding copy", async () => {
+    for (const detail of ["technical", "human", "operational"] as const) {
+      const timeline = timelineFor("running");
+      timeline.items = timeline.items.filter(item => item.kind === "toolGroup");
+      let renderer!: ReactTestRenderer;
+      try {
+        await act(async () => { renderer = create(createElement(ToolTimelineBlock, {
+          timeline, streaming: true, context: { detail },
+        })); });
+        // Human/operational activities require an explicit expansion.
+        if (detail !== "technical") {
+          const activity = renderer.root.findAllByProps({ "data-tool-timeline-task-work": "true" })
+            .find(node => node.props["aria-expanded"] === false);
+          expect(activity).toBeDefined();
+          await act(async () => { activity!.props.onClick(); });
+        }
+        const row = renderer.root.findByProps({ "data-tool-call-id": "call-render-1" });
+        await act(async () => { row.findAllByType("button")[0].props.onClick(); });
+        const technical = row.findByProps({ "data-tool-technical-details": "true" });
+        expect(technical.findByType("summary").children.join("")).toBe(detail === "technical" ? "Raw" : "Technical details");
+        const labels = technical.findAllByType("dt").map(node => node.children.join(""));
+        expect(labels).toContain("command");
+        expect(labels).toContain("exit code");
+        // Canonical correlation remains available in the explicit disclosure.
+        expect(labels).toContain("toolCallId");
+        expect(technical.props.open).toBeUndefined();
+        const primary = row.findAllByType("dt").filter(node => !technical.findAllByType("dt").includes(node));
+        expect(primary.length).toBeGreaterThan(0);
+        expect(primary.map(node => node.children.join(""))).toContain("Command");
+        for (const label of primary) {
+          expect(label.children.join("")).not.toMatch(/toolName|toolCallId|commandPreview|exitCode/);
+        }
+        // Check actual rendered text nodes, not TypeScript identifiers or DOM attributes.
+        const collectText = (node: ReturnType<ReactTestRenderer["toJSON"]>): string => {
+          if (node == null) return "";
+          if (Array.isArray(node)) return node.map(collectText).join(" ");
+          return (node.children ?? []).map(child => typeof child === "string" ? child : collectText(child)).join(" ");
+        };
+        expect(collectText(renderer.toJSON())).not.toMatch(/\b(?:toolName|toolCallId)\s*:/);
+      } finally {
+        if (renderer) await act(async () => { renderer.unmount(); });
+      }
+    }
+  });
+
   test("row headlines use one concise action label and details do not duplicate status", () => {
     const source = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
     // One headline: the backend summary (or tool title), projected by mode.

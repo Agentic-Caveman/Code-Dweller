@@ -11881,6 +11881,37 @@ two
         }
     }
 
+    /// Small, public subset of the internal differential fixtures. Explicitly
+    /// exercised by public verification with a real reference shell.
+    #[test]
+    #[ignore = "explicit public differential verification requires Git Bash"]
+    fn public_flint_differential_fixtures() {
+        let bash = if cfg!(windows) {
+            [r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"]
+                .into_iter().map(PathBuf::from).find(|path| path.is_file())
+                .expect("public differential verification requires Git for Windows Bash")
+        } else {
+            PathBuf::from("bash")
+        };
+        let probe = std::process::Command::new(&bash).arg("--version").output()
+            .expect("reference Bash must be executable");
+        assert!(probe.status.success(), "reference Bash failed its version probe");
+        let cases: Vec<serde_json::Value> = serde_json::from_str(
+            include_str!("../../flint-public-fixtures/differential-v1.json"),
+        ).expect("public fixture JSON");
+        assert_eq!(cases.len(), 23, "public fixture count drift");
+        let mut ids = std::collections::HashSet::new();
+        let mut failures = Vec::new();
+        for case in &cases {
+            let id = case["id"].as_str().expect("fixture id");
+            let command = case["command"].as_str().expect("fixture command");
+            assert!(ids.insert(id), "duplicate fixture {id}");
+            differential_agrees(&bash, command, &mut failures, id);
+        }
+        assert!(failures.is_empty(), "public differential failures:\n{}", failures.join("\n"));
+        println!("public Flint differential fixtures: {}/{} passed", cases.len(), cases.len());
+    }
+
     /// Heavyweight Flint acceptance must not drift back into the default gate.
     ///
     /// The default `cargo test --lib` ran for 14 minutes because three tests

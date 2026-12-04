@@ -1,0 +1,193 @@
+[
+  {
+    "id": "quote-single-space",
+    "families": [
+      "quoting"
+    ],
+    "command": "printf '%s\\n' 'a b'"
+  },
+  {
+    "id": "quote-operator-literal",
+    "families": [
+      "quoting"
+    ],
+    "command": "printf '%s\\n' 'a|b;c'"
+  },
+  {
+    "id": "expansion-quoted-nosplit",
+    "families": [
+      "quoting",
+      "expansion",
+      "pipeline"
+    ],
+    "command": "X='a b'; printf '<%s>\\n' \"$X\""
+  },
+  {
+    "id": "parameter-default",
+    "families": [
+      "expansion"
+    ],
+    "command": "echo ${MISSING:-fallback}"
+  },
+  {
+    "id": "glob-unquoted",
+    "families": [
+      "quoting",
+      "expansion",
+      "pipeline"
+    ],
+    "command": "touch alpha.txt beta.rs; printf '%s\\n' *.txt"
+  },
+  {
+    "id": "pipeline-grep",
+    "families": [
+      "quoting",
+      "pipeline"
+    ],
+    "command": "printf '%s\\n' alpha beta | grep beta"
+  },
+  {
+    "id": "pipeline-two-stage",
+    "families": [
+      "quoting",
+      "pipeline"
+    ],
+    "command": "printf '%s\\n' c b a | sort | head -n 1"
+  },
+  {
+    "id": "and-or-recover",
+    "families": [
+      "pipeline"
+    ],
+    "command": "false || echo recovered"
+  },
+  {
+    "id": "redirection-write-read",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection"
+    ],
+    "command": "printf '%s\\n' redirection > result.txt; cat result.txt"
+  },
+  {
+    "id": "redirection-append",
+    "families": [
+      "pipeline",
+      "redirection"
+    ],
+    "command": "printf a > append.txt; printf b >> append.txt; cat append.txt"
+  },
+  {
+    "id": "command-substitution",
+    "families": [
+      "substitution"
+    ],
+    "command": "echo $(printf nested)"
+  },
+  {
+    "id": "arithmetic-substitution",
+    "families": [
+      "pipeline",
+      "substitution"
+    ],
+    "command": "X=7; echo $((X+5))"
+  },
+  {
+    "id": "sed-substitute-global",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'one one\\n' | sed 's/one/two/g'"
+  },
+  {
+    "id": "awk-field",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'a b\\nc d\\n' | awk '{print $2}'"
+  },
+  {
+    "id": "grep-numbered",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'x\\ny\\n' | grep -n y"
+  },
+  {
+    "id": "cut-fields",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'a,b,c\\n' | cut -d, -f2"
+  },
+  {
+    "id": "tee-through",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'copy\\n' | tee out.txt; cat out.txt"
+  },
+  {
+    "id": "find-name",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "mkdir -p sub; touch sub/keep.txt sub/skip.rs; find . -name '*.txt'"
+  },
+  {
+    "id": "cp-copies-content",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection",
+      "builtinCoverage"
+    ],
+    "command": "printf 'x\\n' > a; cp a b; cat b"
+  },
+  {
+    "id": "mv-renames-and-removes",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection",
+      "builtinCoverage"
+    ],
+    "command": "printf 'x\\n' > a; mv a b; cat b; [ -e a ] || echo gone"
+  },
+  {
+    "id": "test-file-exists",
+    "families": [
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "touch f; test -f f && echo yes"
+  },
+  {
+    "id": "exit-status",
+    "families": [
+      "builtinCoverage"
+    ],
+    "command": "exit 3"
+  },
+  {
+    "id": "ls-sorted",
+    "families": [
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "touch b.txt a.txt; ls"
+  }
+]
