@@ -248,6 +248,13 @@ async function run() {
       if (!session?.sessionId) throw new Error("create_session yielded no durable session id");
       const other = await invoke("create_session", { interactionMode: "caveman" });
       if (!other?.sessionId || other.sessionId === session.sessionId) throw new Error("missing independent session");
+      // Bind the actual read authority through the production workspace path.
+      await invoke("set_workspace_root", { path: ${JSON.stringify(path.dirname(file))}, sessionId: session.sessionId });
+      try {
+        await invoke("browser_pane_open_local", { paneId: "release-ui-smoke", path: ${JSON.stringify(file)}, sessionId: session.sessionId });
+      } catch { /* The local authorization binds before attempting pane navigation. */ }
+      const workspace = await invoke("session_workspace_status", { sessionId: session.sessionId });
+      if (!workspace?.assignment) throw new Error("disposable read session has no bound workspace");
       const ask = await invoke("autonomous_set_state", { sessionId: session.sessionId, update: { enabled: false, paused: false, fafo: false } });
       if (ask.enabled || ask.fafo || ask.paused) throw new Error("session is not in Ask mode");
       window.__cdwReleaseRead = { sessionId: session.sessionId, otherId: other.sessionId, result: null, failure: null };
@@ -257,7 +264,7 @@ async function run() {
             id: "release-read-${randomUUID()}",
             name: "read_file",
             source: "native",
-            arguments: { path: ${JSON.stringify(file)} },
+            arguments: { path: ${JSON.stringify(file)}, activityTitle: "Checking approval enforcement", agentIntent: "Read the disposable acceptance sentinel." },
           },
           metadata: {
             sessionId: session.sessionId,
@@ -292,6 +299,7 @@ async function run() {
         return {
           pending: (state.pending || []).filter((item) => item.sessionId === owner.sessionId),
           completed: owner.result !== null,
+          result: owner.result,
           failure: owner.failure,
         };
       })()`);
@@ -305,7 +313,7 @@ async function run() {
         break;
       }
       assert.ok(!pendingState.completed,
-        "native read_file bypassed the expected Ask-mode approval prompt");
+        `native read_file terminated before the expected Ask-mode approval prompt: ${JSON.stringify(pendingState.result)}`);
       await Bun.sleep(150);
     }
     assert.ok(request, "no pending Ask-mode tool permission surfaced through real Tauri IPC");
@@ -359,7 +367,7 @@ async function run() {
     const outOfScope = await page.evaluate(`(async () => {
       const invoke = window.__TAURI_INTERNALS__.invoke;
       return invoke("tools_execute_call", { request: {
-        call: { id: "scope-${randomUUID()}", name: "read_file", source: "native", arguments: { path: ${JSON.stringify(file)} } },
+        call: { id: "scope-${randomUUID()}", name: "read_file", source: "native", arguments: { path: ${JSON.stringify(file)}, activityTitle: "Checking approval enforcement", agentIntent: "Read the disposable acceptance sentinel." } },
         metadata: { sessionId: window.__cdwReleaseRead.sessionId, allowedTools: ["search_files"], autonomousMode: "fafo", explicitPermissionGranted: true },
       } });
     })()`);
@@ -374,7 +382,7 @@ async function run() {
       const mode = await invoke("autonomous_set_state", { sessionId: otherId, update: { enabled: true, paused: false, fafo: true } });
       if (!mode.fafo) throw new Error("could not configure disposable FAFO session");
       return invoke("tools_execute_call", { request: {
-        call: { id: "identity-${randomUUID()}", name: "tracked_folders_list", source: "native", arguments: {} },
+        call: { id: "identity-${randomUUID()}", name: "tracked_folders_list", source: "native", arguments: { activityTitle: "Checking runtime identity", agentIntent: "List tracked folders to verify identity enforcement." } },
         metadata: { sessionId: otherId, origin: "user-ui", explicitPermissionGranted: true,
           allowedTools: ["tracked_folders_list"], trustedExecution: { sourceSessionId: otherId } },
       } });

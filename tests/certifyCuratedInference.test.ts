@@ -4,7 +4,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,7 +15,7 @@ import {
   verifyRuntime,
 } from "../scripts/certify-curated-inference.mjs";
 
-const temp = mkdtempSync(join(tmpdir(), "codedweller-certify-tests-"));
+const temp = realpathSync.native(mkdtempSync(join(tmpdir(), "codedweller-certify-tests-")));
 afterAll(() => rmSync(temp, { recursive: true, force: true }));
 const fakeServer = join(temp, "pinned", "llama-server.exe");
 const size = 1024 * 1024;
