@@ -189,24 +189,28 @@ async function run() {
   });
   try {
     await Promise.race([waitForEndpoint(endpoint, { timeoutMs }), childExit]);
-    const targets = await fetch(`${endpoint}/json/list`).then((response) => response.json());
-    const appTarget = targets.find((target) => {
-      if (target.type !== "page") return false;
-      try {
-        const url = new URL(target.url);
-        return (
-          url.protocol === "tauri:" ||
-          url.hostname === "tauri.localhost" ||
-          url.hostname.endsWith(".tauri.localhost")
-        );
-      } catch {
-        return false;
-      }
-    });
-    assert.ok(
-      appTarget,
-      `no packaged Tauri page (found: ${targets.map((target) => target.type + ":" + target.url).join(", ")})`,
-    );
+    // CDP can start listening while WebView2 is still on about:blank.
+    // Wait for the actual bundled navigation, not just a listening port.
+    const navigationDeadline = performance.now() + timeoutMs;
+    let targets = [];
+    let appTarget;
+    do {
+      targets = await Promise.race([
+        fetch(`${endpoint}/json/list`).then(response => response.json()), childExit,
+      ]);
+      appTarget = targets.find(target => {
+        if (target.type !== "page") return false;
+        try {
+          const url = new URL(target.url);
+          return url.protocol === "tauri:" || url.hostname === "tauri.localhost" ||
+            url.hostname.endsWith(".tauri.localhost");
+        } catch { return false; }
+      });
+      if (appTarget) break;
+      await Promise.race([Bun.sleep(150), childExit]);
+    } while (performance.now() < navigationDeadline);
+    assert.ok(appTarget,
+      `no packaged Tauri page after navigation wait (found: ${targets.map(target => target.type + ":" + target.url).join(", ")})`);
     page = await attachToPage(endpoint, (pages) =>
       pages.find((target) => target.id === appTarget.id),
     );

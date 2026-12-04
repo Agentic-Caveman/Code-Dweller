@@ -65,14 +65,14 @@ if (!args.includes("--ipc")) {
   run(bun, ["run", "build:msys-shim"]);
   run(bun, ["run", "build:voice-runtime"]);
   run(bun, ["run", "build"]);
-  run("cargo", ["build", "--locked", "--release", "--bin", "code-dweller", "--features", "msys-compat-shim"], { cwd: tauri, extraEnv });
+  run("cargo", ["build", "--locked", "--release", "--bin", "code-dweller", "--features", "tauri/custom-protocol,msys-compat-shim"], { cwd: tauri, extraEnv });
   // Preserve the ordinary binary before recompiling the same target with CDP.
   const ordinaryDir = join(release, "ordinary");
   mkdirSync(ordinaryDir, { recursive: true });
   const production = join(ordinaryDir, "code-dweller.exe");
   const executable = join(release, "code-dweller.exe");
   copyFileSync(executable, production);
-  run("cargo", ["build", "--locked", "--release", "--bin", "code-dweller", "--features", "msys-compat-shim,release-cdp-smoke"], { cwd: tauri, extraEnv });
+  run("cargo", ["build", "--locked", "--release", "--bin", "code-dweller", "--features", "tauri/custom-protocol,msys-compat-shim,release-cdp-smoke"], { cwd: tauri, extraEnv });
   const smoke = join(release, "code-dweller-cdp-smoke.exe");
   copyFileSync(executable, smoke);
   // Restore ordinary binary at its original path even if the smoke fails.

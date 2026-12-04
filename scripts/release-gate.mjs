@@ -586,7 +586,7 @@ async function main() {
   try {
     await run("build unbundled CDP acceptance executable", "cargo",
       ["build", "--locked", "--offline", "--release", "--bin", "code-dweller",
-        "--features", "msys-compat-shim,release-cdp-smoke"],
+        "--features", "tauri/custom-protocol,msys-compat-shim,release-cdp-smoke"],
       { cwd: TAURI, env: { ...releaseEnv, CARGO_ENCODED_RUSTFLAGS: encodedFlags } });
     copyFileSync(EXE, CDP_SMOKE_EXE);
   } finally {
