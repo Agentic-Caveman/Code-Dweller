@@ -1055,6 +1055,9 @@ pub struct ToolExecutionMetadata {
     /// chat. `None` for non-chat (agent/autonomous) execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Backend-only posture override for trusted internal execution (e.g. delegated runs).
+    /// IPC requests must inherit the authoritative session mode, never choose it.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub autonomous_mode: Option<AutonomousMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_permission_granted: Option<bool>,
@@ -28582,6 +28585,33 @@ mod tests {
             metadata_origin(&metadata).is_agent_originated(),
             "an unprovable renderer invocation must fail safe to an agent origin"
         );
+    }
+
+    #[test]
+    fn renderer_invocation_cannot_override_session_autonomy_mode() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root);
+        let state = AutonomousState::for_posture_tests(&paths);
+        let session = "sess-wire-posture";
+        state.seed_posture(session, false, false, false);
+        for wire_mode in ["manual", "autonomous", "fafo"] {
+            let request: ToolExecuteRequest = serde_json::from_value(json!({
+                "call": { "id": "c", "name": "run_command", "arguments": {}, "source": "native" },
+                "metadata": { "sessionId": session, "autonomousMode": wire_mode },
+            }))
+            .expect("request deserializes");
+            let metadata = request.metadata.expect("metadata");
+            assert_eq!(metadata.session_id.as_deref(), Some(session));
+            assert_eq!(metadata.autonomous_mode, None);
+            assert_eq!(refinement_mode_for(&metadata, &state), AutonomousMode::Manual);
+        }
+        let internal = ToolExecutionMetadata {
+            session_id: Some(session.to_string()),
+            autonomous_mode: Some(AutonomousMode::Fafo),
+            ..ToolExecutionMetadata::default()
+        };
+        assert_eq!(refinement_mode_for(&internal, &state), AutonomousMode::Fafo);
     }
 
     // SEC-ORIGIN-001: an agent/tool action cannot obtain `UserUi`. The agent loop builds
