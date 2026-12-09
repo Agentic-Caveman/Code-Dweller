@@ -4628,8 +4628,15 @@ pub mod windows {
         grant_path: &str,
         authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
     ) -> Result<(), String> {
+        authorization.authorize_path(grant_path)
+            .map_err(|refusal| format!("workspace grant refused for {grant_path}: {refusal}"))?;
+        crate::flint::host::check_reparse_safe(Path::new(grant_path))?;
+        let grant_identity = crate::path_safety::resolve_for_containment(Path::new(grant_path));
         for barrier in protected_barriers_for_ancestor_grant(grant_path, authorization) {
-            if crate::path_safety::is_within(grant_path, &barrier.to_string_lossy()) {
+            crate::flint::host::check_reparse_safe(&barrier)
+                .map_err(|error| format!("unsafe isolated ACL boundary {}: {error}", barrier.display()))?;
+            let barrier_identity = crate::path_safety::resolve_for_containment(&barrier);
+            if crate::path_safety::is_within(&grant_identity, &barrier_identity) {
                 return Err(format!(
                     "write grant {} overlaps a private checkout container {} itself; only its external parent/siblings may be writable",
                     grant_path, barrier.display()
@@ -4639,7 +4646,7 @@ pub mod windows {
             // private checkouts. Reserve/seal it before a parent SID can
             // propagate into a workspace allocated later.
             if authorization.checkout_containers_beneath(grant_path).iter().any(|root| {
-                crate::path_safety::is_within(root, &barrier.to_string_lossy())
+                crate::path_safety::is_within(root, &barrier_identity)
             }) {
                 std::fs::create_dir_all(&barrier)
                     .map_err(|error| format!("reserve isolated worker container {}: {error}", barrier.display()))?;
@@ -5607,6 +5614,7 @@ pub mod windows {
         path: &str,
     ) -> Result<super::SandboxOrdinaryAccessPreflight, String> {
         let candidate = std::path::Path::new(path);
+        crate::flint::host::check_reparse_safe(candidate)?;
         if !candidate.is_absolute() || !candidate.is_dir() {
             return Err(format!(
                 "sandbox ordinary-access inspection requires an existing absolute directory: {path}"
@@ -6124,6 +6132,7 @@ pub mod windows {
         access_mask: u32,
         inherit_to_descendants: bool,
     ) -> Result<(), String> {
+        crate::flint::host::check_reparse_safe(Path::new(file_path))?;
         let metadata = std::fs::symlink_metadata(file_path)
             .map_err(|error| format!("inspect grant target {file_path}: {error}"))?;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -6207,6 +6216,7 @@ pub mod windows {
     /// revocation primitive: it never restores a historical DACL and never
     /// touches ACEs owned by anyone else (including later user changes).
     unsafe fn revoke_file_grant(psid: PSID, file_path: &str) -> Result<(), String> {
+        crate::flint::host::check_reparse_safe(Path::new(file_path))?;
         let mut path_w = wide_mut(file_path);
         let mut p_sd: *mut c_void = null_mut();
         let mut p_dacl: *mut ACL = null_mut();
@@ -10101,16 +10111,31 @@ mod tests {
         let source = temp.path().join("source.exe");
         std::fs::write(&source, b"approved-runtime").unwrap();
 
+        let target = temp.path().join("physical");
+        let alias = temp.path().join("link_dir");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("existing.exe"), b"original").unwrap();
         #[cfg(windows)]
-        let symlink_res = std::os::windows::fs::symlink_dir(temp.path(), temp.path().join("link_dir"));
-        #[cfg(not(windows))]
-        let symlink_res = std::os::unix::fs::symlink(temp.path(), temp.path().join("link_dir"));
-
-        if let Ok(()) = symlink_res {
-            let destination = temp.path().join("link_dir").join("flint-bin").join("runtime.exe");
-            let err = project_agent_executable(&source, &destination).unwrap_err();
-            assert!(err.contains("reparse"), "{err}");
+        {
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&alias).arg(&target).status().unwrap();
+            assert!(status.success(), "junction fixture must actually be created");
         }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        for candidate in [alias.clone(), alias.join("existing.exe"), alias.join("missing").join("runtime.exe")] {
+            assert!(crate::flint::host::check_reparse_safe(&candidate).is_err(), "{candidate:?}");
+        }
+        let destination = alias.join("flint-bin").join("runtime.exe");
+        let err = project_agent_executable(&source, &destination).unwrap_err();
+        assert!(err.contains("reparse") || err.contains("symlink"), "{err}");
+        assert!(!target.join("flint-bin").exists());
+        assert_eq!(std::fs::read(target.join("existing.exe")).unwrap(), b"original");
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).unwrap();
+        #[cfg(not(windows))]
+        std::fs::remove_file(&alias).unwrap();
     }
 
     #[cfg(windows)]

@@ -563,8 +563,7 @@ fn sandbox_shared_toolchain_ledger_root(
 ) -> PathBuf {
     #[cfg(all(test, windows))]
     {
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let canonical = PathBuf::from(profile).join(".codedweller");
+        if let Ok(canonical) = canonical_test_sandbox_root() {
             if canonical != data_root {
                 if let Ok(Some(canonical_record)) = load_sandbox_record(&canonical) {
                     if canonical_record.installation_id == record.installation_id
@@ -1303,8 +1302,8 @@ fn disposable_test_flint_broker_path(path: &str) -> bool {
     let Some(parent) = temp_fixture.parent() else {
         return false;
     };
-    crate::path_safety::normalize(&parent.to_string_lossy())
-        == crate::path_safety::normalize(&std::env::temp_dir().to_string_lossy())
+    crate::path_safety::resolve_for_containment(parent)
+        == crate::path_safety::resolve_for_containment(&std::env::temp_dir())
 }
 
 #[cfg(not(windows))]
@@ -6942,12 +6941,30 @@ pub(crate) fn canonical_launch_state_available_for_test() -> bool {
     }
 }
 
+/// Public verification binds all live test fixtures to its freshly provisioned
+/// installation. The internal release gate retains its existing binding.
+#[cfg(all(test, windows))]
+pub(crate) fn canonical_test_sandbox_root() -> Result<PathBuf, String> {
+    if let Some(root) = std::env::var_os("CODE_DWELLER_TEST_SANDBOX_ROOT") {
+        let root = PathBuf::from(root);
+        if !root.is_absolute() || !root.is_dir()
+            || !root.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("cd-public-verification-"))
+        {
+            return Err("invalid isolated public verification root".into());
+        }
+        crate::flint::host::check_reparse_safe(&root)?;
+        return root.canonicalize().map(crate::paths::strip_windows_verbatim_prefix)
+            .map_err(|error| error.to_string());
+    }
+    let profile = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is unavailable")?;
+    Ok(PathBuf::from(profile).join(".codedweller"))
+}
+
 #[cfg(all(test, windows))]
 fn canonical_launch_state_for_test(
 ) -> Result<(PathBuf, SandboxAccountRecord), String> {
-    let user_profile = std::env::var_os("USERPROFILE")
-        .ok_or_else(|| "USERPROFILE is unavailable".to_string())?;
-    let source = PathBuf::from(user_profile).join(".codedweller");
+    let source = canonical_test_sandbox_root()?;
     for name in [
         INSTALLATION_ID_FILE,
         SANDBOX_RECORD_FILE,
@@ -6979,7 +6996,7 @@ fn cleanup_missing_test_shared_toolchain_residue(data_root: &std::path::Path) ->
     let _guard = sandbox_shared_toolchain_ledger_lock()?;
     let mut ledger = load_sandbox_shared_toolchain_ledger_unlocked(&ledger_root)?;
     let temp_root =
-        crate::path_safety::normalize(&std::env::temp_dir().to_string_lossy());
+        crate::path_safety::resolve_for_containment(&std::env::temp_dir());
     let before = ledger.records.len();
     ledger.records.retain(|record| {
         if record.account_sid != account.account_sid
@@ -6988,7 +7005,7 @@ fn cleanup_missing_test_shared_toolchain_residue(data_root: &std::path::Path) ->
             return true;
         }
         let path = PathBuf::from(&record.path);
-        let normalized = crate::path_safety::normalize(&record.path);
+        let normalized = crate::path_safety::resolve_for_containment(&path);
         let under_temp = crate::path_safety::is_within(&normalized, &temp_root);
         !(under_temp && !path.exists())
     });
@@ -7095,9 +7112,7 @@ pub(crate) fn release_test_shared_toolchain_path(
 pub(crate) fn mirror_canonical_launch_state_for_test(
     target_data_root: &std::path::Path,
 ) -> Result<(), String> {
-    let user_profile = std::env::var_os("USERPROFILE")
-        .ok_or_else(|| "USERPROFILE is unavailable".to_string())?;
-    let source = PathBuf::from(user_profile).join(".codedweller");
+    let source = canonical_test_sandbox_root()?;
     for name in [
         INSTALLATION_ID_FILE,
         SANDBOX_RECORD_FILE,
@@ -8442,6 +8457,44 @@ pub(crate) mod fake_os {
 
 #[cfg(test)]
 mod tests {
+    // Explicit harness lifecycle operations, not part of the ordinary unit
+    // test bank. Never adopt, reset or delete an existing user's account.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "invoked explicitly by verify-public.mjs on a clean Windows machine"]
+    fn public_verification_provision_isolated_sandbox() {
+        use super::*;
+        assert!(std::env::var_os("CODE_DWELLER_TEST_SANDBOX_ROOT").is_some());
+        let root = canonical_test_sandbox_root().unwrap();
+        assert!(!root.join(INSTALLATION_ID_FILE).exists());
+        assert!(!root.join(SANDBOX_RECORD_FILE).exists());
+        assert!(lookup_local_account(SANDBOX_ACCOUNT_NAME).unwrap().is_none(),
+            "public verification requires a clean machine without an existing sandbox account");
+        let installation = load_or_create_installation_id(&root).unwrap();
+        let mut os = windows_os::WindowsSandboxOs::new(installation);
+        let mut store = DpapiSandboxCredentialStore::new(root.clone());
+        let record = ensure_sandbox_account_with_store(&mut os, &root, &mut store).unwrap();
+        assert!(!record.account_sid.is_empty());
+        assert!(canonical_launch_state_for_test().is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "invoked explicitly by verify-public.mjs after the ordinary test bank"]
+    fn public_verification_cleanup_isolated_sandbox() {
+        use super::*;
+        assert!(std::env::var_os("CODE_DWELLER_TEST_SANDBOX_ROOT").is_some());
+        let root = canonical_test_sandbox_root().unwrap();
+        let installation = load_existing_installation_id(&root).unwrap();
+        let mut os = windows_os::WindowsSandboxOs::new(installation);
+        cleanup_missing_test_shared_toolchain_residue(&root).unwrap();
+        let paths = crate::paths::CodeDwellerPaths::for_data_root(root);
+        run_sandbox_uninstall_with(&paths, &mut os, |_, record| {
+            delete_local_account_exact_sid(&record.account_name, &record.account_sid).map(|_| ())
+        }).unwrap();
+        assert!(lookup_local_account(SANDBOX_ACCOUNT_NAME).unwrap().is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn f3_076_live_pipe_security_check_passes() {

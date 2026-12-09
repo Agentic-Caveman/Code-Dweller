@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -21,7 +21,7 @@ assert(process.platform === "win32" && process.arch === "x64", "Public verificat
 const env = { ...process.env, CODE_DWELLER_INTERNAL_FLINT_ORACLE: "0" };
 // Never inherit release credentials, identities or target overrides into public verification.
 for (const key of Object.keys(env)) {
-  if (/^(TAURI_SIGNING_PRIVATE_KEY|TAURI_SIGNING_PRIVATE_KEY_PASSWORD|CODE_DWELLER_RELEASE_COMMIT|CODE_DWELLER_RELEASE_BUILD_ID|CARGO_TARGET_DIR|CARGO_BUILD_TARGET)$/i.test(key)) delete env[key];
+  if (/^(TAURI_SIGNING_PRIVATE_KEY|TAURI_SIGNING_PRIVATE_KEY_PASSWORD|CODE_DWELLER_RELEASE_COMMIT|CODE_DWELLER_RELEASE_BUILD_ID|CARGO_TARGET_DIR|CARGO_BUILD_TARGET|CODE_DWELLER_TEST_SANDBOX_ROOT|CODE_DWELLER_APP_DATA_ROOT)$/i.test(key)) delete env[key];
 }
 function run(command, argv, { cwd = root, extraEnv = {}, capture = false } = {}) {
   console.log(`\n[public-verification] ${command} ${argv.join(" ")}`);
@@ -46,11 +46,43 @@ if (!args.includes("--ipc")) {
   run(bun, ["run", "build"]);
   run(bun, ["run", "build:msys-shim"]);
   run("cargo", ["build", "--locked", "--bin", "code-dweller"], { cwd: tauri });
-  run("cargo", ["test", "--locked", "--all-targets"], { cwd: tauri });
-  const differential = run("cargo", ["test", "--locked", "--lib", "public_flint_differential_fixtures", "--", "--ignored", "--nocapture"], { cwd: tauri, capture: true });
-  const fixtures = JSON.parse(readFileSync(join(tauri, "flint-public-fixtures", "differential-v1.json"), "utf8"));
-  assert(differential.includes(`public Flint differential fixtures: ${fixtures.length}/${fixtures.length} passed`), "No complete public differential result");
-  assert(/test result: ok\. 1 passed; 0 failed;/.test(differential), "Public differential test did not execute exactly once");
+  // A clean elevated Windows machine is required for the real dedicated-user
+  // tests. Never use or alter the developer's existing installation.
+  const artifactRoot = join(dirname(root), "code-dweller-dev-artifacts");
+  mkdirSync(artifactRoot, { recursive: true });
+  const fixture = realpathSync(mkdtempSync(join(artifactRoot, "cd-public-verification-")));
+  const temp = join(fixture, "temp");
+  mkdirSync(temp);
+  const extraEnv = { CODE_DWELLER_TEST_SANDBOX_ROOT: fixture,
+    CODE_DWELLER_APP_DATA_ROOT: fixture, TEMP: temp, TMP: temp };
+  const provision = "sandbox_account::tests::public_verification_provision_isolated_sandbox";
+  const cleanup = "sandbox_account::tests::public_verification_cleanup_isolated_sandbox";
+  const lifecycle = (test) => {
+    const output = run("cargo", ["test", "--locked", "--lib", "--", "--ignored", "--exact", test, "--nocapture"],
+      { cwd: tauri, extraEnv, capture: true });
+    assert(/test result: ok\. 1 passed; 0 failed;/.test(output), "Sandbox lifecycle operation did not execute");
+  };
+  const rg = spawnSync("rg", ["--version"], { env, encoding: "utf8", windowsHide: true });
+  if (rg.status !== 0) {
+    const tooling = join(fixture, "tooling");
+    run("cargo", ["install", "ripgrep", "--version", "14.1.1", "--locked", "--root", tooling]);
+    const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+    extraEnv[pathKey] = join(tooling, "bin") + delimiter + (env[pathKey] ?? "");
+  }
+  run("rg", ["--version"], { extraEnv });
+  console.log("Disposable public verification root:", fixture);
+  lifecycle(provision);
+  try {
+    run("cargo", ["test", "--locked", "--all-targets"], { cwd: tauri, extraEnv });
+    const differential = run("cargo", ["test", "--locked", "--lib", "public_flint_differential_fixtures", "--", "--ignored", "--nocapture"], { cwd: tauri, extraEnv, capture: true });
+    const fixtures = JSON.parse(readFileSync(join(tauri, "flint-public-fixtures", "differential-v1.json"), "utf8"));
+    assert(differential.includes(`public Flint differential fixtures: ${fixtures.length}/${fixtures.length} passed`), "No complete public differential result");
+    assert(/test result: ok\. 1 passed; 0 failed;/.test(differential), "Public differential test did not execute exactly once");
+  } finally {
+    // SID-verified cleanup revokes owned ACLs before deleting the account.
+    // Keep the disposable directory for evidence, including on failure.
+    lifecycle(cleanup);
+  }
   console.log("PUBLIC VERIFICATION PASS (not production release certification)");
 } else {
   // Keep the test-only binary away from normal release artifacts and never sign it.

@@ -483,8 +483,12 @@ pub(crate) fn canonicalize_user_root(raw: &str) -> Result<String, String> {
         return Err("additional writable location path is empty".to_string());
     }
     let candidate = PathBuf::from(trimmed);
-    let resolution = crate::path_safety::resolve_with_execution_path(&candidate);
-    let canonical = resolution.comparison_identity.clone();
+    if is_drive_root(&crate::path_safety::normalize(trimmed)) {
+        return Err(format!("refusing an entire drive root as an additional writable location: {trimmed}"));
+    }
+    let canonical = crate::path_safety::native_path_spelling(&candidate).canonicalize()
+        .map(|path| crate::path_safety::normalize(&path.to_string_lossy()))
+        .map_err(|error| format!("additional writable location cannot be resolved: {trimmed}: {error}"))?;
     if !candidate.is_dir() {
         return Err(format!(
             "additional writable location is not an existing directory: {trimmed}"

@@ -953,7 +953,7 @@ fn exclude_protected_additional_scopes(
     // protected roots too before passing them to is_within.
     let protected_roots: Vec<_> = protected_roots
         .iter()
-        .map(|root| crate::path_safety::normalize(root))
+        .map(|root| crate::path_safety::resolve_for_containment(std::path::Path::new(root)))
         .collect();
     // Exclude roots equal to or inside a protected workspace, not their
     // ancestors. The ACL grant path seals protected children before granting
@@ -1042,10 +1042,8 @@ impl WorkspaceGrantAuthorization {
     ) -> WAResult<Self> {
         let mut authorization = Self::from_assignment(assignment)?;
         authorization.private_checkout_containers = crate::worker_workspace::private_checkout_container_roots(paths)
-            .iter().map(|path| crate::path_safety::normalize(&path.to_string_lossy())).collect();
-        authorization.active_data_root = Some(crate::path_safety::normalize(
-            &paths.data_root.to_string_lossy(),
-        ));
+            .iter().map(|path| crate::path_safety::resolve_for_containment(path)).collect();
+        authorization.active_data_root = Some(crate::path_safety::resolve_for_containment(&paths.data_root));
         let cache_root = crate::runtime_facade::workspace_cache_dir_for_ref(
             &paths.data_root,
             &assignment.workspace,
@@ -1053,7 +1051,9 @@ impl WorkspaceGrantAuthorization {
         .map_err(|error| WorkspaceAssignmentError::Storage {
             detail: format!("resolve workspace runtime cache authority: {error}"),
         })?;
-        let cache_root = crate::path_safety::normalize(&cache_root.to_string_lossy());
+        crate::flint::host::check_reparse_safe(&cache_root)
+            .map_err(|detail| WorkspaceAssignmentError::Storage { detail })?;
+        let cache_root = crate::path_safety::resolve_for_containment(&cache_root);
         authorization.grantable_roots.push(cache_root.clone());
         authorization.protected_exempt_roots.push(cache_root);
         authorization.grantable_roots.sort();
@@ -1076,11 +1076,9 @@ impl WorkspaceGrantAuthorization {
     ) -> WAResult<Self> {
         let mut authorization = Self::from_assignment(assignment)?;
         authorization.private_checkout_containers = crate::worker_workspace::private_checkout_container_roots(paths)
-            .iter().map(|path| crate::path_safety::normalize(&path.to_string_lossy())).collect();
-        authorization.active_data_root = Some(crate::path_safety::normalize(
-            &paths.data_root.to_string_lossy(),
-        ));
-        let source_root = crate::path_safety::normalize(&assignment.authorized_source_scope);
+            .iter().map(|path| crate::path_safety::resolve_for_containment(path)).collect();
+        authorization.active_data_root = Some(crate::path_safety::resolve_for_containment(&paths.data_root));
+        let source_root = crate::path_safety::resolve_for_containment(std::path::Path::new(&assignment.authorized_source_scope));
         let cache_root = crate::runtime_facade::workspace_cache_dir_for_ref(
             &paths.data_root,
             &assignment.workspace,
@@ -1088,7 +1086,9 @@ impl WorkspaceGrantAuthorization {
         .map_err(|error| WorkspaceAssignmentError::Storage {
             detail: format!("resolve workspace source capability cache authority: {error}"),
         })?;
-        let cache_root = crate::path_safety::normalize(&cache_root.to_string_lossy());
+        crate::flint::host::check_reparse_safe(&cache_root)
+            .map_err(|detail| WorkspaceAssignmentError::Storage { detail })?;
+        let cache_root = crate::path_safety::resolve_for_containment(&cache_root);
         authorization.grantable_roots = vec![source_root, cache_root.clone()];
         authorization.grantable_roots.sort();
         authorization.grantable_roots.dedup();
@@ -1147,9 +1147,7 @@ impl WorkspaceGrantAuthorization {
         Ok(Self {
             owner_session_id: assignment.owner_session_id.clone(),
             origin: WorkspaceGrantAuthorizationOrigin::ExecutionAssignment,
-            active_data_root: Some(crate::path_safety::normalize(
-                &paths.data_root.to_string_lossy(),
-            )),
+            active_data_root: Some(crate::path_safety::resolve_for_containment(&paths.data_root)),
             workspace_id: Some(assignment.workspace.workspace_id.clone()),
             workspace_incarnation: Some(assignment.workspace.incarnation.clone()),
             assignment_revision: Some(assignment.assignment_revision),
@@ -1157,7 +1155,8 @@ impl WorkspaceGrantAuthorization {
             protected_exempt_roots: grantable_roots.clone(),
             revalidate_exempt_roots: false,
             grantable_roots,
-            protected_roots: assignment.protected_roots.clone(),
+            protected_roots: normalize_grant_roots(&assignment.protected_roots)
+                .map_err(|detail| WorkspaceAssignmentError::Storage { detail })?,
             private_checkout_containers: Vec::new(),
             additional_roots: captured_additional,
             additional_roots_revision: captured_revision,
@@ -1185,9 +1184,7 @@ impl WorkspaceGrantAuthorization {
         Ok(Self {
             owner_session_id: owner_session_id.to_string(),
             origin: WorkspaceGrantAuthorizationOrigin::ManagedCheckoutPreparation,
-            active_data_root: Some(crate::path_safety::normalize(
-                &data_root.to_string_lossy(),
-            )),
+            active_data_root: Some(crate::path_safety::resolve_for_containment(data_root)),
             workspace_id: None,
             workspace_incarnation: None,
             assignment_revision: None,
@@ -1223,12 +1220,14 @@ impl WorkspaceGrantAuthorization {
     ) -> Result<Self, String> {
         let mut grantable_roots = Vec::with_capacity(roots.len());
         for root in roots {
-            let normalized = crate::path_safety::normalize(root);
-            if !is_absolute_root_form(&normalized) {
+            let lexical = crate::path_safety::normalize(root);
+            if !is_absolute_root_form(&lexical) {
                 return Err(format!(
                     "owned/disposable grant roots must be absolute local paths: {root}"
                 ));
             }
+            crate::flint::host::check_reparse_safe(std::path::Path::new(root))?;
+            let normalized = crate::path_safety::resolve_for_containment(std::path::Path::new(root));
             if !is_owned_or_disposable_root(&normalized, Some(data_root)) {
                 return Err(format!(
                     "grant root {root} is not Code Dweller-owned or disposable state; an external project root requires an assignment-bound authorization"
@@ -1241,9 +1240,7 @@ impl WorkspaceGrantAuthorization {
         Ok(Self {
             owner_session_id: owner_session_id.to_string(),
             origin: WorkspaceGrantAuthorizationOrigin::OwnedOrDisposableState,
-            active_data_root: Some(crate::path_safety::normalize(
-                &data_root.to_string_lossy(),
-            )),
+            active_data_root: Some(crate::path_safety::resolve_for_containment(data_root)),
             workspace_id: None,
             workspace_incarnation: None,
             assignment_revision: None,
@@ -1391,7 +1388,16 @@ impl WorkspaceGrantAuthorization {
     /// exclusions apply unconditionally; then the origin's rule. A refusal is
     /// typed so the caller records the exact reason.
     pub(crate) fn authorize_path(&self, path: &str) -> Result<(), WorkspaceGrantRefusal> {
-        let normalized = crate::path_safety::normalize(path);
+        let lexical = crate::path_safety::normalize(path);
+        // A real ACL mutation must never follow a reparse ancestor. Synthetic
+        // not-yet-created roots remain usable as policy inputs.
+        if let Some(refusal) = classify_unconditional_host_danger(&lexical) {
+            return Err(refusal);
+        }
+        if crate::flint::host::check_reparse_safe(std::path::Path::new(path)).is_err() {
+            return Err(WorkspaceGrantRefusal::NotAssigned(path.to_string()));
+        }
+        let normalized = crate::path_safety::resolve_for_containment(std::path::Path::new(path));
         // Unconditional host-danger surfaces: host persistence (Startup,
         // Run/RunOnce), Windows/system locations, and drive roots. Never
         // grantable for ANY origin.
@@ -1417,7 +1423,8 @@ impl WorkspaceGrantAuthorization {
                 self.active_data_root.as_deref().map(std::path::Path::new),
             );
         if !exempt {
-            if let Some(refusal) = classify_profile_host_danger(&normalized) {
+            if let Some(refusal) = classify_profile_host_danger(&lexical)
+                .or_else(|| classify_profile_host_danger(&normalized)) {
                 return Err(refusal);
             }
         }
@@ -1625,7 +1632,9 @@ fn normalize_grant_roots(roots: &[String]) -> Result<Vec<String>, String> {
                 "grant root {root} is not an absolute local path"
             ));
         }
-        normalized.push(normalized_root);
+        let path = std::path::Path::new(root);
+        crate::flint::host::check_reparse_safe(path)?;
+        normalized.push(crate::path_safety::resolve_for_containment(path));
     }
     normalized.sort();
     normalized.dedup();
@@ -1650,20 +1659,27 @@ fn has_drive_letter(path: &str) -> bool {
 /// it is never guessed from environment variables.
 fn is_owned_or_disposable_root(normalized: &str, data_root: Option<&Path>) -> bool {
     let mut roots: Vec<String> = data_root
-        .map(|root| crate::path_safety::normalize(&root.to_string_lossy()))
+        .filter(|root| root.is_absolute())
+        .map(crate::path_safety::resolve_for_containment)
         .into_iter()
         .collect();
     for key in ["TEMP", "TMP"] {
         if let Ok(temp) = std::env::var(key) {
             if !temp.trim().is_empty() {
-                roots.push(crate::path_safety::normalize(&temp));
+                let path = std::path::Path::new(&temp);
+                if path.is_absolute() && path.is_dir() {
+                    roots.push(crate::path_safety::resolve_for_containment(path));
+                }
             }
         }
     }
     #[cfg(test)]
     if let Ok(test_root) = std::env::var("CODE_DWELLER_DISPOSABLE_TEST_ROOT") {
         if !test_root.trim().is_empty() {
-            roots.push(crate::path_safety::normalize(&test_root));
+            let path = std::path::Path::new(&test_root);
+            if path.is_absolute() {
+                roots.push(crate::path_safety::resolve_for_containment(path));
+            }
         }
     }
     roots.iter()
@@ -1741,7 +1757,7 @@ fn classify_profile_host_danger(normalized: &str) -> Option<WorkspaceGrantRefusa
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let marker = crate::path_safety::normalize(&profile);
-        if normalized == marker {
+        if normalized == marker || normalized == crate::path_safety::resolve_for_containment(std::path::Path::new(&profile)) {
             return Some(WorkspaceGrantRefusal::ProfileRoot);
         }
     }

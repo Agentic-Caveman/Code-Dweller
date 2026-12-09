@@ -3165,7 +3165,7 @@ mod download_recovery_tests {
             &paths, Some(downloads.to_string_lossy().into_owned()), false,
         ).unwrap();
         let part = part_file(&paths, "Org/Repo", "big.gguf", 64);
-        assert!(part.starts_with(&downloads));
+        assert!(crate::path_safety::contains(&downloads, &part));
         let request = ModelDownloadRequest {
             download_id: "dl-big.gguf".into(),
             hf_repo: "Org/Repo".into(),

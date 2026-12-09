@@ -12564,12 +12564,10 @@ fn preflight_run_command_cwd(
     requested_cwd: Option<&str>,
 ) -> Result<(), String> {
     let workspace_root = metadata_working_root(paths, metadata);
-    let mut authorized_roots = vec![crate::path_safety::normalize(
-        &workspace_root.to_string_lossy(),
-    )];
+    let mut authorized_roots = vec![crate::path_safety::resolve_for_containment(&workspace_root)];
     authorized_roots.extend(effective_additional_roots_for_metadata(paths, metadata)?);
     if let Some(root) = metadata.trusted_artifact_execution_root.as_ref() {
-        authorized_roots.push(crate::path_safety::normalize(&root.to_string_lossy()));
+        authorized_roots.push(crate::path_safety::resolve_for_containment(root));
     }
     let identity =
         crate::path_safety::resolve_with_execution_path(resolved_cwd).comparison_identity;
@@ -24168,7 +24166,12 @@ mod tests {
             restricted
         };
         assert!(output.stdout.contains(&host_sid));
-        assert!(output.stdout.contains(&assignment.effective_root), "{output:?}");
+        let observed_root = output.stdout.lines().nth(1).expect("PowerShell reported its working directory").trim();
+        assert_eq!(
+            crate::path_safety::resolve_for_containment(Path::new(observed_root)),
+            crate::path_safety::resolve_for_containment(Path::new(&assignment.effective_root)),
+            "{output:?}"
+        );
         let security = output.execution_security.unwrap();
         assert_eq!(security["accountSid"], host_sid);
         assert_eq!(security["tokenRestricted"], host_token_restricted);

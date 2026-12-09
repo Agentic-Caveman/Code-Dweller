@@ -725,6 +725,20 @@ fn classify_file_target(
     .with_resolved_paths(vec![target])
 }
 
+/// Deny boundaries are additive: retain the original lexical match and
+/// recognize the physical path as well. Redirecting a protected path cannot
+/// remove its protection, and a DOS alias cannot hide a protected target.
+fn protected_path_within(target: &str, root: &str) -> bool {
+    if is_within(target, root) {
+        return true;
+    }
+    let target_physical = crate::path_safety::resolve_for_containment(std::path::Path::new(target));
+    let root_physical = crate::path_safety::resolve_for_containment(std::path::Path::new(root));
+    is_within(&target_physical, &root_physical)
+        || is_within(target, &root_physical)
+        || is_within(&target_physical, root)
+}
+
 /// Path-based protected-boundary / hard-deny detection, shared by file targets
 /// and by commands that name a sensitive file. Returns `None` when the target
 /// is not a protected/hard target so callers can apply ordinary handling.
@@ -759,7 +773,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
     }
 
     // Soul / boot: the cavemen souls and boot manifests.
-    if is_within(target, &normalize(&paths.boot.to_string_lossy())) {
+    if protected_path_within(target, &normalize(&paths.boot.to_string_lossy())) {
         return Some(ClassifiedAction::protected(
             registry::WRITE,
             "Protected app boot file change",
@@ -768,7 +782,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
             "write under app-data boot/",
         ));
     }
-    if is_within(target, &normalize(&paths.cavemen.to_string_lossy())) {
+    if protected_path_within(target, &normalize(&paths.cavemen.to_string_lossy())) {
         return Some(ClassifiedAction::protected(
             registry::WRITE,
             "Protected soul file change",
@@ -779,7 +793,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
     }
     // Session / log: app-state mutation under sessions/ or logs/ (the action-log
     // chain lives under logs/).
-    if is_within(target, &normalize(&paths.sessions.to_string_lossy())) {
+    if protected_path_within(target, &normalize(&paths.sessions.to_string_lossy())) {
         return Some(ClassifiedAction::protected(
             registry::WRITE,
             "Protected app session change",
@@ -788,7 +802,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
             "mutation under app-data sessions/",
         ));
     }
-    if is_within(target, &normalize(&paths.logs.to_string_lossy())) {
+    if protected_path_within(target, &normalize(&paths.logs.to_string_lossy())) {
         return Some(ClassifiedAction::protected(
             registry::WRITE,
             "Protected app log / action-log change",
@@ -805,7 +819,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
         normalize(&paths.config.join("secret-vault-index.json").to_string_lossy()),
         normalize(&paths.config.join("secret-vault-store.dpapi").to_string_lossy()),
     ];
-    if auth_roots.iter().any(|root| is_within(target, root)) {
+    if auth_roots.iter().any(|root| protected_path_within(target, root)) {
         return Some(ClassifiedAction::protected(
             registry::WRITE,
             "Protected credential change",
@@ -816,7 +830,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
     }
     // Config authority: everything else under config/ (souls config, agent
     // config, etc.) that was not a permission-control file handled above.
-    if is_within(target, &config) {
+    if protected_path_within(target, &config) {
         return Some(ClassifiedAction::protected(
             registry::WRITE,
             "Protected app config change",
@@ -1403,30 +1417,30 @@ fn classify_command_target(
 
 /// True when `path` is one of the permission-control files (store or policy).
 fn is_permission_control_path(path: &str, config: &str) -> bool {
-    let under_config = is_within(path, config);
-    let name = file_name(path);
+    let under_config = protected_path_within(path, config);
+    let physical = crate::path_safety::resolve_for_containment(std::path::Path::new(path));
+    let names = [file_name(path), file_name(&physical)];
     // The signed permission store, the autonomous pre-approval policy, and the
     // protected-boundary policy itself (SEC-POLICY-001B). The agent cannot be
     // allowed to rewrite the rules that govern whether it may act.
     if under_config
-        && (name == "permissions.json"
-            || name == "execution-containment-settings.json"
-            || name == "autonomous-preapproval.json"
-            || name == "protected-boundary-policy.json"
-            || name == "extensions.json")
+        && names.iter().any(|name| matches!(name.as_str(),
+            "permissions.json" | "execution-containment-settings.json"
+            | "autonomous-preapproval.json" | "protected-boundary-policy.json" | "extensions.json"))
     {
         return true;
     }
     // Defensive: any config file whose name advertises permission/policy intent.
     under_config
-        && (name.contains("permission") || name.contains("preapproval") || name.contains("policy"))
-        && name.ends_with(".json")
+        && names.iter().any(|name| (name.contains("permission") || name.contains("preapproval") || name.contains("policy"))
+            && name.ends_with(".json"))
 }
 
 /// True when `path` is the source of the permission gate / broker / action-log
 /// integrity logic — files whose contents govern whether the agent may act.
 fn is_permission_gate_source(path: &str, paths: &CodeDwellerPaths) -> bool {
     let target = normalize(path);
+    let physical = crate::path_safety::resolve_for_containment(std::path::Path::new(path));
     [
         "permissions.rs",
         "autonomous.rs",
@@ -1436,8 +1450,12 @@ fn is_permission_gate_source(path: &str, paths: &CodeDwellerPaths) -> bool {
         "permission_registry.rs",
     ]
     .iter()
-    .map(|name| normalize(&paths.source_root.join("src-tauri").join("src").join(name).to_string_lossy()))
-    .any(|authority| target == authority)
+    .map(|name| paths.source_root.join("src-tauri").join("src").join(name))
+    .any(|authority| {
+        let lexical = normalize(&authority.to_string_lossy());
+        let resolved = crate::path_safety::resolve_for_containment(&authority);
+        target == lexical || physical == resolved || target == resolved || physical == lexical
+    })
 }
 
 /// A command references a permission-control file *and* a mutation verb.

@@ -2407,6 +2407,10 @@ pub(crate) fn resolve_for_mutation_with(
     let (resolution, root_identity) = resolve_candidate(root, raw);
     if gate.protected_roots.iter().any(|protected| {
         crate::path_safety::is_within(&resolution.comparison_identity, protected)
+            || crate::path_safety::is_within(
+                &resolution.comparison_identity,
+                &crate::path_safety::resolve_for_containment(Path::new(protected)),
+            )
     }) {
         return Err(outside_project_denial(
             gate.tool_name, "write", &resolution.comparison_identity,
@@ -7934,9 +7938,8 @@ mod tests {
     /// physical toolchain ACLs.
     #[cfg(windows)]
     fn prepare_fixture_local_canonical_launch_state(target_data_root: &Path) {
-        let user_profile = std::env::var_os("USERPROFILE")
-            .expect("strict validation fixture requires USERPROFILE");
-        let source = PathBuf::from(user_profile).join(".codedweller");
+        let source = crate::sandbox_account::canonical_test_sandbox_root()
+            .expect("strict validation fixture requires a canonical sandbox root");
         let source_record = crate::sandbox_account::load_sandbox_record(&source)
             .expect("read canonical sandbox record for strict validation fixture")
             .expect("canonical sandbox record is required for strict validation fixture");

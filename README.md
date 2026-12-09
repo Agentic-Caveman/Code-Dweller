@@ -317,7 +317,11 @@ This Windows x64 verification command uses the locked dependencies, complete
 frontend suite, production frontend build, native shim and debug app runner,
 ordinary Rust tests, and the 23-case [public Flint differential subset](src-tauri/flint-public-fixtures/differential-v1.json).
 Install Git for Windows (including Bash), Bun 1.4.0, Rust 1.98.0 MSVC, and the
-Windows C++/Tauri prerequisites. The same command runs in Windows CI.
+Windows C++/Tauri prerequisites. Run the command on an elevated clean Windows
+machine or disposable VM with no existing Code Dweller sandbox account. The
+harness provisions its own sandbox binding and credentials, installs ripgrep
+if missing, and verifies SID-bound cleanup. It does not adopt an existing
+installation. The same command runs in Windows CI.
 
 For independent live authorization verification, from a clean committed checkout:
 
