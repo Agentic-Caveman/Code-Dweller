@@ -10,7 +10,7 @@ Bug reports, feature suggestions, design discussions, and code pull requests are
 
    `I have read the CLA Document and I hereby sign the CLA`
 
-4. The bot records the acceptance for your GitHub account, and the CLA check passes once the contributors it recognizes have signed. You should not need to sign again for later PRs under the same CLA version. Maintainers still review and test contributions before merging.
+4. The CLA bot records acceptance for the authenticated GitHub account that opened the pull request. The required check passes when that account has accepted this CLA (or is an explicitly exempt automation bot). Git commit author names, emails, committer identities and trailers are not used for CLA verification. You should not need to sign again for later PRs under the same CLA version. Maintainers still review and test contributions before merging.
 
 You **can open a PR before signing**. The CLA requirement is a merge check, not a prohibition on proposing changes. Bug reports, suggestions, and discussion do not require a signature.
 
