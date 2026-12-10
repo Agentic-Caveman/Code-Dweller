@@ -15,7 +15,7 @@ import {
   type DiffCardItem,
   type EvidenceBodyState,
 } from "../../lib/turnEditEvidence";
-import { DiffRowsView } from "../diff/DiffRowsView";
+import { DiffRowsView, type DiffLayout } from "../diff/DiffRowsView";
 import { useCodeModeStoreForSurface } from "../../stores/codeModeContext";
 import { useChatHistoryStoreForSurface } from "../../stores/chatHistoryContext";
 import { describeError } from "../../lib/describeError";
@@ -29,8 +29,8 @@ import { ChangeCounts, ChangePathLabel } from "./ChangeSummaryCard";
  * chat preview and the Live Diff panel drifted into looking like two different
  * products showing the same change.
  */
-function InlineDiffPreview({ diff }: { diff: PendingDiff }) {
-  return <DiffRowsView lines={pendingDiffLines(diff)} path={diff.path} />;
+function InlineDiffPreview({ diff, layout, wrap }: { diff: PendingDiff; layout?: DiffLayout; wrap?: boolean }) {
+  return <DiffRowsView lines={pendingDiffLines(diff)} path={diff.path} layout={layout} wrap={wrap} />;
 }
 
 // Bounded unified-diff body rendered by the shared row renderer (real file
@@ -54,6 +54,9 @@ export function DiffTimelineCard({
   turnId = null,
   defaultOpen = false,
   initialEvidencePage = null,
+  review = false,
+  layout,
+  wrap,
 }: {
   item: DiffCardItem;
   /** Durable assistant-turn id. Lets a later turn's staging on the same path
@@ -61,6 +64,9 @@ export function DiffTimelineCard({
   turnId?: string | null;
   /** Render seam: open the body without a click (harnesses). */
   defaultOpen?: boolean;
+  review?: boolean;
+  layout?: DiffLayout;
+  wrap?: boolean;
   /** Render seam: seed the evidence body so a render-only harness can assert
    *  the historical diff without running the lazy load. */
   initialEvidencePage?: TurnEditDiffPage | null;
@@ -79,7 +85,8 @@ export function DiffTimelineCard({
   // The one live diff this card is still allowed to read. Path equality is
   // deliberately not enough: once the card has left the `pending` lifecycle it
   // is history, and anything now staged under the same path is a later edit.
-  const staged = matchLiveStagedDiff(item.path, item.lifecycle, turnId, pendingDiffs);
+  const staged = matchLiveStagedDiff(item.path, item.lifecycle, turnId,
+    review ? pendingDiffs.filter(diff => Boolean(turnId) && diff.turnId === turnId) : pendingDiffs);
   const bodySource = diffCardBodySource({
     lifecycle: item.lifecycle,
     evidenceId: item.evidenceId,
@@ -190,14 +197,14 @@ export function DiffTimelineCard({
         )}
       </div>
       {open && bodySource === "staged" && staged && (
-        <div className="max-h-96 overflow-auto border-y border-[var(--glass-border)] bg-[rgba(0,0,0,0.28)]">
-          <InlineDiffPreview diff={staged} />
+        <div className={`${review ? "" : "max-h-96 overflow-auto "}border-y border-[var(--glass-border)] bg-[rgba(0,0,0,0.28)]`}>
+          <InlineDiffPreview diff={staged} layout={layout} wrap={wrap} />
         </div>
       )}
       {open && bodySource === "evidence" && (
         <div
           data-diff-card-evidence-body="true"
-          className="max-h-96 overflow-auto border-y border-[var(--glass-border)] bg-[rgba(0,0,0,0.28)]"
+          className={`${review ? "" : "max-h-96 overflow-auto "}border-y border-[var(--glass-border)] bg-[rgba(0,0,0,0.28)]`}
         >
           {evidenceUnscoped ? (
             <div className="px-3 py-2 text-meta text-[var(--text-muted)]">
@@ -224,7 +231,7 @@ export function DiffTimelineCard({
               No recorded line-level changes for this file.
             </div>
           ) : (
-            <GitDiffBody lines={lines} />
+            <DiffRowsView lines={lines} path={item.path} layout={layout} wrap={wrap} />
           )}
           {body.capped && (
             <div className="px-3 py-2 text-meta text-[var(--text-muted)]">

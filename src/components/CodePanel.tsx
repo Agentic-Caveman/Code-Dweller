@@ -58,6 +58,7 @@ export function CodePanel() {
     contextMenu?.closeContextMenu();
   }, [contextMenu, path]);
   const pathParts = path?.replace(/\\/g, "/").split("/").filter(Boolean) ?? [];
+  const absolutePreview = Boolean(path && /^(?:[a-z]:[\\/]|[\\/])/i.test(path));
   const rootLabel = root?.replace(/\\/g, "/").replace(/\/$/, "").split("/").pop() || "Workspace";
   const localDocumentLink = (href: string): string => {
     // Explicit ./ and ../ links in a Markdown document are relative to that
@@ -109,8 +110,8 @@ export function CodePanel() {
     >
       <header className="mono flex h-10 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3 text-meta text-[var(--text-secondary)]">
         <FileText size={12} className="shrink-0 text-[var(--mode-accent)]" />
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap [scrollbar-width:none]" title={root && path ? root.replace(/[\\/]$/, "") + "/" + path : path ?? undefined}>
-          <span className="shrink-0 text-[var(--text-muted)]">{rootLabel}</span>
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap [scrollbar-width:none]" title={root && path && !absolutePreview ? root.replace(/[\\/]$/, "") + "/" + path : path ?? undefined}>
+          {!absolutePreview && <span className="shrink-0 text-[var(--text-muted)]">{rootLabel}</span>}
           {pathParts.length ? pathParts.map((part, index) => (
             <span className={index === pathParts.length - 1 ? "flex shrink-0 items-center gap-1 font-semibold text-[var(--text-primary)]" : "flex shrink-0 items-center gap-1"} key={index}>
               <ChevronRight size={12} className="text-[var(--text-muted)]" />
@@ -214,7 +215,7 @@ export function CodePanel() {
           isMarkdown ? (
             <div data-code-rendered-markdown="true" className="h-full overflow-y-auto px-5 py-4">
               <MarkdownView markdown={content} onSourceLink={(href) => {
-                const ref = parseSourceReference(href);
+                const ref = parseSourceReference(href, true);
                 if (!ref || !sessionId) return false;
                 const source: AgentRunSource = {
                   sourceId: `file-preview:${href}`,

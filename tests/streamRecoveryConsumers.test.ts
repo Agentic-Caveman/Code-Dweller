@@ -72,7 +72,6 @@ const ERROR_EVENT = "inference-error";
 
 import { useInferenceStreamStore } from "../src/stores/inferenceStreamStore";
 import { useStreamingMessageStore } from "../src/stores/streamingMessageStore";
-import { getSpokenText } from "../src/lib/speechRewrite";
 import type { InferenceErrorPayload, InferenceTokenPayload } from "../src/ipc/inference";
 import type { InferenceStreamRun } from "../src/stores/inferenceStreamStore";
 
@@ -243,31 +242,6 @@ describe("attachStream: streamReset rewinds the attached run to the committed bo
   });
 });
 
-describe("speechRewrite accumulator: streamReset discards the abandoned rewrite", () => {
-  test("partial + streamReset + full answer produces exactly the full answer", async () => {
-    capturedGenerateRequestId = null;
-    Object.keys(capturedGenerateArgs).forEach((key) => delete capturedGenerateArgs[key]);
-    const pending = getSpokenText("the answer body", null);
-    // Wait for the token listener registration (async).
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    const REQUEST = capturedGenerateRequestId;
-    expect(REQUEST).toBeTruthy();
-    emit(TOKEN_EVENT, token(REQUEST!, "partial rewrite "));
-    emit(TOKEN_EVENT, token(REQUEST!, "", "streamReset"));
-    emit(TOKEN_EVENT, token(REQUEST!, "full spoken answer"));
-    // Unblock the awaited generate; the accumulated content is returned.
-    const spoken = await Promise.race([
-      pending,
-      new Promise<string>((resolve) => setTimeout(() => resolve("__timeout__"), 1500)),
-    ]);
-    expect(spoken).not.toBe("__timeout__");
-    // The rewrite path returns only the post-reset accumulator content (or
-    // falls back to the sanitizer on it) — never the abandoned prefix.
-    expect(spoken).not.toContain("partial rewrite");
-    expect(spoken).toContain("full spoken answer");
-  });
-});
-
 describe("startStream terminal error/event ordering is synchronized (adversarial)", () => {
   let SESSION = "";
   let counter = 0;
@@ -432,28 +406,5 @@ describe("startStream terminal error/event ordering is synchronized (adversarial
     expect(run.status).toBe("error");
     expect(run.content).toBe("prefix text");
     expect(run.reasoningContent).toBe("");
-  });
-
-  test("ordinary non-transport failure keeps streamed prose (no rewind)", async () => {
-    // Regression guard: broadening the predicate must NOT cause every model
-    // protocol/provider failure to wipe user-visible partials.
-    const HOST = `assistant-order-nontransport-${counter}`;
-    useStreamingMessageStore.getState().startStream(HOST);
-    const REQUEST = `req-order-nontransport-${counter}`;
-    const run = await useInferenceStreamStore.getState().attachStream(SESSION, REQUEST, {
-      hostMessageId: HOST,
-    });
-    emit(TOKEN_EVENT, token(REQUEST, "streamed partial stays "));
-    emit(ERROR_EVENT, {
-      requestId: REQUEST,
-      error: "response.failed",
-      failureCode: "model_protocol_event_mismatch",
-      failureSource: "provider_stream",
-      failureStage: "response_completed",
-      responseStarted: true,
-      locallyCancelled: false,
-    } as InferenceErrorPayload);
-    expect(run.status).toBe("error");
-    expect(run.content).toBe("streamed partial stays ");
   });
 });

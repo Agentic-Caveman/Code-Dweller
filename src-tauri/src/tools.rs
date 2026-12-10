@@ -1024,6 +1024,9 @@ pub struct CollectToolCallsResult {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolExecutionMetadata {
+    /// Host-captured display metadata, never accepted from IPC or used for authorization.
+    #[serde(skip)]
+    pub(crate) background_task_presentation: Option<crate::background_commands::BackgroundTaskPresentation>,
     /// Exact protected read roots approved by the dispatcher for this call.
     #[serde(skip)]
     pub(crate) native_read_grants: Vec<NativeReadGrant>,
@@ -1143,6 +1146,7 @@ pub struct ToolExecutionMetadata {
 impl Default for ToolExecutionMetadata {
     fn default() -> Self {
         Self {
+            background_task_presentation: None,
             native_read_grants: Vec::new(),
             request_id: None,
             tool_call_id: None,
@@ -2060,6 +2064,13 @@ pub(crate) async fn execute_call(
     // never leaves the backend.
     let mut target_view = build_target_view(&tool_name, &call.arguments);
     target_view.activity_title = activity_title;
+    let presentation = crate::background_commands::presentation_for_call(
+        run_command_source_session(&metadata).as_deref(),
+        metadata.request_id.as_deref(),
+        metadata.agent_id.as_deref(),
+        &target_view,
+    );
+    metadata.background_task_presentation = (tool_name == "run_command").then_some(presentation);
     // Keep the final command classification outside the execution branch so
     // the authoritative terminal event can persist the same post-preflight
     // decision that authorized execution. It is replaced only when bounded
@@ -2067,14 +2078,19 @@ pub(crate) async fn execute_call(
     let mut final_command_classification = (tool_name == "run_command")
         .then(|| classify_action_for_tool(&tool_name, &call.arguments, paths));
     // Lifecycle row creation: one row keyed by toolCallId starts as `pending`.
-    emit_tool_call_started(
-        app,
-        paths,
-        &tool_name,
-        &tool_call_id,
-        &metadata,
-        &target_view,
-        "pending",
+    let requested_command_evidence = if tool_name == "run_command" {
+        Some(command_evidence(&call.arguments, None))
+    } else {
+        None
+    };
+    let started_event = ExecutionEvent {
+        event_type: ExecutionEventType::ToolCallStarted,
+        payload: tool_call_started_payload(
+            &tool_name, &tool_call_id, &metadata, &target_view, "pending",
+        ),
+    };
+    crate::execution_stream::emit_execution_event_with_command_evidence(
+        app, paths, &started_event, requested_command_evidence,
     )?;
     let started_at = Local::now().to_rfc3339();
     stash_partial_tool_timing(&tool_call_id, |t| t.started_at = Some(started_at.clone()));
@@ -3106,6 +3122,11 @@ pub(crate) async fn execute_call(
     // Reached full completion normally; the error path's side-channel entry
     // (if any partial timing was ever stashed for this id) is now stale.
     let _ = take_partial_tool_timing(&tool_call_id);
+    let durable_command_evidence = if tool_name == "run_command" {
+        Some(command_evidence(&call.arguments, flint_evidence_output.as_ref().or(parts.output.as_ref())))
+    } else {
+        None
+    };
     let exact_result = ToolExecutionResult {
         ok: parts.ok,
         tool_name,
@@ -3149,18 +3170,18 @@ pub(crate) async fn execute_call(
     let exact_value = serde_json::to_value(&exact_result)
         .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
     if !background_launch_receipt {
-        crate::execution_stream::append_durable_tool_evidence(
-            paths,
-            &exact_value,
-            json!({
-                "sourceKind": "toolOutput",
-                "sessionId": metadata.session_id,
-                "requestId": metadata.request_id,
-                "modelRoundId": exact_result.model_round_id,
-                "toolBatchId": exact_result.tool_batch_id,
-                "attemptId": exact_result.attempt_id,
-            }),
-        )?;
+        let mut provenance = json!({
+            "sourceKind": "toolOutput",
+            "sessionId": metadata.session_id,
+            "requestId": metadata.request_id,
+            "modelRoundId": exact_result.model_round_id,
+            "toolBatchId": exact_result.tool_batch_id,
+            "attemptId": exact_result.attempt_id,
+        });
+        if let Some(evidence) = durable_command_evidence {
+            provenance["commandEvidence"] = evidence;
+        }
+        crate::execution_stream::append_durable_tool_evidence(paths, &exact_value, provenance)?;
     }
     if metadata.request_id.is_some() {
         if let Some(plan_id) = metadata.request_id.as_deref().and_then(|request_id| {
@@ -3498,6 +3519,7 @@ fn tool_call_started_payload(
         // uses, so the lifecycle row carries origin from the first event onward.
         "origin": metadata_origin(metadata).as_str(),
         "requestId": metadata.request_id,
+        "sessionId": metadata.session_id,
         "modelRoundId": metadata.model_round_id,
         "toolBatchId": metadata.tool_batch_id,
         "attemptId": metadata.attempt_id,
@@ -6606,13 +6628,14 @@ fn flint_error_tool_result_parts(
     // presented as one: the model has to see the same actionable payload a
     // native file mutation returns, `blockedOperationId` included, or
     // `ask_user` has nothing to arm and the target is silently unreachable.
-    if let Some(payload) = crate::tool_loop::embedded_typed_error_payload(&error.message)
+    if let Some(payload) = (!error.required_parameter_failure).then(||
+        crate::tool_loop::embedded_typed_error_payload(&error.message)).flatten()
         .filter(|payload| payload.get("actionable").and_then(Value::as_bool) == Some(true))
     {
         return outside_project_denial_tool_result_parts(payload, vault);
     }
 
-    let resource_interrupted = error
+    let resource_interrupted = !error.required_parameter_failure && error
         .message
         .starts_with(crate::worker_execution::WORKER_RESOURCE_INTERRUPTED_PREFIX);
     let (permission, decision, error_kind, recoverable) = if resource_interrupted {
@@ -6707,6 +6730,10 @@ fn flint_error_tool_result_parts(
         "status": "not_completed",
         "runtime": "flint",
         "code": error.code,
+        // Bare JSON "code" is credential-sensitive. Preserve the trusted
+        // enum under an unambiguous diagnostic field without exempting any
+        // caller-controlled text or weakening the secret sanitizer.
+        "flintErrorCode": error.code,
         "message": bounded_tool_error_summary(&error.message),
         "offset": error.offset,
         "construct": error.construct,
@@ -6726,6 +6753,16 @@ fn flint_error_tool_result_parts(
             );
         }
     }
+    if let Some(terminal) = error.execution_result.as_ref().and_then(|e| e.terminal_error.as_ref()) {
+        output["executionResult"]["terminalError"]["flintErrorCode"] = json!(terminal.code);
+    }
+    if let Some(status) = error.shell_exit_code {
+        output["exitCode"] = json!(status);
+        if let Some(execution) = error.execution_result.as_ref() {
+            output["stdout"] = json!(execution.stdout.retained);
+            output["stderr"] = json!(execution.stderr.retained);
+        }
+    }
     if resource_interrupted {
         if let Some(object) = output.as_object_mut() {
             let reason = error
@@ -6741,6 +6778,7 @@ fn flint_error_tool_result_parts(
         crate::secret_sanitizer::redact_detected_json_value(&mut output);
     }
     sanitize_json_value(&mut output);
+    let stderr = output.get("stderr").and_then(Value::as_str).map(str::to_string);
     ToolResultParts {
         ok: false,
         output: Some(output),
@@ -6748,8 +6786,8 @@ fn flint_error_tool_result_parts(
         permission: permission.to_string(),
         error_kind: Some(error_kind.to_string()),
         failed_executable: None,
-        exit_code: None,
-        stderr: None,
+        exit_code: error.shell_exit_code,
+        stderr,
         recoverable: Some(recoverable),
     }
 }
@@ -13304,6 +13342,8 @@ fn prepare_managed_command(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     command: &str,
+    cwd: &Path,
+    runtime: &str,
     metadata: &ToolExecutionMetadata,
     dedupe_key: String,
 ) -> Result<ManagedCommandContext, RunCommandError> {
@@ -13347,10 +13387,16 @@ fn prepare_managed_command(
         .or_else(|| paths.source_root.to_str().map(str::to_string));
     let managed = state
         .prepare_managed_foreground(crate::background_commands::BackgroundCommandMetadata {
+            presentation: metadata.background_task_presentation.clone(),
             execution_security: None,
             session_id: session_id.clone(),
             request_id: request_id.clone(),
             tool_call_id: Some(tool_call_id.to_string()),
+            attempt_id: metadata.attempt_id.clone(),
+            model_round_id: metadata.model_round_id.clone(),
+            tool_batch_id: metadata.tool_batch_id.clone(),
+            command_runtime: Some(runtime.to_string()),
+            command_cwd: durable_command_text(&cwd.to_string_lossy())["text"].as_str().map(str::to_string),
             agent_id: metadata.agent_id.clone(),
             origin: Some(metadata_origin(metadata).as_str().to_string()),
             command,
@@ -13842,7 +13888,7 @@ async fn run_managed_process(
     explicit_background: bool,
     foreground_budget: std::time::Duration,
 ) -> Result<Value, RunCommandError> {
-    let context = prepare_managed_command(app, paths, &command_line, metadata, dedupe_key)?;
+    let context = prepare_managed_command(app, paths, &command_line, &cwd, "direct-argv", metadata, dedupe_key)?;
     let (lifecycle, lifecycle_wake) = RunCommandLifecycle::new();
     let execution = run_direct_argv_process(
         context.clone(),
@@ -14049,7 +14095,7 @@ async fn run_managed_powershell(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let context = prepare_managed_command(app, paths, &command_line, metadata, dedupe_key)?;
+    let context = prepare_managed_command(app, paths, &command_line, &cwd, shell.runtime(), metadata, dedupe_key)?;
     flint_worker_execution.1.background_handle = Some(context.handle.clone());
     let (lifecycle, lifecycle_wake) =
         RunCommandLifecycle::new_with_durable_background_transfer(true);
@@ -14200,7 +14246,7 @@ async fn run_managed_flint(
     explicit_background: bool,
     foreground_budget: std::time::Duration,
 ) -> Result<Value, RunCommandError> {
-    let context = prepare_managed_command(app, paths, &command_line, metadata, dedupe_key)?;
+    let context = prepare_managed_command(app, paths, &command_line, &cwd, "flint", metadata, dedupe_key)?;
     if let Some((_, authority)) = flint_worker_execution.as_mut() {
         authority.background_handle = Some(context.handle.clone());
     }
@@ -14483,6 +14529,9 @@ fn background_terminal_metadata(
     let metadata = ToolExecutionMetadata {
         request_id: Some(snapshot.request_id.clone()),
         tool_call_id: Some(tool_call_id.clone()),
+        attempt_id: snapshot.attempt_id.clone(),
+        model_round_id: snapshot.model_round_id.clone(),
+        tool_batch_id: snapshot.tool_batch_id.clone(),
         session_id: Some(snapshot.session_id.clone()),
         origin: Some(parsed_origin),
         agent_id: snapshot.agent_id.clone(),
@@ -14608,12 +14657,27 @@ fn background_terminal_tool_result(
     serde_json::to_value(result).map_err(|error| error.to_string())
 }
 
+fn managed_attempt_lookup(
+    paths: &CodeDwellerPaths,
+    metadata: &ToolExecutionMetadata,
+    prefer_exact: bool,
+) -> Result<crate::execution_stream::ToolCallLookup, String> {
+    crate::execution_stream::lookup_managed_attempt_evidence(
+        paths,
+        metadata.tool_call_id.as_deref().ok_or("missing managed toolCallId")?,
+        metadata.session_id.as_deref().ok_or("missing managed sessionId")?,
+        metadata.request_id.as_deref().ok_or("missing managed requestId")?,
+        metadata.attempt_id.as_deref(),
+        prefer_exact,
+    )
+}
+
 fn background_terminal_evidence_exists(
     paths: &CodeDwellerPaths,
-    tool_call_id: &str,
+    metadata: &ToolExecutionMetadata,
     handle: &str,
 ) -> Result<bool, String> {
-    match crate::execution_stream::lookup_tool_call_evidence(paths, tool_call_id)? {
+    match managed_attempt_lookup(paths, metadata, true)? {
         crate::execution_stream::ToolCallLookup::Found(record) => {
             let result = record.get("result").unwrap_or(&record);
             let output = result.get("output");
@@ -14634,10 +14698,10 @@ fn background_terminal_evidence_exists(
 
 fn background_terminal_event_exists(
     paths: &CodeDwellerPaths,
-    tool_call_id: &str,
+    metadata: &ToolExecutionMetadata,
     handle: &str,
 ) -> Result<bool, String> {
-    match crate::execution_stream::lookup_tool_call_display_evidence(paths, tool_call_id)? {
+    match managed_attempt_lookup(paths, metadata, false)? {
         crate::execution_stream::ToolCallLookup::Found(record) => {
             let output = record.get("output");
             Ok(output
@@ -14659,19 +14723,22 @@ fn background_terminal_event_exists(
 
 fn foreground_terminal_event_exists(
     paths: &CodeDwellerPaths,
-    tool_call_id: &str,
+    metadata: &ToolExecutionMetadata,
 ) -> Result<bool, String> {
-    Ok(matches!(
-        crate::execution_stream::lookup_tool_call_display_evidence(paths, tool_call_id)?,
-        crate::execution_stream::ToolCallLookup::Found(_)
-    ))
+    match managed_attempt_lookup(paths, metadata, false)? {
+        crate::execution_stream::ToolCallLookup::Found(record) => Ok(
+            record.get("status").and_then(Value::as_str).is_some_and(|status|
+                matches!(status, "success" | "failed" | "denied" | "cancelled" | "lost" | "not_executed"))
+        ),
+        _ => Ok(false),
+    }
 }
 
 fn foreground_terminal_evidence_exists(
     paths: &CodeDwellerPaths,
-    tool_call_id: &str,
+    metadata: &ToolExecutionMetadata,
 ) -> Result<bool, String> {
-    match crate::execution_stream::lookup_tool_call_evidence(paths, tool_call_id)? {
+    match managed_attempt_lookup(paths, metadata, true)? {
         crate::execution_stream::ToolCallLookup::Found(record) => {
             let result = record.get("result").unwrap_or(&record);
             let output = result.get("output");
@@ -14836,7 +14903,7 @@ fn deliver_abandoned_foreground_terminal_notification(
         }
         let exact_result =
             abandoned_foreground_tool_result(&metadata, &snapshot, compact_output.clone())?;
-        if !foreground_terminal_evidence_exists(paths, &owner.tool_call_id)? {
+        if !foreground_terminal_evidence_exists(paths, &metadata)? {
             crate::execution_stream::append_durable_tool_evidence(
                 paths,
                 &exact_result,
@@ -14847,12 +14914,21 @@ fn deliver_abandoned_foreground_terminal_notification(
                     "toolCallId": owner.tool_call_id,
                     "origin": owner.origin,
                     "agentId": owner.agent_id,
+                    "attemptId": metadata.attempt_id,
+                    "modelRoundId": metadata.model_round_id,
+                    "toolBatchId": metadata.tool_batch_id,
+                    "commandEvidence": {
+                        "schemaVersion": 1,
+                        "managedCommand": durable_command_text(&snapshot.command),
+                        "managedRuntime": snapshot.command_runtime.as_deref().map(durable_command_text),
+                        "managedCwd": snapshot.command_cwd.as_deref().map(durable_command_text),
+                    },
                 }),
             )
             .map_err(|error| format!("{error:?}"))?;
         }
 
-        if !foreground_terminal_event_exists(paths, &owner.tool_call_id)? {
+        if !foreground_terminal_event_exists(paths, &metadata)? {
             let status = if snapshot.status == "lost" {
                 "lost"
             } else {
@@ -14930,7 +15006,7 @@ fn deliver_background_terminal_notification(
         }
         let exact_result =
             background_terminal_tool_result(&metadata, &snapshot, compact_output.clone())?;
-        if !background_terminal_evidence_exists(paths, &owner.tool_call_id, &handle)? {
+        if !background_terminal_evidence_exists(paths, &metadata, &handle)? {
             crate::execution_stream::append_durable_tool_evidence(
                 paths,
                 &exact_result,
@@ -14941,6 +15017,15 @@ fn deliver_background_terminal_notification(
                     "toolCallId": owner.tool_call_id,
                     "origin": owner.origin,
                     "agentId": owner.agent_id,
+                    "attemptId": metadata.attempt_id,
+                    "modelRoundId": metadata.model_round_id,
+                    "toolBatchId": metadata.tool_batch_id,
+                    "commandEvidence": {
+                        "schemaVersion": 1,
+                        "managedCommand": durable_command_text(&snapshot.command),
+                        "managedRuntime": snapshot.command_runtime.as_deref().map(durable_command_text),
+                        "managedCwd": snapshot.command_cwd.as_deref().map(durable_command_text),
+                    },
                 }),
             )
             .map_err(|error| format!("{error:?}"))?;
@@ -14953,7 +15038,7 @@ fn deliver_background_terminal_notification(
         )?;
         crate::agent_runs::wake_for_unread_input(app, &owner.session_id);
         let (status, ok, _) = background_terminal_status(&snapshot.status)?;
-        if !background_terminal_event_exists(paths, &owner.tool_call_id, &handle)? {
+        if !background_terminal_event_exists(paths, &metadata, &handle)? {
             emit_execution_event(
                 app,
                 paths,
@@ -15601,6 +15686,33 @@ fn build_status_update_observation(
         "toolName": tool_name,
         "ok": ok,
         "timestamp": timestamp,
+    })
+}
+
+/// Private durable command fields: not a display preview, not model input,
+/// and never a claim that a requested command was executed.
+fn durable_command_text(text: &str) -> Value {
+    let detected = crate::secret_sanitizer::redact_detected(text);
+    let sanitized = sanitize_content(&detected);
+    let normalized = detected.lines().collect::<Vec<_>>().join("\n");
+    let safe = if sanitized == normalized { detected } else { sanitized };
+    let protected = safe.contains("{{secret:") || safe.contains("[REDACTED")
+        || safe.contains("[TRUNCATED") || safe.contains("...[truncated ");
+    let quality = if protected || safe != text { "protected" } else { "exact" };
+    json!({"text": safe, "quality": quality})
+}
+
+fn command_evidence(arguments: &BTreeMap<String, Value>, output: Option<&Value>) -> Value {
+    let from_args = |key: &str| arguments.get(key).and_then(Value::as_str);
+    let from_output = |key: &str| output.and_then(|v| v.get(key)).and_then(Value::as_str);
+    json!({
+        "schemaVersion": 1,
+        "requestedCommand": from_args("command").map(durable_command_text),
+        "requestedRuntime": from_args("runtime").map(durable_command_text),
+        "requestedCwd": from_args("cwd").map(durable_command_text),
+        "reportedCommand": from_output("command").map(durable_command_text),
+        "reportedRuntime": from_output("runtime").map(durable_command_text),
+        "reportedCwd": from_output("cwd").map(durable_command_text),
     })
 }
 
@@ -22955,8 +23067,10 @@ mod tests {
             assert!(output.status.success(), "git {args:?} failed");
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "t@e.test"]);
-        git(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "x\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);
@@ -23085,8 +23199,10 @@ mod tests {
             assert!(output.status.success(), "git {args:?} failed");
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "t@e.test"]);
-        git(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "x\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);
@@ -23178,8 +23294,10 @@ mod tests {
             assert!(output.status.success(), "git {args:?} failed");
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "t@e.test"]);
-        git(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "x\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);
@@ -23873,27 +23991,11 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let background_owner = loop {
-            let root = crate::worker_execution::execution_owners_root(&paths);
-            let found = std::fs::read_dir(&root).ok().and_then(|entries| {
-                entries.flatten().find_map(|entry| {
-                    if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
-                        return None;
-                    }
-                    let bytes = std::fs::read(entry.path()).ok()?;
-                    let owner: crate::worker_execution::DurableExecutionOwner =
-                        serde_json::from_slice(&bytes).ok()?;
-                    if owner.permit.admission.run_session_id == run_id
-                        && matches!(
-                            owner.state,
-                            crate::worker_execution::ExecutionOwnershipState::BackgroundOwned { .. }
-                        )
-                    {
-                        Some(owner)
-                    } else {
-                        None
-                    }
-                })
-            });
+            let found = crate::worker_execution::execution_owners_for_run_for_test(&paths, &run_id)
+                .expect("read synchronized durable execution owners")
+                .into_iter()
+                .find(|owner| matches!(owner.state,
+                    crate::worker_execution::ExecutionOwnershipState::BackgroundOwned { .. }));
             if let Some(owner) = found {
                 break owner;
             }
@@ -32507,10 +32609,16 @@ mod tests {
         let request_id = format!("request-{tag}");
         let managed = state
             .prepare_managed_foreground(crate::background_commands::BackgroundCommandMetadata {
+                presentation: None,
                 execution_security: None,
                 session_id: session_id.clone(),
                 request_id: request_id.clone(),
                 tool_call_id: Some(format!("call-{tag}")),
+                attempt_id: None,
+                model_round_id: None,
+                tool_batch_id: None,
+                command_runtime: None,
+                command_cwd: None,
                 agent_id: None,
                 origin: Some("manual".to_string()),
                 command: format!("fixture-{tag}"),
@@ -32802,10 +32910,16 @@ mod tests {
         let state = crate::background_commands::BackgroundCommandState::default();
         state.initialize(directory.path().to_path_buf()).unwrap();
         let metadata = crate::background_commands::BackgroundCommandMetadata {
+            presentation: None,
             execution_security: None,
             session_id: "session-terminal-once".to_string(),
             request_id: "request-terminal-once".to_string(),
             tool_call_id: Some("call-terminal-once".to_string()),
+            attempt_id: None,
+            model_round_id: None,
+            tool_batch_id: None,
+            command_runtime: None,
+            command_cwd: None,
             agent_id: None,
             origin: Some("user-ui".to_string()),
             command: "fixture".to_string(),
@@ -32854,10 +32968,16 @@ mod tests {
         state.initialize(directory.path().to_path_buf()).unwrap();
         let managed = state
             .prepare_managed_foreground(crate::background_commands::BackgroundCommandMetadata {
+                presentation: None,
                 execution_security: None,
                 session_id: "session-retry".to_string(),
                 request_id: "request-retry".to_string(),
                 tool_call_id: Some("call-retry".to_string()),
+                attempt_id: None,
+                model_round_id: None,
+                tool_batch_id: None,
+                command_runtime: None,
+                command_cwd: None,
                 agent_id: None,
                 origin: Some("manual".to_string()),
                 command: "fixture".to_string(),
@@ -33281,25 +33401,30 @@ mod tests {
         let log = paths.logs.join("execution-2026-10-02.log");
         let call_id = "call-background-terminal-dedupe";
         let handle = "cmd-00000000-0000-0000-0000-000000000001";
+        let metadata = ToolExecutionMetadata {
+            tool_call_id: Some(call_id.to_string()), session_id: Some("sess".to_string()),
+            request_id: Some("req".to_string()), attempt_id: Some("attempt:one".to_string()),
+            ..ToolExecutionMetadata::default()
+        };
         let launch = serde_json::to_string(&json!({
             "type": "toolExecuted",
-            "toolCallId": call_id,
+            "toolCallId": call_id, "sessionId": "sess", "requestId": "req", "attemptId": "attempt:one",
             "output": {"background": true, "handle": handle, "status": "running"}
         }))
         .unwrap();
         fs::write(&log, format!("{launch}\n")).unwrap();
-        assert!(!background_terminal_event_exists(&paths, call_id, handle).unwrap());
+        assert!(!background_terminal_event_exists(&paths, &metadata, handle).unwrap());
 
         let terminal = serde_json::to_string(&json!({
             "type": "toolExecuted",
-            "toolCallId": call_id,
+            "toolCallId": call_id, "sessionId": "sess", "requestId": "req", "attemptId": "attempt:one",
             "output": {"background": true, "handle": handle, "status": "completed"}
         }))
         .unwrap();
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(file, "{terminal}").unwrap();
-        assert!(background_terminal_event_exists(&paths, call_id, handle).unwrap());
+        assert!(background_terminal_event_exists(&paths, &metadata, handle).unwrap());
         let _ = fs::remove_dir_all(&paths.data_root);
     }
 
@@ -33308,21 +33433,26 @@ mod tests {
         let paths = read_tool_output_paths("foreground-terminal-evidence-dedupe");
         let log = paths.logs.join("execution-2026-10-02.log");
         let call_id = "call-foreground-terminal-dedupe";
+        let metadata = ToolExecutionMetadata {
+            tool_call_id: Some(call_id.to_string()), session_id: Some("sess".to_string()),
+            request_id: Some("req".to_string()), attempt_id: Some("attempt:one".to_string()),
+            ..ToolExecutionMetadata::default()
+        };
         let started = serde_json::to_string(&json!({
             "type": "toolCallStarted",
-            "toolCallId": call_id
+            "toolCallId": call_id, "sessionId": "sess", "requestId": "req", "attemptId": "attempt:one"
         }))
         .unwrap();
         fs::write(&log, format!("{started}\n")).unwrap();
-        assert!(!foreground_terminal_evidence_exists(&paths, call_id).unwrap());
+        assert!(!foreground_terminal_evidence_exists(&paths, &metadata).unwrap());
 
         let evidence = serde_json::to_string(&json!({
             "type": "toolEvidenceRecorded",
-            "toolCallId": call_id,
+            "toolCallId": call_id, "sessionId": "sess", "requestId": "req", "attemptId": "attempt:one",
             "toolName": "run_command",
             "provenance": {"sourceKind": "managedForegroundAbandonment"},
             "result": {
-                "toolCallId": call_id,
+                "toolCallId": call_id, "sessionId": "sess", "requestId": "req", "attemptId": "attempt:one",
                 "toolName": "run_command",
                 "output": {"background": false, "status": "cancelled"}
             }
@@ -33331,7 +33461,17 @@ mod tests {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(file, "{evidence}").unwrap();
-        assert!(foreground_terminal_evidence_exists(&paths, call_id).unwrap());
+        assert!(foreground_terminal_evidence_exists(&paths, &metadata).unwrap());
+        let other = ToolExecutionMetadata { attempt_id: Some("attempt:two".to_string()), ..metadata.clone() };
+        assert!(!foreground_terminal_evidence_exists(&paths, &other).unwrap());
+        // A display receipt for the new attempt must not suppress durable evidence.
+        writeln!(file, "{}", json!({
+            "type":"toolExecuted","toolCallId":call_id,"sessionId":"sess","requestId":"req",
+            "attemptId":"attempt:two","status":"cancelled","output":{"background":false,"status":"cancelled"}
+        })).unwrap();
+        assert!(foreground_terminal_event_exists(&paths, &other).unwrap());
+        assert!(!foreground_terminal_evidence_exists(&paths, &other).unwrap());
+        assert!(foreground_terminal_evidence_exists(&paths, &metadata).unwrap());
         let _ = fs::remove_dir_all(&paths.data_root);
     }
 
@@ -33368,10 +33508,16 @@ mod tests {
         let marker = directory.path().join("spawn-marker");
         let managed = state
             .prepare_managed_foreground(crate::background_commands::BackgroundCommandMetadata {
+                presentation: None,
                 execution_security: None,
                 session_id: session_id.clone(),
                 request_id: request_id.clone(),
                 tool_call_id: Some(tool_call_id.clone()),
+                attempt_id: None,
+                model_round_id: None,
+                tool_batch_id: None,
+                command_runtime: None,
+                command_cwd: None,
                 agent_id: None,
                 origin: Some("manual".to_string()),
                 command: "managed child fixture".to_string(),
@@ -33466,10 +33612,16 @@ mod tests {
         state.initialize(directory.path().to_path_buf()).unwrap();
         let managed = state
             .prepare_managed_foreground(crate::background_commands::BackgroundCommandMetadata {
+                presentation: None,
                 execution_security: None,
                 session_id: "session-owner".to_string(),
                 request_id: "launch-request".to_string(),
                 tool_call_id: Some("call-owner".to_string()),
+                attempt_id: None,
+                model_round_id: None,
+                tool_batch_id: None,
+                command_runtime: None,
+                command_cwd: None,
                 agent_id: Some("worker-1".to_string()),
                 origin: Some("agent".to_string()),
                 command: "fixture".to_string(),
@@ -33529,10 +33681,16 @@ mod tests {
         state.initialize(registry_dir.path().to_path_buf()).unwrap();
         let managed = state
             .prepare_managed_foreground(crate::background_commands::BackgroundCommandMetadata {
+                presentation: None,
                 execution_security: None,
                 session_id: session_id.to_string(),
                 request_id: "request-background-wakeup".to_string(),
                 tool_call_id: Some("call-background-wakeup".to_string()),
+                attempt_id: None,
+                model_round_id: None,
+                tool_batch_id: None,
+                command_runtime: None,
+                command_cwd: None,
                 agent_id: None,
                 origin: Some("user-ui".to_string()),
                 command: "bun run build".to_string(),
@@ -33591,6 +33749,28 @@ mod tests {
     }
 
     #[test]
+    fn durable_command_evidence_distinguishes_request_result_and_protection() {
+        let text = "printf 'a  b\\n'\r\n".to_string() + &"x".repeat(9000) + "\n";
+        let args = BTreeMap::from([
+            ("command".to_string(), json!(text)),
+            ("runtime".to_string(), json!("flint")),
+        ]);
+        let rejected = command_evidence(&args, None);
+        assert_eq!(rejected["requestedCommand"]["text"], json!(text));
+        assert_eq!(rejected["requestedCommand"]["quality"], "exact");
+        assert!(rejected["reportedCommand"].is_null());
+        let result = json!({"command":"printf 'executed'","runtime":"flint"});
+        let evidence = command_evidence(&args, Some(&result));
+        assert_eq!(evidence["reportedCommand"]["text"], "printf 'executed'");
+        assert_eq!(evidence["requestedCommand"]["text"], json!(text));
+        let secret = durable_command_text("password=example-secret-value");
+        assert_eq!(secret["quality"], "protected");
+        assert!(!secret.to_string().contains("example-secret-value"));
+        let vaulted = durable_command_text("echo {{secret:ref-example}}");
+        assert_eq!(vaulted["quality"], "protected");
+    }
+
+    #[test]
     fn terminal_evidence_keeps_original_call_and_artifact_refs_with_bounded_tails() {
         let snapshot = crate::background_commands::BackgroundCommandSnapshot {
             execution_security: None,
@@ -33599,6 +33779,11 @@ mod tests {
             session_id: "session-compact".to_string(),
             request_id: "request-launch".to_string(),
             tool_call_id: Some("call-original".to_string()),
+            attempt_id: Some("attempt:original".to_string()),
+            model_round_id: Some("round:original".to_string()),
+            tool_batch_id: Some("batch:original".to_string()),
+            command_runtime: Some("flint".to_string()),
+            command_cwd: Some("E:/repo/subdir".to_string()),
             agent_id: None,
             origin: Some("user-ui".to_string()),
             command: "bun test".to_string(),
@@ -33637,6 +33822,11 @@ mod tests {
         let result = background_terminal_tool_result(&metadata, &snapshot, compact).unwrap();
 
         assert_eq!(result["toolCallId"], "call-original");
+        assert_eq!(result["attemptId"], "attempt:original");
+        assert_eq!(result["modelRoundId"], "round:original");
+        assert_eq!(result["toolBatchId"], "batch:original");
+        assert_eq!(result["output"]["command"], "bun test");
+        assert_eq!(snapshot.command_cwd.as_deref(), Some("E:/repo/subdir"));
         assert_eq!(result["executionStatus"], "lost");
         assert_eq!(result["output"]["status"], "lost");
         assert!(result["output"].get("stdout").is_none());

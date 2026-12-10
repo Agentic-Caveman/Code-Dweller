@@ -24,7 +24,13 @@ use super::{
     host::{CredentialSpend, FlintHost, BASIC_AUTH_ROLE},
 };
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Format protocol status text without exposing the HTTP client to builtins.
+pub(super) fn canonical_status_reason(status: u16) -> &'static str {
+    reqwest::StatusCode::from_u16(status).ok()
+        .and_then(|status| status.canonical_reason()).unwrap_or("")
+}
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
@@ -75,12 +81,26 @@ pub struct BasicAuth {
 /// blob encodes the user name as well, so no single handle stands for it.
 const BASIC_AUTH_MASK: &str = "[vaulted basic-auth credential]";
 
-pub struct HttpResponse {
+/// Redacted response head from a completed, authorized HTTP hop.
+/// reqwest exposes normalized names/values, not the raw wire bytes.
+pub struct ResponseHead {
     pub status: u16,
+    pub version: String,
+    pub headers: Vec<(String, String)>,
+}
+
+pub struct HttpResponse {
+    pub redirect_heads: Vec<ResponseHead>,
+    pub status: u16,
+    pub version: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub truncated: bool,
     pub evidence: NetworkEvidence,
+}
+
+fn response_length(headers: &[(String, String)]) -> Option<usize> {
+    headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-length"))?.1.parse().ok()
 }
 
 fn policy_denied(message: impl Into<String>, steer: Steer) -> FlintError {
@@ -571,6 +591,7 @@ struct Hop<'a> {
 /// only that one.
 struct HopResponse {
     status: u16,
+    version: String,
     headers: Vec<(String, String)>,
     body: Box<dyn std::io::Read + Send>,
 }
@@ -588,26 +609,33 @@ struct HopResponse {
 /// made and taken, before any request is assembled. A test transport can leave
 /// it a no-op.
 trait Transport {
+    fn failure_status(&self) -> i32 { 7 }
+    fn deadline_elapsed(&self) -> bool { false }
     fn open(&mut self, timeout: Duration) -> Result<(), String>;
     fn send(&mut self, hop: &Hop<'_>) -> Result<HopResponse, String>;
 }
 
 /// The real transport. One client per request, reused across the hops of a
 /// redirect chain, and never following a redirect itself: the walk in
-/// [`perform_with`] is the only thing that follows one, because it is the
+/// [`perform_with_report`] is the only thing that follows one, because it is the
 /// only thing that can re-authorize the destination.
 struct Network {
     client: Option<reqwest::blocking::Client>,
+    deadline: Option<Instant>,
+    failure_status: i32,
 }
 
 impl Network {
     fn new() -> Self {
-        Self { client: None }
+        Self { client: None, deadline: None, failure_status: 7 }
     }
 }
 
 impl Transport for Network {
+    fn failure_status(&self) -> i32 { self.failure_status }
+    fn deadline_elapsed(&self) -> bool { self.deadline.is_some_and(|deadline| Instant::now() >= deadline) }
     fn open(&mut self, timeout: Duration) -> Result<(), String> {
+        self.deadline = Some(Instant::now() + timeout);
         self.client = Some(
             reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -630,9 +658,28 @@ impl Transport for Network {
         if let Some(body) = hop.body {
             builder = builder.body(body.to_vec());
         }
-        let response = builder.send().map_err(|error| error.to_string())?;
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.failure_status = 28;
+                return Err("transfer deadline elapsed".to_string());
+            }
+            builder = builder.timeout(remaining);
+        }
+        let response = builder.send().map_err(|error| {
+            self.failure_status = if error.is_timeout() { 28 } else if error.is_connect() { 7 } else { 56 };
+            error.to_string()
+        })?;
         Ok(HopResponse {
             status: response.status().as_u16(),
+            version: match response.version() {
+                reqwest::Version::HTTP_09 => "0.9",
+                reqwest::Version::HTTP_10 => "1.0",
+                reqwest::Version::HTTP_11 => "1.1",
+                reqwest::Version::HTTP_2 => "2",
+                reqwest::Version::HTTP_3 => "3",
+                _ => "unknown",
+            }.to_string(),
             headers: response
                 .headers()
                 .iter()
@@ -678,22 +725,52 @@ fn redirect_target(response: &HopResponse, current_url: &str) -> Option<String> 
 /// Perform one request. `user_wait` accumulates how long it blocked on the user
 /// approving a credential — success or not — so the caller can keep that time
 /// out of the foreground budget.
-pub fn perform(
+#[cfg(test)]
+fn perform(
     host: &dyn FlintHost,
     request: HttpRequest,
     user_wait: &mut Duration,
 ) -> Result<HttpResponse, FlintError> {
-    let mut transport = Network::new();
-    perform_with(host, request, user_wait, &mut transport)
+    perform_reported(host, request, user_wait, TransferOptions::default(), &mut TransferReport::default())
 }
 
-/// Perform one request over an explicit transport. Split from [`perform`] so a
-/// test can supply one; production is the real network.
+#[derive(Default)]
+pub(super) struct TransferOptions {
+    pub strict_redirects: bool,
+    pub explicit_method: bool,
+    pub implicit_content_type: bool,
+}
+
+#[derive(Default)]
+pub(super) struct TransferReport {
+    pub status: i32,
+    pub http_status: u16,
+    pub content_type: String,
+    pub size: usize,
+}
+
+pub(super) fn perform_reported(
+    host: &dyn FlintHost, request: HttpRequest, user_wait: &mut Duration,
+    options: TransferOptions, report: &mut TransferReport,
+) -> Result<HttpResponse, FlintError> {
+    let mut transport = Network::new();
+    perform_with_report(host, request, user_wait, &mut transport, options, report)
+}
+
+/// Test adapter for the shared request path with an injected transport.
+#[cfg(test)]
 fn perform_with(
     host: &dyn FlintHost,
     request: HttpRequest,
     user_wait: &mut Duration,
     transport: &mut dyn Transport,
+) -> Result<HttpResponse, FlintError> {
+    perform_with_report(host, request, user_wait, transport, TransferOptions::default(), &mut TransferReport::default())
+}
+
+fn perform_with_report(
+    host: &dyn FlintHost, request: HttpRequest, user_wait: &mut Duration,
+    transport: &mut dyn Transport, options: TransferOptions, report: &mut TransferReport,
 ) -> Result<HttpResponse, FlintError> {
     let url_host = host_of(&request.url)?;
     gate_headers(&request.headers)?;
@@ -797,6 +874,7 @@ fn perform_with(
             body: current_body.as_deref(),
         })
         .map_err(|error| {
+            report.status = transport.failure_status();
             FlintError::runtime(
                 FlintErrorCode::ExecutionFailed,
                 masked(format!("fetch {} {} failed: {error}", method_label, request.url.trim())),
@@ -807,31 +885,37 @@ fn perform_with(
     let mut current_url = request.url.trim().to_string();
     let mut authorized_hops = vec![current_url.clone()];
     let mut hops = 0usize;
+    let mut redirect_heads = Vec::new();
     while let Some(target) = redirect_target(&response, &current_url) {
         // A request that disables cross-origin following may still follow a
         // loopback-only chain for the dev-server accommodation.
         let target_host = host_of(&target)?;
         let target_is_loopback = is_loopback_host(&target_host);
-        if !request.follow_redirects && !(loopback && target_is_loopback) {
+        if !request.follow_redirects && (options.strict_redirects || !(loopback && target_is_loopback)) {
             break;
         }
+        report.http_status = response.status;
+        report.content_type = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| masked(value.clone())).unwrap_or_default();
         hops += 1;
         if hops > 10 {
+            report.status = 47;
             return Err(FlintError::runtime(
                 FlintErrorCode::ExecutionFailed,
                 "fetch exceeded 10 redirects".to_string(),
             ));
         }
         if !matches!(response.status, 307 | 308) {
-            current_method = if request.head_only {
-                reqwest::Method::HEAD
-            } else {
-                reqwest::Method::GET
-            };
+            if !options.explicit_method {
+                current_method = if request.head_only { reqwest::Method::HEAD } else { reqwest::Method::GET };
+            }
             current_body = None;
         }
         // Each redirect request is checked with its own URL and outgoing data.
-        let headers = hop_headers(&request, credentials.as_ref(), &target);
+        let mut headers = hop_headers(&request, credentials.as_ref(), &target);
+        if current_body.is_none() && options.implicit_content_type {
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+        }
         let inspectable = inspectable_request(
             &target,
             current_method.as_str(),
@@ -848,6 +932,17 @@ fn perform_with(
                         .note("each redirect hop is checked before it is sent"),
                 )
         })?;
+        // The previous hop was authorized, and the next one has passed its
+        // own decision. Retain only masked head material; never publish a
+        // partial dump if any later authorization or transport fails.
+        redirect_heads.push(ResponseHead {
+            status: response.status,
+            version: response.version.clone(),
+            headers: response.headers.iter().map(|(name,value)| (
+                name.clone(),
+                String::from_utf8_lossy(&mask_bytes(value.as_bytes(), masks)).into_owned(),
+            )).collect(),
+        });
         authorized_hops.push(target.clone());
         response = transport
             .send(&Hop {
@@ -860,6 +955,7 @@ fn perform_with(
                 body: current_body.as_deref(),
             })
             .map_err(|error| {
+                report.status = transport.failure_status();
                 FlintError::runtime(
                     FlintErrorCode::ExecutionFailed,
                     masked(format!("fetch redirect to {target} failed: {error}")),
@@ -880,6 +976,9 @@ fn perform_with(
         })
         .collect::<Vec<_>>();
 
+    report.http_status = status;
+    report.content_type = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone()).unwrap_or_default();
     let mut body = Vec::new();
     let mut truncated = false;
     if !request.head_only {
@@ -890,10 +989,20 @@ fn perform_with(
         let overread = masks.first().map_or(0, |(raw, _)| raw.len());
         let mut reader = response.body.by_ref().take((BODY_CAP_BYTES + overread) as u64 + 1);
         reader.read_to_end(&mut body).map_err(|error| {
-            FlintError::runtime(
-                FlintErrorCode::ExecutionFailed,
-                masked(format!("fetch body read failed: {error}")),
-            )
+            let mut timed_out = error.kind() == std::io::ErrorKind::TimedOut || transport.deadline_elapsed();
+            // io::Error::source can skip the wrapped error itself; inspect
+            // get_ref before following its source chain.
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = error.get_ref().map(|e| e as &(dyn std::error::Error + 'static));
+            while let Some(source) = cause {
+                timed_out |= source.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout());
+                cause = source.source();
+            }
+            let expected = response_length(&headers);
+            report.status = if timed_out { 28 } else if expected.is_some_and(|n| body.len() < n) { 18 } else { 56 };
+            // A failed transfer never publishes partial bytes. When a credential
+            // was spent, even a partial length can disclose its raw length.
+            report.size = if masks.is_empty() { body.len() } else { 0 };
+            FlintError::runtime(FlintErrorCode::ExecutionFailed, masked(format!("fetch body read failed: {error}")))
         })?;
         if !masks.is_empty() {
             body = mask_bytes(&body, masks);
@@ -915,7 +1024,9 @@ fn perform_with(
         truncated,
     };
     Ok(HttpResponse {
+        redirect_heads,
         status,
+        version: response.version,
         headers,
         body,
         truncated,
@@ -992,36 +1103,117 @@ mod tests {
         (format!("http://127.0.0.1:{port}/page.html"), handle)
     }
 
-    fn receive_once_on_any_local_interface() -> (String, std::thread::JoinHandle<Vec<u8>>) {
-        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    struct RequestCollector {
+        completed: std::sync::mpsc::Sender<()>,
+        accepted: std::sync::mpsc::Receiver<()>,
+        worker: std::thread::JoinHandle<Vec<u8>>,
+    }
+
+    impl RequestCollector {
+        fn finish(self) -> Vec<u8> {
+            // A synchronous perform() has returned. Inspect the accept queue
+            // after observing this signal, rather than expiring before the
+            // authorization or HTTP request has had a chance to run.
+            let _ = self.completed.send(());
+            self.worker.join().expect("HTTP collector completed without socket errors")
+        }
+    }
+
+    fn read_collector_request(stream: &mut TcpStream) -> Vec<u8> {
+        // Winsock inherits the listener's nonblocking mode on accept. A
+        // WouldBlock is not evidence of an empty request or denied egress.
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let count = stream.read(&mut chunk).expect("read collector HTTP headers");
+            assert!(count > 0, "collector connection closed before request headers");
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            assert!(bytes.len() <= 16 * 1024, "collector headers too large");
+        };
+        assert!(head_end <= 16 * 1024, "collector headers too large");
+        let headers = std::str::from_utf8(&bytes[..head_end]).expect("ASCII fixture headers");
+        let mut content_length = None;
+        for line in headers.split("\r\n").skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                assert!(!name.eq_ignore_ascii_case("transfer-encoding"), "collector expects fixed-length fixture requests");
+                if name.eq_ignore_ascii_case("content-length") {
+                    assert!(content_length.is_none(), "duplicate fixture Content-Length");
+                    content_length = Some(value.trim().parse::<usize>().expect("valid fixture Content-Length"));
+                }
+            }
+        }
+        let length = content_length.unwrap_or(0);
+        assert!(length <= 64 * 1024, "collector request body too large");
+        while bytes.len() < head_end + length {
+            let count = stream.read(&mut chunk).expect("read collector HTTP body");
+            assert!(count > 0, "collector connection closed before request body");
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        bytes
+    }
+
+    fn receive_once_on_non_allowlisted_loopback() -> (String, RequestCollector) {
+        // Keep the logically non-allowlisted address used by the DLP tests,
+        // but bind only to that loopback interface, not every NIC.
+        let listener = TcpListener::bind("127.0.0.2:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let (completed, completion) = std::sync::mpsc::channel();
+        let (accept_signal, accepted) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
+                let done = match completion.try_recv() {
+                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => false,
+                };
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let mut bytes = [0u8; 4096];
-                        let received = match stream.read(&mut bytes) {
-                            Ok(count) => bytes[..count].to_vec(),
-                            Err(_) => Vec::new(),
-                        };
-                        let _ = stream.write_all(
+                        let _ = accept_signal.send(());
+                        let received = read_collector_request(&mut stream);
+                        stream.write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
+                        ).expect("write collector response");
                         return received;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if std::time::Instant::now() >= deadline {
-                            return Vec::new();
-                        }
+                        if done { return Vec::new(); }
+                        assert!(Instant::now() < deadline, "collector never observed request completion");
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     Err(error) => panic!("local listener failed: {error}"),
                 }
             }
         });
-        (format!("http://127.0.0.2:{port}/collect"), handle)
+        (format!("http://127.0.0.2:{port}/collect"), RequestCollector { completed, accepted, worker })
+    }
+
+    #[test]
+    fn collector_waits_for_delayed_connection_and_fragmented_request() {
+        let (url, collector) = receive_once_on_non_allowlisted_loopback();
+        // The former receiver timed out at 500ms regardless of operation state.
+        std::thread::sleep(Duration::from_millis(600));
+        let address = url.strip_prefix("http://").unwrap().split('/').next().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // Prove accept happened before sending any request data.
+        collector.accepted.recv_timeout(Duration::from_secs(10)).unwrap();
+        let head = b"POST /collect HTTP/1.1\r\nHost: 127.0.0.2\r\nContent-Length: 6\r\n\r\n";
+        client.write_all(head).unwrap();
+        client.write_all(b"abc").unwrap();
+        client.write_all(b"def").unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        assert_eq!(collector.finish(), [head.as_slice(), b"abcdef"].concat());
+        let (_, denied) = receive_once_on_non_allowlisted_loopback();
+        assert!(denied.finish().is_empty(), "completed operation without connection has no wire bytes");
     }
 
     /// Most tests do not care how long a credential prompt blocked.
@@ -1131,9 +1323,10 @@ mod tests {
             stdin: Box<dyn std::io::Read + Send>,
             timeout: Option<std::time::Duration>,
             sink: Option<std::sync::Arc<dyn crate::flint::host::FlintOutputSink>>,
+            native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
         ) -> Result<crate::flint::host::HostSpawnOutput, String> {
             self.inner.spawn_program_streaming_verified(
-                program, expected_sha256, args, cwd, envs, stdin, timeout, sink,
+                program, expected_sha256, args, cwd, envs, stdin, timeout, sink, native,
             )
         }
         fn authorize_egress(&self, _url: &str, _host: &str) -> Result<(), String> {
@@ -1472,9 +1665,10 @@ mod tests {
             stdin: Box<dyn std::io::Read + Send>,
             timeout: Option<std::time::Duration>,
             sink: Option<std::sync::Arc<dyn crate::flint::host::FlintOutputSink>>,
+            native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
         ) -> Result<crate::flint::host::HostSpawnOutput, String> {
             self.inner.spawn_program_streaming_verified(
-                program, expected_sha256, args, cwd, envs, stdin, timeout, sink,
+                program, expected_sha256, args, cwd, envs, stdin, timeout, sink, native,
             )
         }
         fn authorize_egress(&self, url: &str, host: &str) -> Result<(), String> {
@@ -1517,7 +1711,7 @@ mod tests {
         let shared = std::sync::Arc::new(crate::secret_egress::EgressShared::default());
         shared.set_tainted(true);
         shared.set_allowlist(vec!["localhost".to_string(), "127.0.0.1".to_string()]);
-        let (url, receiver) = receive_once_on_any_local_interface();
+        let (url, receiver) = receive_once_on_non_allowlisted_loopback();
         let host = EgressRecordingHost::with_secret_policy(shared, vault);
         let outcome = perform(
             &host,
@@ -1527,7 +1721,7 @@ mod tests {
                 ..request(&url)
             },
         );
-        let received = receiver.join().unwrap();
+        let received = receiver.finish();
 
         assert!(received.is_empty(), "receiver saw {} outbound bytes", received.len());
         let error = match outcome {
@@ -1584,9 +1778,9 @@ mod tests {
 
         let untainted_shared = std::sync::Arc::new(crate::secret_egress::EgressShared::default());
         let untainted = EgressRecordingHost::with_secret_policy(untainted_shared, vault);
-        let (local_url, receiver) = receive_once_on_any_local_interface();
+        let (local_url, receiver) = receive_once_on_non_allowlisted_loopback();
         assert_eq!(perform(&untainted, request(&local_url)).unwrap().status, 200);
-        assert!(!receiver.join().unwrap().is_empty());
+        assert!(!receiver.finish().is_empty());
         assert_eq!(untainted.asked().len(), 2, "preflight and send both use DLP");
     }
 
@@ -1600,7 +1794,7 @@ mod tests {
         shared.set_allowlist(vec!["localhost".to_string(), "127.0.0.1".to_string()]);
         let host = EgressRecordingHost::with_secret_policy(shared, vault);
 
-        let (target_base, target_receiver) = receive_once_on_any_local_interface();
+        let (target_base, target_receiver) = receive_once_on_non_allowlisted_loopback();
         let target = format!("{target_base}?value={SYNTHETIC_SECRET}");
         let (start_url, start_server) = serve_redirect(&target);
         let outcome = perform(
@@ -1611,7 +1805,7 @@ mod tests {
             },
         );
         start_server.join().unwrap();
-        let received = target_receiver.join().unwrap();
+        let received = target_receiver.finish();
 
         assert!(received.is_empty(), "redirect receiver saw {} outbound bytes", received.len());
         let error = match outcome {
@@ -1762,7 +1956,7 @@ mod tests {
         host.knows(RAW);
         host.knows(UNRELATED);
 
-        let (url, receiver) = receive_once_on_any_local_interface();
+        let (url, receiver) = receive_once_on_non_allowlisted_loopback();
         let outcome = perform(
             &host,
             HttpRequest {
@@ -1772,7 +1966,7 @@ mod tests {
                 ..request(&url)
             },
         );
-        let received = receiver.join().unwrap();
+        let received = receiver.finish();
 
         assert!(
             received.is_empty(),
@@ -1984,6 +2178,7 @@ mod tests {
             if let Some(local) = self.canned.get(hop.url) {
                 return Ok(HopResponse {
                     status: local.status,
+                    version: "1.1".into(),
                     headers: local.headers.clone(),
                     body: Box::new(std::io::Cursor::new(local.body.clone())),
                 });

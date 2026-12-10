@@ -4,7 +4,7 @@ import { parseSourceReference, type SourceReference } from "./sourceReference";
  * active workspace root. The renderer uses this only for navigation: the Code
  * viewer still performs the authoritative session/workspace read check. */
 export function resolveArtifactCitation(href: string, documentPath: string): SourceReference | null {
-  const reference = parseSourceReference(href);
+  const reference = parseSourceReference(href, true);
   if (!reference || reference.url) return reference;
   if (!reference.path) return null;
 

@@ -713,6 +713,7 @@ export interface SessionWorkspaceStatus {
   reason: string | null;
   /** User-owned project root, independent of the effective R/M/W checkout. */
   projectRoot: string | null;
+  canRestoreJustChatting?: boolean;
   assignment: ResolvedWorkspaceAssignment | null;
   mainWorkspace?: {
     workspace: WorkspaceReference;

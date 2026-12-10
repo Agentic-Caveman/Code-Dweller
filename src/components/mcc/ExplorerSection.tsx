@@ -1,3 +1,4 @@
+import { isAdaptivePlacement } from "../modelControlSettings";
 import { useEffect, useMemo, useState } from "react";
 import {
   Brain,
@@ -84,7 +85,7 @@ export function ExplorerSection() {
     Array.isArray(store.profile.tensorSplit) ? store.profile.tensorSplit : null,
   );
   const runtimeReserveMiB = useModelControlStore((store) =>
-    store.profile.gpuLayersMode === "adaptive" ? 0 :
+    isAdaptivePlacement(store.profile.gpuLayersMode) ? 0 :
       Math.max(2048, Number.isFinite(Number(store.profile.fitTarget))
         ? Number(store.profile.fitTarget)
         : 1024),

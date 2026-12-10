@@ -154,6 +154,11 @@ pub trait FlintHost: Sync {
         Ok(())
     }
 
+    /// Metadata observations remain within the existing runtime read authority.
+    fn authorize_read_metadata(&self, identity: &str, logical_path: &Path) -> std::io::Result<()> {
+        self.authorize_runtime_read(identity, logical_path)
+    }
+
     /// Authorize a bound mutation that does not replace a whole file through
     /// `commit_write_bound` — copy destinations and both sides of rename. The
     /// core passes only already-resolved identity metadata; a host must not
@@ -168,16 +173,75 @@ pub trait FlintHost: Sync {
         Ok(())
     }
 
-    /// Commit a write through an already-verified file handle. The handle is
-    /// the operation target; the host must not reopen a pathname from it.
-    /// Hosts that maintain an edit journal may use `logical_path()` only for
-    /// bookkeeping and must perform the mutation through `replace_contents`.
+    /// Non-mutating preview of a prepared redirection's bound write.
+    /// This must not consume a one-shot approval. The actual commit still
+    /// enforces mutation authority and consumes its own authorization.
+    fn preview_bound_write(
+        &self,
+        _identity: &str,
+        _logical_path: &Path,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Opt-in host-owned creation of an initially absent native redirection.
+    /// Hosts that only implement reads or custom test dispatch keep the old
+    /// deferred publication behavior.
+    #[cfg(windows)]
+    fn create_native_redirection(&self, _request: super::io::BoundNativeCreateRequest<'_, '_>) -> Result<(), super::error::FlintError> {
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn cleanup_native_redirection(&self, request: super::io::BoundNativeCleanupRequest) -> Result<(), super::error::FlintError> {
+        request.execute().map(|_| ())
+    }
+
+    /// Commit an intent, not a stale whole-file snapshot. Hosts acquire their
+    /// mutation domain lease before executing the request. The request binds
+    /// the authorized entry under its own serialization scope. The callback
+    /// authorizes the bound mutation, materializes bytes, and publishes via
+    /// the existing bound transaction; it may not reopen the logical path.
     fn commit_write_bound(
         &self,
-        target: &mut super::io::FlintBoundFile,
-        bytes: &[u8],
-    ) -> std::io::Result<()> {
-        target.replace_contents(bytes)
+        request: super::io::BoundWriteRequest<'_>,
+    ) -> Result<(), super::error::FlintError> {
+        request.execute(|target, intent| {
+            if let Some(stamp) = intent.timestamp {
+                self.authorize_bound_path(target.identity(), target.logical_path(), "write")
+                    .map_err(|e| super::io::io_error("authorize timestamp", target.logical_path(), e))?;
+                return if target.existed() { target.set_bound_times(stamp) }
+                    else { target.create_timestamp_target(stamp) };
+            }
+            let bytes = intent.materialize(target)?;
+            #[cfg(windows)]
+            if target.is_native_placeholder() {
+                return crate::tool_loop::commit_native_placeholder_bytes(target, bytes).map(|_| ())
+                    .map_err(|e| super::io::io_error("native output publication", target.logical_path(), std::io::Error::other(e.to_string())));
+            }
+            target.replace_contents(&bytes)
+                .map_err(|e| super::io::io_error("write", target.logical_path(), e))
+        })
+    }
+
+    /// A linked redirection publishes one replacement object to its complete,
+    /// independently admitted name set. Hosts without a durable journal must
+    /// never fall back to separate ordinary writes.
+    fn commit_linked_redirection(
+        &self, _request: super::io::BoundLinkedWriteRequest<'_>,
+    ) -> Result<(), super::error::FlintError> {
+        Err(super::error::FlintError::runtime(super::error::FlintErrorCode::ExecutionFailed,
+            "linked redirection requires a durable host transaction journal"))
+    }
+
+    /// A redirected source rename is a distinct two-entry transaction.
+    /// Hosts without a durable journal must refuse before changing either
+    /// name; never fall back to two independent commits.
+    fn commit_redirected_rename(
+        &self, _request: super::io::BoundRedirectRenameRequest<'_>,
+    ) -> Result<(), super::error::FlintError> {
+        Err(super::error::FlintError::runtime(super::error::FlintErrorCode::ExecutionFailed,
+            "redirected rename requires a durable host transaction journal"))
     }
 
     /// Remove a non-recursive target through its verified file/parent handle.
@@ -222,6 +286,7 @@ pub trait FlintHost: Sync {
         stdin: Box<dyn Read + Send>,
         timeout: Option<Duration>,
         sink: Option<Arc<dyn FlintOutputSink>>,
+        _native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
     ) -> Result<HostSpawnOutput, String> {
         let _ = (program, expected_sha256, args, cwd, envs, stdin, timeout, sink);
         Err("host does not implement stable capability identity spawn".to_string())
@@ -399,6 +464,10 @@ pub struct StandaloneHost {
     /// Test hosts can provide an isolated effective PATH without mutating the
     /// process environment. `None` means use the standalone process PATH.
     path_entries: Option<Vec<PathBuf>>,
+    #[cfg(test)]
+    rename_store: Option<PathBuf>,
+    #[cfg(all(test, windows))]
+    native_store: Mutex<Option<tempfile::TempDir>>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -416,7 +485,16 @@ impl StandaloneHost {
         Self {
             requests: Mutex::new(Vec::new()),
             path_entries: Some(paths.into_iter().collect()),
+            #[cfg(test)]
+            rename_store: None,
+            #[cfg(all(test, windows))]
+            native_store: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rename_store(store: PathBuf) -> Self {
+        Self { rename_store: Some(store), ..Self::default() }
     }
 
     /// Capability requests emitted so far (embedder grant surface).
@@ -542,6 +620,40 @@ impl StandaloneHost {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl FlintHost for StandaloneHost {
+    #[cfg(all(test, windows))]
+    fn create_native_redirection(&self, request: super::io::BoundNativeCreateRequest<'_, '_>) -> Result<(), super::error::FlintError> {
+        let mut temporary = self.native_store.lock().unwrap_or_else(|p| p.into_inner());
+        let store = if let Some(store) = &self.rename_store { store.clone() } else {
+            if temporary.is_none() {
+                *temporary = Some(tempfile::tempdir().map_err(|e| super::error::FlintError::runtime(
+                    super::error::FlintErrorCode::ExecutionFailed, e.to_string()))?);
+            }
+            temporary.as_ref().unwrap().path().to_path_buf()
+        };
+        request.execute(&store, |_| Ok(super::io::NativeRedirectionGrant { scope: None, outside: false })).map(|_| ())
+    }
+
+    #[cfg(test)]
+    fn commit_linked_redirection(&self, request: super::io::BoundLinkedWriteRequest<'_>) -> Result<(), super::error::FlintError> {
+        let store = self.rename_store.as_ref().ok_or_else(|| super::error::FlintError::runtime(
+            super::error::FlintErrorCode::ExecutionFailed, "standalone test journal store not configured"))?;
+        request.execute(|targets, intent| {
+            let bytes = intent.materialize(&mut targets[0])?;
+            crate::tool_loop::commit_bound_linked_redirection(store, targets, bytes)
+                .map_err(|e| super::io::io_error("linked redirection", targets[0].logical_path(), std::io::Error::other(e.to_string())))
+        })
+    }
+
+    #[cfg(test)]
+    fn commit_redirected_rename(&self, request: super::io::BoundRedirectRenameRequest<'_>) -> Result<(), super::error::FlintError> {
+        let store = self.rename_store.as_ref().ok_or_else(|| super::error::FlintError::runtime(
+            super::error::FlintErrorCode::ExecutionFailed, "standalone test journal store not configured"))?;
+        request.execute(|source, destination, truncate| {
+            crate::tool_loop::commit_bound_redirected_rename(store, source, destination, truncate)
+                .map_err(|e| super::io::io_error("redirected rename", source.logical_path(), std::io::Error::other(e.to_string())))
+        })
+    }
+
     fn path_identity(&self, path: &Path) -> String {
         path_identity_standalone(path)
     }
@@ -578,8 +690,13 @@ impl FlintHost for StandaloneHost {
         stdin: Box<dyn Read + Send>,
         timeout: Option<Duration>,
         sink: Option<Arc<dyn FlintOutputSink>>,
+        native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
     ) -> Result<HostSpawnOutput, String> {
         verify_program_digest(&program, expected_sha256)?;
+        #[cfg(windows)]
+        native.run(|request| self.create_native_redirection(request))?;
+        #[cfg(not(windows))]
+        let _ = native;
         // The removed streaming default ignored the sink and delegated to the
         // batch spawn; calling the helper directly preserves that exactly.
         let _ = sink;
@@ -975,7 +1092,7 @@ mod c13_spawn_contract_tests {
     /// here rather than leave the bypass open.
     #[test]
     fn c13_flint_host_exposes_no_identity_less_spawn_api() {
-        let source = include_str!("host.rs");
+        let source = include_str!("host.rs").replace("\r\n", "\n");
         let trait_start = source
             .find("pub trait FlintHost")
             .expect("FlintHost trait must exist");
@@ -1045,6 +1162,7 @@ mod c13_spawn_contract_tests {
                 Box::new(std::io::empty()),
                 None,
                 None,
+                &mut crate::flint::io::NativeLaunchPreparation::default(),
             )
             .err()
             .expect("a host without verified spawn must refuse, not launch");

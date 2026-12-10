@@ -1,6 +1,6 @@
 [package]
 name = "code-dweller"
-version = "1.0.2"
+version = "1.0.3"
 description = "A Tauri App"
 authors = ["you"]
 license = "AGPL-3.0-only"
@@ -70,6 +70,7 @@ tokio = { version = "1", features = ["macros", "process", "rt", "rt-multi-thread
 tauri-plugin-store = "2.5.0"
 hmac = "0.12"
 sha2 = "0.10"
+ring = "0.17"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 # Artifact preview: percent-encode/decode the html path carried in the

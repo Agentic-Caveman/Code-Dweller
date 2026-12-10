@@ -730,6 +730,7 @@ pub fn classification_key(
 
 /// How far a piece of differential evidence is allowed to propagate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(code_dweller_internal_flint_oracle)]
 pub enum ProofScope {
     /// One fixture, one form. The default, and the only scope available
     /// without a generalization certificate.
@@ -744,6 +745,7 @@ pub enum ProofScope {
     Matrix,
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 impl ProofScope {
     pub fn label(self) -> &'static str {
         match self {
@@ -792,6 +794,7 @@ fn path_form(operand: &str) -> &'static str {
     "relative"
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 fn operand_forms(args: &[String], value_flags: &[&str]) -> String {
     let mut skip = false;
     let mut forms: Vec<&'static str> = Vec::new();
@@ -852,6 +855,7 @@ fn value_flags_for(tool: &str) -> &'static [&'static str] {
 /// its shape can.
 ///
 /// A broader class may be proven only by a [`Certificate`].
+#[cfg(code_dweller_internal_flint_oracle)]
 pub fn transfer_key(
     name: &str,
     validated: &ValidatedInvocation,
@@ -870,11 +874,12 @@ pub fn transfer_key(
             "pattern={:?}",
             first_operand(args, value_flags_for("grep")).unwrap_or("")
         ),
-        ("printf", _) => format!(
-            "format={:?}/argc={}",
-            args.first().map(String::as_str).unwrap_or(""),
-            args.len().saturating_sub(1)
-        ),
+        ("printf", _) => {
+            let format_args = super::builtins::printf_format_args(args);
+            format!("format={:?}/argc={}",
+                format_args.first().map(String::as_str).unwrap_or(""),
+                format_args.len().saturating_sub(1))
+        },
         ("find", ValidatedInvocation::Find(f)) => format!(
             "expr={:?}/depth={:?}/default-print={}/composed={}",
             f.expr,
@@ -973,6 +978,7 @@ pub struct StateAxis {
 /// any certificate declared it: `cd nope` diverging proves target existence is
 /// an axis of `cd` semantics, and no axis list written before that divergence
 /// gets to exclude it.
+#[cfg(code_dweller_internal_flint_oracle)]
 pub fn tool_state_axes(tool: &str) -> &'static [&'static str] {
     match tool {
         // Reads nothing but its own argv. Nothing at run time can change the
@@ -997,6 +1003,7 @@ pub fn tool_state_axes(tool: &str) -> &'static [&'static str] {
 
 /// How far a TRUE-NATIVE award is grounded with respect to runtime state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(code_dweller_internal_flint_oracle)]
 pub enum StateScope {
     /// The tool reads no runtime state; the static form settles it.
     Independent,
@@ -1008,6 +1015,7 @@ pub enum StateScope {
     Unknown,
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 impl StateScope {
     pub fn label(self) -> &'static str {
         match self {
@@ -1038,6 +1046,7 @@ pub fn corpus_can_establish(_axis: &str) -> bool {
 /// `certificate` is the certificate awarding transfer, if any. Exact-form
 /// evidence from a single fixture generalizes nothing: one fixture ran with one
 /// filesystem state, so for a state-dependent tool it settles that state only.
+#[cfg(code_dweller_internal_flint_oracle)]
 pub fn state_scope(tool: &str, certificate: Option<&Certificate>) -> StateScope {
     let axes = tool_state_axes(tool);
     if axes.is_empty() {
@@ -1127,6 +1136,7 @@ impl Evidence {
         }
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     pub fn scope(&self) -> ProofScope {
         match self {
             Self::Matrix { .. } => ProofScope::Matrix,
@@ -1144,6 +1154,7 @@ impl Evidence {
 /// divergence fails the test, so a certificate cannot outlive its evidence.
 pub struct Certificate {
     pub id: &'static str,
+    #[cfg(code_dweller_internal_flint_oracle)]
     pub parameters: &'static str,
     pub evidence: Evidence,
     /// Runtime-state axes this evidence covers or requires. An axis the tool
@@ -1153,6 +1164,7 @@ pub struct Certificate {
     pub applies: fn(&str, &ValidatedInvocation, &[String], bool) -> bool,
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 impl Certificate {
     pub fn scope(&self) -> ProofScope {
         self.evidence.scope()
@@ -1658,8 +1670,8 @@ fn wc_counts(name: &str, _v: &ValidatedInvocation, args: &[String], _p: bool) ->
 
 /// `sort` without numeric comparison.
 ///
-/// `-n` is excluded because the matrix refuted it: on non-numeric input Flint
-/// returns the lines unchanged where GNU sorts them (FLINT-SORT-002).
+/// `-n` remains excluded from this certificate: the historical defect
+/// FLINT-SORT-002 is repaired, but its witness alone cannot expand coverage.
 fn sort_comparators(name: &str, v: &ValidatedInvocation, args: &[String], _p: bool) -> bool {
     name == "sort"
         && matches!(v, ValidatedInvocation::Sort(s) if !s.numeric)
@@ -3375,6 +3387,7 @@ fn echo_arity(case: &str) -> usize {
 pub const CERTIFICATES: &[Certificate] = &[
     Certificate {
         id: "echo-literal-arguments",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "argument content and count",
         evidence: Evidence::Property {
             domain: "argument vectors of arity 0-6 over a safe alphabet, plus the empty \
@@ -3390,6 +3403,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "sed-line-range",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "range endpoints N and M, and the input shape they select against",
         evidence: Evidence::Property {
             domain: "generated (N, M) endpoint pairs against inputs of 1-8 lines, half \
@@ -3435,6 +3449,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "awk-line-range",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "NR-comparison shape and its endpoints, against the input they select from",
         evidence: Evidence::Property {
             domain: "generated (N, M) endpoint pairs against inputs of 1-8 lines, half                      without a trailing newline, plus empty input, ranges past the end,                      wholly-past ranges, reversed ranges, both operand orders, `NR==N`,                      open-ended `NR>N` and `NR<N`, explicit `{print}` and `{print $0}`                      actions, pipe and file input, and large endpoints against a                      12,000-line input",
@@ -3466,6 +3481,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "grep-context-window",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "before and after context counts, and the match layout they select against",
         evidence: Evidence::Property {
             domain: "generated (before, after) pairs from 0 to 7 swept independently against a \
@@ -3499,6 +3515,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "grep-path-filter",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "include patterns, and which candidates they select",
         evidence: Evidence::Property {
             domain: "generated include pattern sets over a fixed nested tree of four \
@@ -3532,6 +3549,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "grep-only-matching",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "match layout on a line, and the dialect the pattern is read in",
         evidence: Evidence::Property {
             domain: "generated lines assembled from the needle and filler so match count, \
@@ -3565,6 +3583,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "grep-binary-as-text",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "whether the input contains a NUL byte, and where relative to the match",
         evidence: Evidence::Property {
             domain: "generated inputs assembled from the needle, filler and a NUL cell so \
@@ -3601,6 +3620,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "sed-line-selection",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "the number of selection clauses, their endpoints, their order, and how they overlap",
         evidence: Evidence::Property {
             domain: "generated clause lists of two to four clauses whose endpoints, order \
@@ -3635,6 +3655,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "sed-substitution-chain",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "the delimiter, the flag set, and the number and order of the commands",
         evidence: Evidence::Property {
             domain: "generated chains of two to four `s` commands over five delimiters and \
@@ -3669,6 +3690,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "awk-record-selection",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "the shape of the pattern and of the print action: which values are compared, how they compose, and how the items are grouped",
         evidence: Evidence::Property {
             domain: "generated programs whose compared values, operators, boolean composition \
@@ -3704,6 +3726,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "awk-stateful-rules",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "the rule list -- its phases and how many record rules -- and whether its expressions assign, compute or concatenate",
         evidence: Evidence::Property {
             domain: "generated rule lists whose rule count, phases, guards, assignment \
@@ -3741,6 +3764,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "sed-regex-address",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "the addressing: how many clauses, which kinds of address they carry, whether they open ranges, and where the matches fall",
         evidence: Evidence::Property {
             domain: "generated address arrangements over inputs with zero, one and two \
@@ -3777,6 +3801,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "wc-multi-operand",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "the operand list: how many, how large, and which of them fail",
         evidence: Evidence::Property {
             domain: "generated operand lists of two to four files whose count, sizes and \
@@ -3813,6 +3838,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "find-expression",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "the boolean composition of tests -- alternation, negation, explicit \
                      AND, parenthesized groups, short-circuit order, print placement, prune \
                      traversal control -- over a fixed nested tree",
@@ -3846,6 +3872,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "find-time-window",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "the timestamp threshold and its accepted forms (date-only, date+time, \
                      date+seconds), and minute windows under -mmin, against files stamped \
                      to exact seconds around each boundary",
@@ -3878,6 +3905,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "cat-file-contents",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "file contents, operand count, operand state",
         evidence: Evidence::Property {
             domain: "generated files of 1-6 lines over a safe alphabet, half without a \
@@ -3916,48 +3944,25 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "cd-path-forms",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "path operand form: dot, dotdot, relative, nested, up-relative, spaced, trailing slash",
         evidence: Evidence::Matrix { cases: cd_cases },
         state_axes: &[StateAxis {
             name: "target-state",
-            // FLINT-CD-002 is repaired, so `target-exists` is no longer the
-            // condition this rests on: the matrix now covers a target that is
-            // missing, one that is a regular file, and one whose parent
-            // component is a regular file, and Flint matches the reference on
-            // all of them. Renaming the precondition rather than deleting it is
-            // the point -- what remains unproven is NARROWER than before, not
-            // absent.
-            //
-            // ACCESSIBILITY is now covered too: FLINT-CD-003 is repaired, an
-            // ACL-denied directory reports `Permission denied`, and the
-            // witness for it runs in
-            // `an_inaccessible_directory_is_refused_as_denied_not_as_missing`
-            // (Windows-gated, and it verifies the denial actually took effect
-            // before asserting anything).
-            //
-            // What remains is COMPONENT TYPING, and it is not merely
-            // unmeasured — it was measured and it DIVERGES. `cd afile/deeper`,
-            // where `afile` is a regular file:
-            //
-            //   reference   cd: afile/deeper: Not a directory
-            //   flint       cd: afile/deeper: No such file or directory
-            //
-            // Windows returns ERROR_PATH_NOT_FOUND for both that and a merely
-            // absent intermediate directory, so the typed failure cannot
-            // separate them, and separating them structurally would mean
-            // statting ancestors the executor never authorized. Registered as
-            // FLINT-CD-004 rather than papered over.
-            //
-            // So the axis stays a precondition, the corpus cannot establish it,
-            // and this certificate still awards nothing. Repairing three of
-            // four values does not make the fourth agree — and the certificate
-            // may not outlive a live defect inside its own domain.
+            // FLINT-CD-004's admitted Windows path-component witness is
+            // repaired: typed open errors distinguish regular-file ancestors
+            // from genuinely absent components without adding any Read grant.
+            // The separate state-applicability audit has not generalized this
+            // certificate across every runtime state, including ancestors
+            // whose metadata authority is unavailable. Keep the precondition;
+            // do not award historical credit from the controlled fixture.
             coverage: StateCoverage::Precondition { requires: "target-component-typing" },
         }],
         applies: cd_single_path,
     },
     Certificate {
         id: "wc-count-flags",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "each single count flag -l/-w/-c, and none, across both input modes",
         evidence: Evidence::Exhaustive { cases: wc_cases },
         state_axes: &[
@@ -3986,6 +3991,7 @@ pub const CERTIFICATES: &[Certificate] = &[
     },
     Certificate {
         id: "sort-comparators",
+        #[cfg(code_dweller_internal_flint_oracle)]
         parameters: "non-numeric comparator combinations across four input shapes and both input modes",
         evidence: Evidence::Matrix { cases: sort_cases },
         state_axes: &[
@@ -4073,9 +4079,8 @@ pub enum ShellScope {
 ///
 /// Empty means precisely this: **no statically detectable defective shell
 /// mechanism remains in `DEFECTIVE_MECHANISMS`.** It does NOT mean no shell
-/// transformation is known-bad. Known witness-only shell defects remain
-/// registered in [`DEMONSTRATED_DEFECTS`], including `FLINT-TAIL-002`, and
-/// still diverge from the reference. They are
+/// transformation is known-bad. Witness-only shell defects, when present, are
+/// registered in [`DEMONSTRATED_DEFECTS`]. They are
 /// not occurrence-weighted because the command-text corpus cannot statically
 /// identify the failing runtime condition/form with sufficient precision to say
 /// which observed invocations hit it. Absent from this list means unchargeable,
@@ -4091,10 +4096,9 @@ const DEFECTIVE_MECHANISMS: &[&str] = &[];
 /// Transformations Flint declines outright.
 ///
 /// A refusal is a different outcome from getting it wrong, and collapsing the
-/// two would turn honest behaviour into a defect. `${X%.c}` raises
-/// UnsupportedConstruct rather than producing a wrong answer.
+/// two would turn honest behaviour into a defect. Braced affix operators
+/// are implemented; their historical evidence still needs qualification.
 const REFUSED_MECHANISMS: &[&str] = &[
-    "braced-affix",
     // `$0`, `$$`, `$!`, `$-` — identity and job-control state Flint does not
     // model. Refused outright, which is a different outcome from getting them
     // wrong and must not be counted as one.
@@ -4106,6 +4110,7 @@ const REFUSED_MECHANISMS: &[&str] = &[
 pub struct ShellCertificate {
     pub id: &'static str,
     pub mechanism: &'static str,
+    #[cfg(code_dweller_internal_flint_oracle)]
     pub evidence: Evidence,
     pub state_axes: &'static [StateAxis],
 }
@@ -4116,6 +4121,7 @@ pub struct ShellCertificate {
 /// so the matrix is built around timing rather than around printing a number:
 /// a skipped `&&` branch, a taken `||` branch, both pipeline outcomes, the
 /// assignment hop, and an expansion that runs a command of its own.
+#[cfg(code_dweller_internal_flint_oracle)]
 fn status_parameter_cases() -> Vec<String> {
     [
         "echo \"$?\"",
@@ -4145,6 +4151,7 @@ fn status_parameter_cases() -> Vec<String> {
 }
 
 /// The positional family, which Flint answers from having no arguments at all.
+#[cfg(code_dweller_internal_flint_oracle)]
 fn positional_parameter_cases() -> Vec<String> {
     [
         "echo \"[$#]\"",
@@ -4159,6 +4166,7 @@ fn positional_parameter_cases() -> Vec<String> {
     .collect()
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 fn assignment_cases() -> Vec<String> {
     [
         "X=hello; echo \"$X\"",
@@ -4179,6 +4187,7 @@ fn assignment_cases() -> Vec<String> {
     .collect()
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 fn command_substitution_cases() -> Vec<String> {
     [
         "echo \"$(printf x)\"",
@@ -4197,6 +4206,7 @@ fn command_substitution_cases() -> Vec<String> {
     .collect()
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 fn braced_parameter_cases() -> Vec<String> {
     [
         "X=abcdef; echo \"${#X}\"",
@@ -4209,6 +4219,7 @@ fn braced_parameter_cases() -> Vec<String> {
     .collect()
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 fn arithmetic_cases() -> Vec<String> {
     [
         "echo $((1+2))",
@@ -4225,6 +4236,7 @@ fn arithmetic_cases() -> Vec<String> {
 
 /// Bracket expressions, including both negation spellings and the forms the
 /// reference leaves literal.
+#[cfg(code_dweller_internal_flint_oracle)]
 fn charclass_cases() -> Vec<String> {
     let setup = "touch a.rs b.rs c.rs && ";
     [
@@ -4243,6 +4255,7 @@ fn charclass_cases() -> Vec<String> {
     .collect()
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 fn glob_cases() -> Vec<String> {
     [
         "touch a.rs b.rs c.txt && echo *.rs",
@@ -4265,6 +4278,7 @@ pub const SHELL_CERTIFICATES: &[ShellCertificate] = &[
     ShellCertificate {
         id: "shell-special-parameter-status",
         mechanism: "special-parameter-status",
+        #[cfg(code_dweller_internal_flint_oracle)]
         evidence: Evidence::Matrix { cases: status_parameter_cases },
         // `$?` reads shell state Flint owns outright — the status of the last
         // completed pipeline. Nothing outside the command decides it, so there
@@ -4274,6 +4288,7 @@ pub const SHELL_CERTIFICATES: &[ShellCertificate] = &[
     ShellCertificate {
         id: "shell-special-parameter-positional",
         mechanism: "special-parameter-positional",
+        #[cfg(code_dweller_internal_flint_oracle)]
         evidence: Evidence::Matrix { cases: positional_parameter_cases },
         // Flint runs a command string with no positional arguments, the same
         // situation as `bash -c`. The values follow from that model.
@@ -4282,6 +4297,7 @@ pub const SHELL_CERTIFICATES: &[ShellCertificate] = &[
     ShellCertificate {
         id: "shell-assignment-derived",
         mechanism: "assignment-derived",
+        #[cfg(code_dweller_internal_flint_oracle)]
         evidence: Evidence::Matrix { cases: assignment_cases },
         // The value is set inside the command, so nothing outside it decides
         // the result.
@@ -4290,24 +4306,28 @@ pub const SHELL_CERTIFICATES: &[ShellCertificate] = &[
     ShellCertificate {
         id: "shell-command-substitution",
         mechanism: "command-substitution",
+        #[cfg(code_dweller_internal_flint_oracle)]
         evidence: Evidence::Matrix { cases: command_substitution_cases },
         state_axes: &[],
     },
     ShellCertificate {
         id: "shell-braced-parameter",
         mechanism: "braced-parameter",
+        #[cfg(code_dweller_internal_flint_oracle)]
         evidence: Evidence::Matrix { cases: braced_parameter_cases },
         state_axes: &[],
     },
     ShellCertificate {
         id: "shell-arithmetic",
         mechanism: "arithmetic",
+        #[cfg(code_dweller_internal_flint_oracle)]
         evidence: Evidence::Matrix { cases: arithmetic_cases },
         state_axes: &[],
     },
     ShellCertificate {
         id: "shell-glob-charclass",
         mechanism: "glob-charclass",
+        #[cfg(code_dweller_internal_flint_oracle)]
         evidence: Evidence::Matrix { cases: charclass_cases },
         // Same axis as every other glob form: which names a pattern expands to
         // is decided by the directory, which the corpus does not record.
@@ -4319,6 +4339,7 @@ pub const SHELL_CERTIFICATES: &[ShellCertificate] = &[
     ShellCertificate {
         id: "shell-glob-nested",
         mechanism: "glob-nested",
+        #[cfg(code_dweller_internal_flint_oracle)]
         evidence: Evidence::Matrix { cases: glob_cases },
         // Same axis as the simple form: which names a pattern expands to is
         // decided by the directory, which the corpus does not record. Granted
@@ -4333,6 +4354,7 @@ pub const SHELL_CERTIFICATES: &[ShellCertificate] = &[
     ShellCertificate {
         id: "shell-glob",
         mechanism: "glob-simple",
+        #[cfg(code_dweller_internal_flint_oracle)]
         evidence: Evidence::Matrix { cases: glob_cases },
         // Which names a pattern expands to is decided by the directory, which
         // the corpus does not record.
@@ -4423,6 +4445,7 @@ pub fn shell_scope_against(
 /// Every one of these was found by a certificate matrix, not by the fixture
 /// corpus: generating a parameter sweep reached input shapes and flag
 /// combinations no hand-written fixture had in 163 tries.
+#[cfg(code_dweller_internal_flint_oracle)]
 pub struct DemonstratedDefect {
     pub id: &'static str,
     /// A command that diverges from the reference, verified by a test.
@@ -4438,10 +4461,6 @@ pub struct DemonstratedDefect {
     /// Whether an observed invocation can be identified from argv alone.
     pub statically_detectable: bool,
     pub matches: fn(&str, &ValidatedInvocation, &[String]) -> bool,
-}
-
-fn never(_: &str, _: &ValidatedInvocation, _: &[String]) -> bool {
-    false
 }
 
 /// A place where Flint's output DELIBERATELY differs from the reference.
@@ -4535,93 +4554,14 @@ pub const DECLARED_DIVERGENCES: &[DeclaredDivergence] = &[
     },
 ];
 
-pub const DEMONSTRATED_DEFECTS: &[DemonstratedDefect] = &[
-    DemonstratedDefect {
-        id: "FLINT-CD-004",
-        witness: "printf x > afile && cd afile/deeper",
-        tool: "cd",
-        args: &["afile/deeper"],
-        dynamic_axis: "target-state",
-        flint: "cd: afile/deeper: No such file or directory",
-        reference: "cd: afile/deeper: Not a directory",
-        // POSIX separates ENOENT from ENOTDIR; Windows does not. Measured
-        // rather than assumed: `fs::metadata` returns raw OS error 3
-        // (ERROR_PATH_NOT_FOUND) BOTH for a path whose component is a regular
-        // file and for one whose intermediate directory is simply absent, and
-        // returns 2 only for a missing final component. Rust maps both 3s to
-        // `ErrorKind::NotFound`, so the typed failure that fixed
-        // FLINT-CD-003 cannot separate these two.
-        //
-        // Separating them means statting the ancestors, and the executor
-        // authorizes Read on the cd TARGET alone. Widening that to sharpen a
-        // diagnostic is the same concession as widening Cwd, so Flint gives
-        // the narrower always-true answer and this stands registered.
-        //
-        // Exit status, control flow and cwd retention all agree; only the
-        // reason differs. `cd afile/` is NOT affected — a trailing slash makes
-        // the OS answer NotADirectory (267) directly.
-        //
-        // Not statically detectable: whether a path component is a regular
-        // file is runtime state the command text does not carry.
-        statically_detectable: false,
-        matches: never,
-    },
-    DemonstratedDefect {
-        id: "FLINT-WC-003",
-        witness: "printf 'alpha beta\\ngamma\\n' > f && wc -lw < f",
-        tool: "wc",
-        args: &["-lw"],
-        dynamic_axis: "stdin-provenance",
-        flint: "      2       3   (width 7)",
-        reference: " 2  3            (width 2)",
-        // NOT the defect FLINT-WC-002 was. That one selected the wrong FIELDS;
-        // this one pads correctly-selected fields to the wrong WIDTH, and it
-        // predates the repair -- `wc < f` diverged before any of this pass.
-        //
-        // GNU sizes its columns by fstat-ing the input, so a redirect FROM A
-        // REGULAR FILE has a known size (width 2 here) while a pipe does not
-        // (width 7). Flint's builtins receive stdin as bytes with no
-        // provenance: `cat f | wc -lw` and `wc -lw < f` are indistinguishable
-        // by the time `wc` runs, so it uses GNU's unknown-size fallback for
-        // both. That is correct for the pipe and wrong for the redirect.
-        //
-        // Repairing it means threading stdin provenance from the executor's
-        // redirect path through dispatch into BuiltinContext -- a different
-        // layer from anything WC-002 touched.
-        //
-        // Not statically detectable and not charged: it needs BOTH a redirect
-        // from a regular file AND two or more selected counts. Every observed
-        // `wc … < file` invocation selects exactly one count, and a single
-        // count is never padded, so observed demand for this form is zero.
-        statically_detectable: false,
-        matches: never,
-    },
-    DemonstratedDefect {
-        id: "FLINT-TAIL-002",
-        witness: "printf 'a\\nb\\nc' > f && tail -n 1 f",
-        tool: "tail",
-        args: &["-n", "1", "f"],
-        dynamic_axis: "input-shape",
-        flint: "c\\n",
-        reference: "c",
-        statically_detectable: false,
-        matches: never,
-    },
-    DemonstratedDefect {
-        id: "FLINT-SORT-002",
-        witness: "printf 'b\\na\\nc\\na\\n' > f && sort -n f",
-        tool: "sort",
-        args: &["-n", "f"],
-        dynamic_axis: "input-shape",
-        flint: "b a c a (unchanged)",
-        reference: "a a b c",
-        statically_detectable: false,
-        matches: never,
-    },
-];
+// The Phase 1 repairs closed the historical witnesses. Their positive regressions
+// remain executable; certificate predicates are deliberately unchanged.
+#[cfg(code_dweller_internal_flint_oracle)]
+pub const DEMONSTRATED_DEFECTS: &[DemonstratedDefect] = &[];
 
 /// The demonstrated defect an observed invocation falls into, if the census can
 /// tell from argv alone.
+#[cfg(code_dweller_internal_flint_oracle)]
 pub fn demonstrated_defect_for(
     name: &str,
     validated: &ValidatedInvocation,

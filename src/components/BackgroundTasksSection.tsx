@@ -6,11 +6,14 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
+  Check,
   LoaderCircle,
   XCircle,
 } from "lucide-react";
 import { describeError } from "../lib/describeError";
 import { cn } from "../lib/cn";
+import { WrapToggleButton } from "./ui/WrapToggleButton";
 import { listenExecutionEvents } from "../ipc/executionStream";
 import {
   cancelBackgroundCommandJob,
@@ -97,6 +100,70 @@ export function takePendingBackgroundTaskOpen(surfaceSessionId: string): Backgro
 export function subscribePendingBackgroundTaskOpens(listener: () => void): () => void {
   pendingBackgroundTaskListeners.add(listener);
   return () => pendingBackgroundTaskListeners.delete(listener);
+}
+
+/** Legacy jobs without model metadata get a neutral executable-family label,
+ * never a guessed task purpose or a raw command in the heading. */
+function jobTitle(job: BackgroundCommandUiJob): string {
+  const title = job.activityTitle?.trim();
+  if (title) return title;
+  const executable = /^(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(job.command.trim());
+  const name = (executable?.[1] ?? executable?.[2] ?? executable?.[3] ?? "")
+    .split(/[\\/]/).pop()?.toLowerCase().replace(/\.exe$/, "");
+  if (name && /^(python(?:3(?:\.\d+)?)?|py)$/.test(name)) return "Python command";
+  const families: Record<string, string> = {
+    bun: "Bun", node: "Node.js", npm: "npm", pnpm: "pnpm", yarn: "Yarn",
+    cargo: "Cargo", git: "Git", powershell: "PowerShell", pwsh: "PowerShell",
+    cmd: "Command Prompt", bash: "Bash", sh: "Shell", wsl: "WSL",
+  };
+  return name && Object.prototype.hasOwnProperty.call(families, name) ? `${families[name]} command` : "Shell command";
+}
+
+function ExecutedCommand({ job }: { job: BackgroundCommandUiJob }) {
+  const [expanded, setExpanded] = useState(false);
+  const [wrap, setWrap] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (copyStatus === "idle") return;
+    const timer = globalThis.setTimeout(() => setCopyStatus("idle"), 1500);
+    return () => globalThis.clearTimeout(timer);
+  }, [copyStatus]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(job.command);
+      setCopyStatus("copied");
+    } catch {
+      setCopyStatus("failed");
+    }
+  };
+  return (
+    <div className="min-w-0 shrink-0 overflow-hidden rounded-control border border-[var(--glass-border)]">
+      <div className="flex min-w-0 items-center gap-2 px-3 py-2">
+        <button type="button" data-background-command-toggle={job.handle}
+          aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left text-label font-medium text-[var(--text-primary)]">
+          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          Executed command
+        </button>
+        {expanded && <>
+          <WrapToggleButton dataKey="background-command-wrap" wrap={wrap} onToggle={() => setWrap((value) => !value)} />
+          <button type="button" data-background-command-copy={job.handle} onClick={copy}
+            title={copyStatus === "failed" ? "Copy failed" : copyStatus === "copied" ? "Copied command" : "Copy command"}
+            aria-label={copyStatus === "copied" ? "Copied command" : "Copy command"}
+            className="shrink-0 rounded-control p-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+            {copyStatus === "copied" ? <Check size={14} /> : <Copy size={14} />}
+          </button>
+        </>}
+      </div>
+      {expanded && <div data-background-command-viewport={job.handle}
+        className="max-h-[min(40vh,480px)] min-w-0 overflow-auto border-t border-[var(--glass-border)] bg-[rgba(9,9,12,0.7)] p-3">
+        <pre data-background-command-text={job.handle}
+          className={cn("mono m-0 text-label leading-relaxed text-[var(--text-primary)]",
+            wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "w-max min-w-full whitespace-pre")}>{job.command}</pre>
+      </div>}
+      {expanded && copyStatus === "failed" && <div role="alert" className="px-3 py-1 text-label text-[var(--status-red)]">Could not copy command.</div>}
+    </div>
+  );
 }
 
 const STATUS_META: Record<BackgroundCommandStatus, { label: string; className: string; Icon: typeof Clock }> = {
@@ -223,7 +290,8 @@ function JobRow({
     >
       <div className="flex min-w-0 items-start gap-2">
         <div className="min-w-0 flex-1">
-          <div className="break-all font-mono text-body font-medium text-[var(--text-primary)]" title={job.command}>{job.command}</div>
+          <div data-background-job-title={job.handle} className="break-words text-body font-medium text-[var(--text-primary)]">{jobTitle(job)}</div>
+          {job.agentIntent?.trim() && <p data-background-job-description={job.handle} className="mt-1 break-words text-label text-[var(--text-secondary)]">{job.agentIntent}</p>}
           <div data-background-primary-meta={job.handle} className="mt-1 flex min-w-0 flex-wrap gap-x-2 gap-y-0.5 text-label text-[var(--text-muted)]">
             <span data-background-duration={job.durationMs}>{durationLabel(job.durationMs)}</span>
             {job.exitCode !== null && <span>exit {job.exitCode}</span>}
@@ -238,6 +306,7 @@ function JobRow({
         <span data-background-job-started-at={job.startedAt}>Started {timestampLabel(job.startedAt)}</span>
         {job.finishedAt && <span data-background-job-finished-at={job.finishedAt}>Finished {timestampLabel(job.finishedAt)}</span>}
       </div>
+      <ExecutedCommand job={job} />
       <div className="space-y-2">
         <button
           type="button"
@@ -294,7 +363,7 @@ function JobRow({
             type="button"
             data-background-cancel={job.handle}
             data-background-stop={job.handle}
-            aria-label={`Stop ${job.command}`}
+            aria-label={`Stop ${jobTitle(job)}`}
             disabled={cancelling || cancelRequested}
             onClick={() => onCancel(job)}
             className="rounded-control border border-[var(--glass-border)] px-2 py-1 text-label text-[var(--text-secondary)] transition hover:bg-[rgba(255,255,255,0.06)] disabled:opacity-60"
@@ -627,7 +696,7 @@ export function BackgroundTasksSection({
         selectedHandle === job.handle ? "border-[rgba(var(--mode-accent-rgb),0.42)] bg-[rgba(var(--mode-accent-rgb),0.09)]" : "border-transparent",
       )}>
       <div className="flex min-w-0 items-center gap-2">
-        <span className="min-w-0 flex-1 truncate font-mono text-label text-[var(--text-primary)]" title={job.command}>{job.command}</span>
+        <span className="min-w-0 flex-1 truncate text-label text-[var(--text-primary)]" title={jobTitle(job)}>{jobTitle(job)}</span>
         <span className={cn("shrink-0 text-micro", job.status === "failed" ? "text-[var(--status-red)]"
           : job.status === "completed" ? "text-[var(--status-green)]" : "text-[var(--text-muted)]")}>{STATUS_META[job.status].label}</span>
       </div>

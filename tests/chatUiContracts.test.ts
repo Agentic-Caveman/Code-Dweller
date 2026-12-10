@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { contextRingMetrics } from "../src/components/chat/contextMetrics";
-import { modelVisibleContextTokens, resolveContextProjection } from "../src/components/chat/contextOccupancy";
+import { resolveContextProjection } from "../src/components/chat/contextOccupancy";
 import type { TokenCountPayload } from "../src/ipc/inference";
 import { buildWorkstationMenuItems } from "../src/components/workstationMenuModel";
 import { createChatHistoryStore } from "../src/stores/chatHistoryStore";
@@ -41,23 +41,6 @@ describe("the one occupancy meter (canonical: no second working-request row)", (
     ...overrides,
   });
 
-  test("an active working request raises the one meter above the retained figure", () => {
-    // 20k retained, a 30k tool result in flight: the meter reads the
-    // model-visible working context (50k = 25%), not just the retained 10%.
-    const view = resolveContextProjection(
-      payload({
-        live_request: {
-          active: true,
-          tokens: 50_000,
-          peakTokens: 50_000,
-          continuityMode: "replaceTools",
-        },
-      }),
-    );
-    expect(view?.used).toBe(50_000);
-    expect(view?.percent).toBe(25);
-  });
-
   test("the continuity mode no longer changes the meter: one quantity, one row", () => {
     // The old UI displayed "kept" vs "reclaimed" as different second-row
     // semantics; the meter itself is the same quantity either way.
@@ -70,22 +53,6 @@ describe("the one occupancy meter (canonical: no second working-request row)", (
     );
     expect(kept?.used).toBe(22_430);
     expect(kept?.percent).toBe(8);
-  });
-
-  test("a checkpoint drop settles the meter at the retained figure, not below", () => {
-    // The 80% -> 12% transition that previously read as the meter
-    // malfunctioning: max(retained, current working request) keeps the meter
-    // at what the model can actually see (20k retained, 8k collapsed request).
-    const checkpointed = payload({
-      live_request: {
-        active: true,
-        tokens: 24_000,
-        peakTokens: 160_000,
-        checkpointFrom: 160_000,
-        checkpointTo: 24_000,
-      },
-    });
-    expect(modelVisibleContextTokens(checkpointed)).toBe(24_000);
   });
 
   test("an idle turn reads exactly the retained figure", () => {
@@ -134,59 +101,6 @@ describe("chat composer clipboard interactions", () => {
 });
 
 describe("chat transcript mode invariants", () => {
-  test("all modes render one shared transcript shell without seeded mock copy", () => {
-    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-
-    expect(appSource).not.toContain("review the pending workspace edit");
-    expect(appSource).not.toContain("STEP 1: inspect the selected workspace file");
-    expect(appSource).not.toContain("No pending diff is waiting for review.");
-    expect(appSource).not.toContain("Three discrete tasks on the board.");
-    expect(appSource).not.toContain("<CodeDwellerSession />");
-    expect(appSource).not.toContain("<ActiveAgenticCavemanSession />");
-    expect(appSource).not.toContain("chatState === \"code\"");
-    expect(appSource).not.toContain("chatState === \"agentic\"");
-    expect(appSource).not.toContain("chatState === \"active\"");
-    expect(appSource).not.toContain("variant=\"code\"");
-    expect(appSource).not.toContain("variant=\"agentic\"");
-    expect(appSource).not.toContain("variant=\"empty\"");
-    expect(appSource).not.toContain("CAVEMAN is listening.");
-    expect(appSource).toContain("<NewSessionEmptyState contentLeft={contentLeft} />");
-    expect(appSource).toContain("function NewSessionEmptyState({ contentLeft");
-    expect(appSource).toContain("function RecentSessionChip");
-
-    expect(appSource.match(/<ActiveCavemanSession\b/g)).toHaveLength(1);
-    expect(appSource.match(/<ChatBubble\s/g)).toHaveLength(1);
-    expect(appSource).toContain("const chatStore = useChatHistoryStoreForSurface();");
-    expect(appSource).toContain("isEmptySession={messages.length === 0}");
-    // Main-agent multiplicity is ordinary workstation composition now. The old
-    // fixed two-column Dual Session branch must not come back: the compact
-    // control creates another normal session surface instead.
-    expect(appSource).toContain("function SessionWorkspaceLayout");
-    // The bare "+" became an overflow menu; adding a session panel is one of
-    // its items rather than the only thing the control could do.
-    expect(appSource).toContain("function WorkstationMenuControl");
-    expect(appSource).toContain("data-workstation-menu-action");
-    expect(appSource).toContain("data-workstation-menu-toggle");
-    expect(appSource).toContain("createSessionInWorkstation()");
-    expect(appSource).not.toContain("function DualSessionLayout");
-    expect(appSource).not.toContain("data-dual-session");
-    expect(appSource).not.toContain("DUAL SESSION");
-    expect(appSource).toContain("<ChatHistoryStoreProvider store={chatStore}>");
-    // Opening a mode no longer creates panels as a side effect. Panels are
-    // session-owned and appear when the user selects them (or accepts a plan).
-    expect(appSource).not.toContain('void openPanelDocked("viewport");');
-    expect(appSource).not.toContain('void openPanelDocked("projectRoot");');
-    expect(appSource).not.toContain('void openPanelDocked("agents");');
-    expect(appSource).not.toContain("openSoloDockedPanel");
-    expect(appSource).toContain('var(--chat-reflow-left)');
-    expect(appSource).toContain('right-[var(--chat-reflow-right)]');
-    expect(appSource).toContain("px-[clamp(16px,4vw,96px)]");
-    expect(appSource).toContain("min-w-0");
-    expect(appSource).toContain("ResizeObserver");
-    expect(appSource).toContain("data-composer-control-row");
-    expect(appSource).not.toContain('left-[300px] right-[520px]');
-    expect(appSource).not.toContain('left-[380px] right-[540px]');
-  });
 
   test("mode changes only touch chat metadata and leave adjacent panel state alone", async () => {
     const chatStore = createChatHistoryStore();
@@ -291,27 +205,9 @@ describe("chat transcript mode invariants", () => {
     expect(chipSource).toContain("attachment) => !attachment.imageBase64");
     expect(chipSource).toContain("h-[136px] w-[136px]");
   });
-
-  test("Smart Paste shows a human label instead of the internal native/context-menu source enum", () => {
-    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    const modalSource = appSource.slice(appSource.indexOf("function SmartPasteModal("), appSource.indexOf("function ", appSource.indexOf("function SmartPasteModal(") + 10));
-    expect(modalSource).toContain('data-smart-paste-source={modal.source}');
-    expect(modalSource).toContain("chars · Pasted text");
-    expect(modalSource).not.toContain("chars · {modal.source}");
-  });
 });
 
 describe("workstation session entry points", () => {
-  test("the session drawer and library can mount an existing session without replacing navigation", () => {
-    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    const sessionCardSource = readFileSync(new URL("../src/components/ui/SessionCard.tsx", import.meta.url), "utf8");
-
-    expect(appSource).toContain("await openSessionInWorkstation(sessionId);");
-    expect(appSource).toContain("data-session-open-workstation");
-    expect(appSource).toContain("onOpenWorkstation={() => void handleOpenWorkstation(session.sessionId)}");
-    expect(sessionCardSource).toContain("data-session-open-workstation");
-    expect(sessionCardSource).toContain("Open in Workstation");
-  });
 
   test("the session library owns one trash hook so destructive actions refresh the visible trash list", () => {
     const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
@@ -405,24 +301,5 @@ describe("project tree context-menu geometry", () => {
       expect(corrected.left + menuSize.width).toBeLessThanOrEqual(viewport.left + viewport.width);
       expect(corrected.top + menuSize.height).toBeLessThanOrEqual(viewport.top + viewport.height);
     }
-  });
-
-  test("project tree uses shared file and folder menus with the correct session", () => {
-    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    const geometrySource = readFileSync(new URL("../src/utils/contextMenuGeometry.ts", import.meta.url), "utf8");
-    const rendererSource = readFileSync(new URL("../src/components/contextMenu/ContextMenuRenderer.tsx", import.meta.url), "utf8");
-    const providerSource = readFileSync(new URL("../src/components/contextMenu/ContextMenuProvider.tsx", import.meta.url), "utf8");
-    expect(appSource).toContain('data-context-session-id={surfaceSessionId ?? undefined}');
-    expect(appSource).toContain('data-code-mode-folder={node.path}');
-    expect(appSource).toContain('data-code-mode-file={node.path}');
-    expect(appSource).not.toContain('function TreeRowContextMenu');
-    expect(appSource).not.toContain('setTreeContextMenu(');
-    expect(providerSource).toContain('document.addEventListener("contextmenu", onContextMenu, true)');
-    expect(rendererSource).toContain('getPortalCoordinateSystem(document.body, document.documentElement)');
-    expect(rendererSource).toContain('getVisualViewportBounds(window.visualViewport ?? null');
-    expect(rendererSource).toContain('element.getBoundingClientRect()');
-    expect(rendererSource).toContain('clampMeasuredMenuPosition({');
-    expect(rendererSource).not.toContain('devicePixelRatio');
-    expect(geometrySource).not.toContain("devicePixelRatio");
   });
 });

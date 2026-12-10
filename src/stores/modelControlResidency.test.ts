@@ -2,6 +2,14 @@ import { beforeEach, describe, expect, mock, test } from "bun:test";
 
 const loadCalls: unknown[][] = [];
 const reloadCalls: unknown[][] = [];
+const cancelCalls: string[] = [];
+let deferredLoad: Promise<typeof residentStatus> | null = null;
+let evidence = { attempt: { id: "old-attempt", modelId: "model-a.gguf", status: "failed" } } as unknown as import("../ipc/placementOptimization").PlacementEvidence;
+const actualPlacement = await import("../ipc/placementOptimization");
+mock.module("../ipc/placementOptimization", () => ({
+  ...actualPlacement,
+  placementEvidence: async () => evidence,
+}));
 
 const actualSidecar = await import("../ipc/sidecar");
 const actualModelControl = await import("../ipc/modelControl");
@@ -60,12 +68,15 @@ const controlState = {
   timestamp: "now",
 } as never;
 
+let refreshedControlState = controlState;
+
 mock.module("../ipc/sidecar", () => ({
   ...actualSidecar,
   loadModel: async (...args: unknown[]) => {
     loadCalls.push(args);
-    return residentStatus;
+    return deferredLoad ?? residentStatus;
   },
+  cancelModelLoad: async (id: string) => { cancelCalls.push(id); return true; },
   reloadModel: async (...args: unknown[]) => {
     reloadCalls.push(args);
     return {
@@ -78,7 +89,7 @@ mock.module("../ipc/sidecar", () => ({
 
 mock.module("../ipc/modelControl", () => ({
   ...actualModelControl,
-  getModelControlState: async () => controlState,
+  getModelControlState: async () => refreshedControlState,
 }));
 
 const { useModelControlStore } = await import("./modelControlStore");
@@ -88,6 +99,9 @@ describe("local model residency actions", () => {
     profileReads.clear();
     loadCalls.length = 0;
     reloadCalls.length = 0;
+    cancelCalls.length = 0;
+    deferredLoad = null;
+    refreshedControlState = controlState;
     useModelControlStore.setState({
       state: controlState,
       selectedModelId: "model-a.gguf",
@@ -139,6 +153,77 @@ describe("local model residency actions", () => {
     // The refresh after load may pick the resident default if the fixture has
     // no models; the captured IPC call is already established.
     await result;
+  });
+
+  test("MCC calibration survives navigation and cancels the original dispatch without a duplicate load", async () => {
+    const store = useModelControlStore.getState();
+    const modelId = "model-a.gguf";
+    const profile = { ...actualModelControl.defaultModelProfile(), gpuLayersMode: "adaptive" as const };
+    useModelControlStore.setState({ profile, activeTab: "Local", mccLoadOperation: null, mccLoadEvidence: null });
+    evidence = { attempt: { id: "old-attempt", modelId, status: "failed" } } as typeof evidence;
+    let rejectLoad!: (reason: Error) => void;
+    deferredLoad = new Promise((_resolve, reject) => { rejectLoad = reject; });
+    const pending = store.loadMccModel(modelId, false);
+    try {
+      await Bun.sleep(0);
+      const operation = useModelControlStore.getState().mccLoadOperation!;
+      expect(operation.dispatched).toBe(true);
+      expect(useModelControlStore.getState().mccLoadEvidence).toBeNull();
+      expect(loadCalls[0]?.[3]).toBe(operation.id);
+      store.setActiveTab("Optimization");
+      evidence = { attempt: { id: "new-attempt", modelId, status: "calibrating" } } as typeof evidence;
+      await Bun.sleep(1100);
+      store.setActiveTab("Local");
+      const resumed = useModelControlStore.getState();
+      expect(resumed.mccLoadOperation).toBe(operation);
+      expect(resumed.mccLoadEvidence?.attempt?.id).toBe("new-attempt");
+      expect(resumed.mccLoadElapsedSeconds).toBeGreaterThanOrEqual(1);
+      expect(await resumed.loadMccModel(modelId, false)).toBe(false);
+      expect(loadCalls).toHaveLength(1);
+      await resumed.cancelMccLoad();
+      expect(cancelCalls).toEqual([operation.id]);
+      expect(operation.cancelled).toBe(true);
+      evidence = { attempt: { id: "new-attempt", modelId, status: "cancelled" } } as typeof evidence;
+      rejectLoad(new Error("Model load cancelled"));
+      expect(await pending).toBe(false);
+      expect(useModelControlStore.getState().mccLoadOperation).toBeNull();
+      expect(useModelControlStore.getState().mccLoadEvidence?.attempt?.status).toBe("cancelled");
+      expect(useModelControlStore.getState().mccPlacementRecovery).toBeNull();
+    } finally {
+      rejectLoad(new Error("Model load cancelled"));
+      await pending;
+      deferredLoad = null;
+    }
+  });
+
+  test("first placement failure escalates even without a quantified memory deficit", async () => {
+    const modelId = "model-a.gguf";
+    const profile = { ...actualModelControl.defaultModelProfile(), gpuLayersMode: "adaptive" as const, tensorSplit: null };
+    refreshedControlState = { ...controlState as object, models: [{ id: modelId, isMmproj: false }] } as never;
+    for (const status of ["calibration_failed", "no_feasible_placement"] as const) {
+      useModelControlStore.setState({ selectedModelId: modelId, profile, mccLoadOperation: null });
+      evidence = { attempt: { id: "old-attempt", modelId, status: "failed" } } as typeof evidence;
+      let rejectLoad!: (reason: Error) => void;
+      deferredLoad = new Promise((_resolve, reject) => { rejectLoad = reject; });
+      const pending = useModelControlStore.getState().loadMccModel(modelId, false);
+      try {
+        await Bun.sleep(0);
+        expect(useModelControlStore.getState().mccLoadOperation?.dispatched).toBe(true);
+        const detail = "Full-GPU feasibility is unresolved; insufficient capacity is not proven";
+        evidence = { attempt: { id: "new-attempt", modelId, status, detail }, nearMiss: null } as typeof evidence;
+        rejectLoad(new Error(detail));
+        expect(await pending).toBe(false);
+        const result = useModelControlStore.getState();
+        expect(result.mccLoadOperation).toBeNull();
+        expect(result.mccPlacementRecovery).toMatchObject({ modelId, profile, failureStatus: status, failureDetail: detail, nearMiss: null });
+        expect(result.profile).toMatchObject(profile);
+      } finally {
+        rejectLoad(new Error("Model load cancelled"));
+        await pending;
+        deferredLoad = null;
+      }
+    }
+    expect(loadCalls).toHaveLength(2);
   });
 
   test("Reload explicitly targets the resident server for the selected model", async () => {

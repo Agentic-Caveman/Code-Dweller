@@ -246,6 +246,7 @@ import { AgentRunSurface } from "./components/agents/AgentRunSurface";
 import { WorkspaceCard } from "./components/WorkspaceCard";
 import { DiffViewSelect } from "./components/DiffViewSelect";
 import { diffViewStats, isSessionDiffView } from "./lib/diffView";
+import { latestTurnReview } from "./lib/diffReview";
 import {
   BACKGROUND_TASK_OPEN_EVENT,
   BackgroundTasksSection,
@@ -410,7 +411,7 @@ import { planProjectionForSession, usePlanArtifactStore } from "./stores/planArt
 import { CodeModeStoreProvider, useCodeModeStoreForSurface, useOwnedCodeModeStore } from "./stores/codeModeContext";
 import { useWorkspaceCodeHydration } from "./hooks/useWorkspaceCodeHydration";
 import { sameWorkspacePath } from "./lib/workspacePathIdentity";
-import { adoptBlankCodeModeStore, codeModeStoreForSessionId, findCodeModeStore } from "./stores/codeModeStore";
+import { ensureWorkspaceSelectionOwner, codeModeStoreForSessionId, findCodeModeStore } from "./stores/codeModeStore";
 import type { WorkspaceGitBranches } from "./ipc/codeMode";
 import { openSessionStore, shouldRenderChatMessage } from "./stores/chatHistoryStore";
 import { positionChatTimelineNotices, visibleChatCommandNotice } from "./lib/chatTimelineOrdering";
@@ -1995,6 +1996,9 @@ function ParentWorkspacePane({
   const selectedGitDiff = surfaceCodeMode((state) => state.gitDiff);
   const selectedGitDiffError = surfaceCodeMode((state) => state.gitDiffError);
   const appliedDiffEntries = surfaceCodeMode((state) => state.appliedDiffs);
+  const reviewedChanges = surfaceCodeMode((state) => state.reviewTarget);
+  const diffMessages = chatStore((state) => state.messages);
+  const lastTurnReview = useMemo(() => latestTurnReview(diffMessages), [diffMessages]);
   const gitStatusError = surfaceCodeMode((state) => state.gitStatusError);
   const gitStatus = surfaceCodeMode((state) => state.gitStatus);
   const workspaceTreeBranch = surfaceCodeMode((state) => state.tree?.branch);
@@ -2198,7 +2202,7 @@ function ParentWorkspacePane({
     progressExpanded: disclosure.progressExpanded ?? false,
     expandedSections: disclosure.expandedSections,
     liveDiff: isSessionDiffView(diffView)
-      ? { state: "ready", value: diffViewStats(diffView, appliedDiffEntries, []) }
+      ? { state: "ready", value: diffViewStats(diffView, appliedDiffEntries, [], diffView === "review" ? reviewedChanges : lastTurnReview) }
       : selectedGitDiffError || gitStatusError
         ? { state: "unavailable", value: null }
         : diffView === "uncommitted" && gitStatus
@@ -4266,7 +4270,6 @@ function CodeFilesDrawer() {
   const interactionMode = surfaceChatStore((state) => state.interactionMode);
   const justChatting = surfaceChatStore((state) => state.workspaceSelection === "just_chatting");
   const surfaceSessionId = surfaceChatStore((state) => state.sessionId);
-  const ensureSession = surfaceChatStore((state) => state.ensureSession);
   const panelSessionId = surfaceChatStore(uiModelActionSessionId);
   // P9.1: takeover custody reroutes this surface's root into a run's private
   // checkout; the run's backend display name is the primary identity there.
@@ -4536,11 +4539,8 @@ function CodeFilesDrawer() {
   const selectProjectRoot = async () => {
     const picked = await pickWorkspaceRoot();
     if (!picked) return;
-    let ownerSessionId = surfaceChatStore.getState().sessionId;
-    if (!ownerSessionId) {
-      ownerSessionId = await ensureSession();
-      await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
-    }
+    const { store } = await ensureWorkspaceSelectionOwner(surfaceChatStore, surfaceCodeMode);
+    await store.getState().setWorkspaceRoot(picked);
   };
 
   const addWritableFolder = async () => {
@@ -6051,7 +6051,7 @@ function ActiveCavemanSession({
   return (
     <section
       data-chat-timeline
-      style={{ left: contentLeft, bottom: "var(--chat-goal-timeline-bottom, 164px)" }}
+      style={{ left: contentLeft, bottom: "var(--chat-composer-timeline-bottom, 164px)" }}
       className="absolute right-[var(--chat-reflow-right)] top-12 z-10 overflow-hidden"
     >
       <div
@@ -7343,37 +7343,33 @@ function ChatBubble({
     return () => observer.disconnect();
   }, []);
   const smartPasteAttachments = chatStore((state) => state.smartPasteAttachments);
-  // Unsent images sit above the composer, not over the transcript. Reserve
-  // their height alongside the goal strip, including changes from wrapping
-  // and animation. Without either, retain the historical timeline clearance.
+  // Reserve the entire persistent composer stack, including the growing editor,
+  // footer, goal strip and attachments. Transient popups remain overlays.
+  // Measuring the live control wrapper also handles wrapping and animation.
   useLayoutEffect(() => {
     const controls = composerControlRowRef.current;
     const surface = controls?.closest<HTMLElement>("[data-chat-surface]");
     if (!controls || !surface) return;
     const updateClearance = () => {
-      const goal = controls.querySelector<HTMLElement>("[data-session-goal-strip]");
       const attachments = controls.parentElement?.querySelector<HTMLElement>("[data-smart-paste-input-card-list]");
       const clearance = composerTimelineClearance(
         surface.getBoundingClientRect().bottom,
-        goal?.getBoundingClientRect().top ?? null,
+        controls.getBoundingClientRect().top,
         attachments?.getBoundingClientRect().top ?? null,
       );
-      if (clearance === null) {
-        surface.style.removeProperty("--chat-goal-timeline-bottom");
-        return;
-      }
-      surface.style.setProperty("--chat-goal-timeline-bottom", `${clearance}px`);
+      surface.style.setProperty("--chat-composer-timeline-bottom", `${clearance}px`);
     };
     updateClearance();
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateClearance) : null;
     observer?.observe(controls);
+    observer?.observe(surface);
     const attachments = controls.parentElement?.querySelector<HTMLElement>("[data-smart-paste-input-card-list]");
     if (attachments) observer?.observe(attachments);
     window.addEventListener("resize", updateClearance);
     return () => {
       observer?.disconnect();
       window.removeEventListener("resize", updateClearance);
-      surface.style.removeProperty("--chat-goal-timeline-bottom");
+      surface.style.removeProperty("--chat-composer-timeline-bottom");
     };
   }, [activeSessionGoal, smartPasteAttachments.length]);
   const dismissSmartPasteAttachment = chatStore((state) => state.dismissSmartPasteAttachment);
@@ -8420,11 +8416,7 @@ function ChatBubble({
       if (live.sessionId !== initial.sessionId || live.workspaceSelection !== "project" || live.workspaceRoot !== initial.workspaceRoot) {
         throw new Error("The active project changed while selecting the folder. Retry from the intended session.");
       }
-      let ownerSessionId = live.sessionId;
-      if (!ownerSessionId) {
-        ownerSessionId = await live.ensureSession();
-        await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
-      }
+      const { sessionId: ownerSessionId } = await ensureWorkspaceSelectionOwner(chatStore, surfaceCodeMode);
       const status = await sessionWorkspaceStatus(ownerSessionId);
       // A newly chosen project is pre-bind: status.projectRoot remains null
       // until its first execution assignment. Both folder APIs explicitly
@@ -9175,10 +9167,7 @@ function WorkspaceSetupControls({
   const workspaceSelection = chipChatStore((state) => state.workspaceSelection);
   const activeTakeoverRunId = chipChatStore((state) => state.activeTakeoverRunId);
   const ensureSession = chipChatStore((state) => state.ensureSession);
-  const panelSessionId = chipChatStore(uiModelActionSessionId);
   const pickWorkspaceRoot = surfaceCodeMode((state) => state.pickWorkspaceRoot);
-  const setWorkspaceRoot = surfaceCodeMode((state) => state.setWorkspaceRoot);
-  const selectJustChatting = surfaceCodeMode((state) => state.selectJustChatting);
   const [status, setStatus] = useState<SessionWorkspaceStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [modeOpen, setModeOpen] = useState(false);
@@ -9308,6 +9297,7 @@ function WorkspaceSetupControls({
   const authoritativeMain = mainWorkspaceControls && (!surfaceSessionId || status?.ownerKind === "main_session");
   const statusKnown = !surfaceSessionId || status !== null;
   const canPickRoot = authoritativeMain && statusKnown && !bound;
+  const canRestoreJustChatting = authoritativeMain && bound && status?.canRestoreJustChatting === true;
   const projectRoot = status ? status.projectRoot : root;
   const detectedLanguageTitle = projectRoot && projectLanguages && sameWorkspacePath(projectRoot, projectLanguages.root)
     ? ` Detected languages: ${projectLanguages.languages.map((language) => `${language} (${({ system: "system server", managed: "ready", setup_when_needed: "automatic setup when needed", unavailable: "unavailable" } as Record<string, string>)[projectLanguages.sources[language]] ?? "unknown"}${projectLanguages.sources[language] === "unavailable" && projectLanguages.details[language] ? `: ${projectLanguages.details[language]}` : ""})`).join(", ") || "none"}${projectLanguages.complete ? "." : " (partial scan)."}`
@@ -9318,16 +9308,6 @@ function WorkspaceSetupControls({
       ? workspacePrimaryLabel(projectRoot, null).label
       : workspaceAssignmentLabel(status, root);
 
-  const ensureProjectOwner = async (): Promise<string> => {
-    let ownerSessionId = chipChatStore.getState().sessionId ?? panelSessionId;
-    if (!ownerSessionId) {
-      ownerSessionId = await ensureSession();
-      await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
-    }
-    await refreshStatus(ownerSessionId);
-    return ownerSessionId;
-  };
-
   const openProjectRootForSelectedMode = async (ownerSessionId: string) => {
     // This is a presentation preference, not workspace authority. Plain
     // Caveman leaves the user in chat; the two working modes reveal the tree.
@@ -9337,7 +9317,7 @@ function WorkspaceSetupControls({
   };
 
   const handleRootClick = () => {
-    if (!canPickRoot) {
+    if (!canPickRoot && !canRestoreJustChatting) {
       setRootError(
         bound
           ? "This project is locked because work has already started. Start a new session to choose a different project."
@@ -9359,7 +9339,9 @@ function WorkspaceSetupControls({
       setProjectPickerOpen(false);
       const picked = await pickWorkspaceRoot();
       if (picked) {
-        const ownerSessionId = await ensureProjectOwner();
+        const { sessionId: ownerSessionId, store } = await ensureWorkspaceSelectionOwner(chipChatStore, surfaceCodeMode);
+        await store.getState().setWorkspaceRoot(picked);
+        await refreshStatus(ownerSessionId);
         await openProjectRootForSelectedMode(ownerSessionId);
       }
     } catch (error) {
@@ -9373,8 +9355,9 @@ function WorkspaceSetupControls({
     setActionError(null);
     setProjectPickerOpen(false);
     try {
-      await setWorkspaceRoot(workspaceRoot);
-      const ownerSessionId = await ensureProjectOwner();
+      const { sessionId: ownerSessionId, store } = await ensureWorkspaceSelectionOwner(chipChatStore, surfaceCodeMode);
+      await store.getState().setWorkspaceRoot(workspaceRoot);
+      await refreshStatus(ownerSessionId);
       await openProjectRootForSelectedMode(ownerSessionId);
     } catch (error) {
       setRootError(workspaceSetupErrorMessage(error));
@@ -9382,19 +9365,17 @@ function WorkspaceSetupControls({
   };
 
   const handleJustChatting = async () => {
-    if (!canPickRoot) return;
+    if (!canPickRoot && !canRestoreJustChatting) return;
     setRootError(null);
     setActionError(null);
     setProjectPickerOpen(false);
     try {
-      let ownerSessionId = chipChatStore.getState().sessionId ?? panelSessionId;
-      if (!ownerSessionId) {
-        ownerSessionId = await ensureSession();
-        await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId);
-      }
-      await selectJustChatting();
+      const { sessionId: ownerSessionId, store } = await ensureWorkspaceSelectionOwner(chipChatStore, surfaceCodeMode);
+      await store.getState().selectJustChatting();
+      invalidateSessionCatalog();
+      chipChatStore.setState((state) => ({ sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
       await refreshStatus(ownerSessionId);
-      await openProjectRootForSelectedMode(ownerSessionId);
+      if (!canRestoreJustChatting) await openProjectRootForSelectedMode(ownerSessionId);
     } catch (error) {
       setRootError(workspaceSetupErrorMessage(error));
     }
@@ -9536,7 +9517,9 @@ function WorkspaceSetupControls({
         data-workspace-placement={assignment?.placement ?? ""}
         aria-expanded={projectPickerOpen}
         title={
-          canPickRoot
+          canRestoreJustChatting
+            ? "Restore Just Chatting without changing the bound workspace."
+            : canPickRoot
             ? `Project: ${projectTitle}. Select a project.${detectedLanguageTitle}`
             : bound
               ? `Project: ${projectTitle}. Locked after work starts.${detectedLanguageTitle}`
@@ -9548,12 +9531,26 @@ function WorkspaceSetupControls({
         className={cn(
           "mono flex shrink-0 items-center gap-1 rounded-panel border border-transparent bg-transparent py-1 text-meta text-[var(--accent-gold)] transition hover:bg-[rgba(201,168,76,0.09)] hover:shadow-[0_0_14px_rgba(201,168,76,0.12)]",
           compact ? "h-7 w-7 justify-center px-1 [&>span]:hidden" : "px-1.5",
-          !canPickRoot && "cursor-default",
+          !canPickRoot && !canRestoreJustChatting && "cursor-default",
         )}
       >
         <Folder size={11} style={{ color: toneVar.gold }} />
         <span className="truncate" style={{ maxWidth: 160 }}>{label}</span>
       </button>
+      {projectPickerOpen && canRestoreJustChatting && (
+        <div className="absolute bottom-9 left-0 z-[95] w-[320px] rounded-overlay border border-[var(--glass-border)] bg-[rgba(16,16,18,0.97)] p-2 shadow-[0_18px_42px_rgba(0,0,0,0.5)]">
+          <p className="px-2 py-1.5 text-meta text-[var(--text-muted)]">This session is already working in the cave. Restore Just Chatting without changing its workspace or permissions.</p>
+          <button
+            type="button"
+            data-project-picker-restore-just-chatting="true"
+            onClick={() => void handleJustChatting()}
+            className="flex w-full items-center gap-2 rounded-control px-2 py-2 text-left text-body font-semibold text-[var(--text-primary)] hover:bg-[rgba(255,255,255,0.06)]"
+          >
+            <MessageCircle size={14} className="text-[var(--text-muted)]" />
+            Restore Just Chatting
+          </button>
+        </div>
+      )}
       {projectPickerOpen && canPickRoot && (
         <div
           data-project-picker="true"

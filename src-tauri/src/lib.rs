@@ -162,6 +162,8 @@ mod structured_output;
 mod subscription;
 mod tavily;
 #[cfg(test)]
+mod git_test_fixture;
+#[cfg(test)]
 mod test_discipline;
 mod unified_ledger;
 mod tool_call_pipeline;
@@ -413,6 +415,7 @@ pub fn run() {
         .invoke_handler({
             let base: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             commands::ping,
+            bootstrap::app_update_mode,
             extension_lifecycle::extensions_inspect_installed,
             extension_registry::extensions_plugin_skill_set_included,
             #[cfg(windows)]
@@ -737,6 +740,8 @@ pub fn run() {
             tracked_folders::tracked_folder_search,
             code_mode::read_additional_citation_file,
             code_mode::read_user_citation_file,
+            code_mode::open_user_citation,
+            code_mode::resolve_user_citation_path,
             code_mode::act_on_user_citation_file,
             code_mode::act_on_additional_citation_file,
             sessions::discard_empty_session,
@@ -992,6 +997,9 @@ pub fn run() {
             bootstrap::run_first_run_bootstrap(app.handle(), &paths).map_err(|error| {
                 std::io::Error::other(format!("first-run bootstrap: {error:?}"))
             })?;
+            // The installed runtime resolver reads CodeDwellerPaths from managed state.
+            // Register the resolved paths before the startup capability probe, not after it.
+            app.manage(paths.clone());
             runtime_lanes::initialize_runtime_lane(app.handle(), &paths).map_err(|error| {
                 std::io::Error::other(format!("initialize runtime lane: {error:?}"))
             })?;
@@ -1024,7 +1032,6 @@ pub fn run() {
             app.manage(secret_session_state);
             ui_lag_diagnostics::start_native_window_watchdog(app.handle(), &paths);
             project_lsp_runtime::start(app.handle(), &paths);
-            app.manage(paths);
             extension_registry::start(app.handle())
                 .map_err(|error| std::io::Error::other(format!("extension registry startup: {error:?}")))?;
             // Reconciliation runs off the setup thread so the window can draw,

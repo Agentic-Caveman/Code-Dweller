@@ -5692,6 +5692,17 @@ fn custody_workspace_for_run(paths: &CodeDwellerPaths, run_session_id: &str) -> 
     Ok(record.reference())
 }
 
+/// Project the picker root without turning operational authority into selection.
+fn project_session_root(state: &mut SessionWorkspaceState, assignment: &WorkspaceAssignment, effective: &WorkspaceRecord) {
+    state.workspace_root = if state.workspace_selection == Some(sessions::WorkspaceSelection::JustChatting) {
+        None
+    } else if assignment.custody.is_some() {
+        Some(effective_root_of(effective))
+    } else {
+        Some(effective_root_for_scope(effective, assignment.selected_relative_scope.as_deref()))
+    };
+}
+
 /// Keep the durable custody overlay in step with the custody marker. Called
 /// in the same session write as every marker change, and by reconciliation.
 /// Only the overlay moves; the base assignment underneath never does.
@@ -5727,11 +5738,7 @@ pub(crate) fn sync_custody_overlay(paths: &CodeDwellerPaths, state: &mut Session
             Some(custody) => validated_record(paths, &custody.workspace)?,
             None => base_record,
         };
-        state.workspace_root = Some(if assignment.custody.is_some() {
-            effective_root_of(&effective)
-        } else {
-            effective_root_for_scope(&effective, assignment.selected_relative_scope.as_deref())
-        });
+        project_session_root(state, &assignment, &effective);
         return Ok(false);
     }
     assignment.custody = desired;
@@ -5742,11 +5749,7 @@ pub(crate) fn sync_custody_overlay(paths: &CodeDwellerPaths, state: &mut Session
         Some(custody) => validated_record(paths, &custody.workspace)?,
         None => base_record,
     };
-    state.workspace_root = Some(if assignment.custody.is_some() {
-        effective_root_of(&effective)
-    } else {
-        effective_root_for_scope(&effective, assignment.selected_relative_scope.as_deref())
-    });
+    project_session_root(state, &assignment, &effective);
     state.workspace_assignment = Some(encode_record(&assignment)?);
     Ok(true)
 }
@@ -6480,6 +6483,22 @@ pub(crate) enum RootChangeOutcome {
     Unchanged,
 }
 
+/// Explicit recovery of the user-selected mode is safe only when the existing
+/// assignment already routes exactly into the app-owned cave. No rebind,
+/// policy change, project-root expansion, or custody transfer is permitted.
+pub(crate) fn can_restore_just_chatting(paths: &CodeDwellerPaths, state: &SessionWorkspaceState) -> WAResult<bool> {
+    if state.run.is_some() || state.active_takeover_run_id.is_some() {
+        return Ok(false);
+    }
+    let Some(assignment) = decode_assignment(state)? else { return Ok(false); };
+    if assignment.placement != WorkspacePlacement::MainDirect || assignment.custody.is_some() {
+        return Ok(false);
+    }
+    check_custody_consistency(state, &assignment)?;
+    let (resolved, _) = resolve_assignment(paths, state, &assignment)?;
+    Ok(root_key(&resolved.effective_root) == root_key(&paths.the_cave.to_string_lossy()))
+}
+
 /// Apply an explicit backend root command (picker selection/clear,
 /// organization move) to a session (plan §2.2). While the session is unbound
 /// the selection is ordinary pre-bind routing. Once its workspace epoch is
@@ -6570,7 +6589,9 @@ pub(crate) fn apply_root_change(
             RootChange::Select(root)
                 if root_key(&project_root) == root_key(root)
                     || root_key(&effective_root) == root_key(root) => {
-                state.workspace_root = Some(sessions::registered_project_root(paths, &project_root)?);
+                if state.workspace_selection != Some(sessions::WorkspaceSelection::JustChatting) {
+                    state.workspace_root = Some(sessions::registered_project_root(paths, &project_root)?);
+                }
                 Ok(RootChangeOutcome::Unchanged)
             }
             RootChange::Select(_) => Err(WorkspaceAssignmentError::WorkspaceAlreadyBound {
@@ -6603,7 +6624,8 @@ pub(crate) fn apply_root_change(
             // Activation re-sending the authoritative root re-projects it
             // over a drifted persisted root so the next activation re-sends
             // it too; the binding itself never moves.
-            if normalized_root(&state.workspace_root).as_deref().map(root_key) != Some(root_key(&effective_root)) {
+            if state.workspace_selection != Some(sessions::WorkspaceSelection::JustChatting)
+                && normalized_root(&state.workspace_root).as_deref().map(root_key) != Some(root_key(&effective_root)) {
                 state.workspace_root = Some(sessions::registered_project_root(paths, &effective_root)?);
             }
             Ok(RootChangeOutcome::Unchanged)
@@ -7715,6 +7737,8 @@ pub struct SessionWorkspaceStatus {
     /// R/M/W checkout. During takeover this remains R while assignment routes
     /// execution into the custody workspace.
     pub project_root: Option<String>,
+    /// A bound cave assignment can explicitly restore the picker mode without re-binding.
+    pub can_restore_just_chatting: bool,
     pub assignment: Option<ResolvedWorkspace>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_workspace: Option<MainWorkspaceProjection>,
@@ -7861,6 +7885,7 @@ pub(crate) fn workspace_status_for_session(
         resolution: "not_applicable".to_string(),
         reason: None,
         project_root: None,
+        can_restore_just_chatting: false,
         assignment: None,
         main_workspace: None,
     };
@@ -7899,12 +7924,17 @@ pub(crate) fn workspace_status_for_session(
     // temporarily/finally unroutable (takeover, conflict, finalization,
     // retirement). Derive R from the durable base assignment before asking the
     // execution resolver whether the effective workspace is currently usable.
-    if let Ok(Some(assignment)) = decode_assignment(&state) {
-        status.project_root = project_root_for_workspace(paths, &assignment.workspace).ok();
+    if state.workspace_selection != Some(sessions::WorkspaceSelection::JustChatting) {
+        if let Ok(Some(assignment)) = decode_assignment(&state) {
+            status.project_root = project_root_for_workspace(paths, &assignment.workspace).ok();
+        }
     }
     match resolve_state(paths, &state, None) {
         Ok(EffectiveWorkspace::Assigned(resolved)) => {
             status.resolution = "assigned".to_string();
+            status.can_restore_just_chatting = state.workspace_selection == Some(sessions::WorkspaceSelection::Project)
+                && status.policy.as_ref().is_some_and(|policy| policy.bound)
+                && can_restore_just_chatting(paths, &state).unwrap_or(false);
             status.assignment = Some(resolved);
         }
         Ok(EffectiveWorkspace::Unassigned(reason)) => {
@@ -8009,9 +8039,10 @@ mod tests {
         let repo = temp.path().join(name);
         fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "--initial-branch=main"]);
-        git(&repo, &["config", "user.email", "test@example.com"]);
-        git(&repo, &["config", "user.name", "Code Dweller Test"]);
-        git(&repo, &["config", "commit.gpgsign", "false"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "test@example.com"), ("user.name", "Code Dweller Test"), ("commit.gpgsign", "false")],
+            |key, value| { git(&repo, &["config", key, value]); },
+        );
         fs::write(repo.join("base.txt"), "base\n").unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "initial"]);
@@ -11256,6 +11287,83 @@ mod tests {
             root_key(&paths.the_cave.to_string_lossy()),
             "Just Chatting operates in Code Dweller's the_cave workspace"
         );
+    }
+
+    #[test]
+    fn just_chatting_reconciliation_and_root_reprojection_preserve_mode_and_authority() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        fs::create_dir_all(&paths.source_root).unwrap();
+        paths.ensure_directories().unwrap();
+        let session = "sess-just-chatting-reconcile";
+        main_session(&paths, session, None);
+        sessions::select_session_just_chatting(&paths, session).unwrap();
+        bind_session_for_project_operation(&paths, session, Some(&text(&paths.the_cave)), ProjectOperation::MainTurn).unwrap();
+        let original = assignment(&paths, session);
+        let frozen_policy = policy(&paths, session);
+        // Reopening a chat and starting another turn both reconcile the existing binding.
+        for _ in 0..3 {
+            reconcile_persisted(&paths, session).unwrap();
+            bind_session_for_project_operation(&paths, session, Some(&text(&paths.the_cave)), ProjectOperation::MainTurn).unwrap();
+            sessions::apply_session_root_command(&paths, session, Some(&text(&paths.the_cave))).unwrap();
+            let persisted = state(&paths, session);
+            assert_eq!(persisted.workspace_selection, Some(sessions::WorkspaceSelection::JustChatting));
+            assert!(persisted.workspace_root.is_none());
+            assert!(persisted.project_id.is_none());
+            assert!(workspace_status_for_session(&paths, session).unwrap().project_root.is_none());
+        }
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let stale: sessions::SessionSaveInput = serde_json::from_value(json!({
+            "sessionId": session, "messages": [], "workspaceRoot": text(&paths.the_cave),
+            "workspaceSelection": "project"
+        })).unwrap();
+        sessions::commit_session_save(&paths, &vault, stale).unwrap();
+        let persisted = state(&paths, session);
+        assert_eq!(persisted.workspace_selection, Some(sessions::WorkspaceSelection::JustChatting));
+        assert!(persisted.workspace_root.is_none() && persisted.project_id.is_none());
+        assert_eq!(assignment(&paths, session), original);
+        assert_eq!(policy(&paths, session), frozen_policy);
+        assert_eq!(root_key(&resolved(&paths, session).effective_root), root_key(&text(&paths.the_cave)));
+        assert!(sessions::apply_session_root_command(&paths, session, Some(&text(&paths.source_root))).is_err());
+    }
+
+    #[test]
+    fn explicit_just_chatting_recovery_repairs_only_the_existing_cave_binding() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_for(&temp);
+        fs::create_dir_all(&paths.source_root).unwrap();
+        paths.ensure_directories().unwrap();
+        let session = "sess-corrupted-chat";
+        main_session(&paths, session, None);
+        sessions::select_session_just_chatting(&paths, session).unwrap();
+        bind_session_for_project_operation(&paths, session, Some(&text(&paths.the_cave)), ProjectOperation::MainTurn).unwrap();
+        let original = assignment(&paths, session);
+        let frozen_policy = policy(&paths, session);
+        edit_session_json(&paths, session, |data| {
+            data.insert("workspaceSelection".to_string(), json!("project"));
+            data.insert("workspaceRoot".to_string(), json!(text(&paths.the_cave)));
+            data.insert("projectId".to_string(), json!("spurious-project"));
+        });
+        // A normal explicitly selected cave project must not be reclassified
+        // without an explicit request.
+        reconcile_persisted(&paths, session).unwrap();
+        assert_eq!(sessions::session_workspace_selection(&paths, session).unwrap(), sessions::WorkspaceSelection::Project);
+        assert!(workspace_status_for_session(&paths, session).unwrap().can_restore_just_chatting);
+        sessions::select_session_just_chatting(&paths, session).unwrap();
+        let restored = state(&paths, session);
+        assert_eq!(restored.workspace_selection, Some(sessions::WorkspaceSelection::JustChatting));
+        assert!(restored.workspace_root.is_none() && restored.project_id.is_none());
+        assert!(!workspace_status_for_session(&paths, session).unwrap().can_restore_just_chatting);
+        assert_eq!(assignment(&paths, session), original);
+        assert_eq!(policy(&paths, session), frozen_policy);
+        assert_eq!(root_key(&resolved(&paths, session).effective_root), root_key(&text(&paths.the_cave)));
+        let other = plain_dir(&temp, "unrelated-project");
+        let ordinary = "sess-ordinary-project";
+        main_session(&paths, ordinary, Some(&other));
+        bind_session_for_project_operation(&paths, ordinary, Some(&text(&other)), ProjectOperation::MainTurn).unwrap();
+        assert!(!workspace_status_for_session(&paths, ordinary).unwrap().can_restore_just_chatting);
+        assert!(sessions::select_session_just_chatting(&paths, ordinary).is_err());
+        assert_eq!(root_key(&resolved(&paths, ordinary).effective_root), root_key(&text(&other)));
     }
 
     // -- 15. absent legacy fields never become OFF/OFF --------------------------

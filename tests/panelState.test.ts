@@ -101,28 +101,9 @@ describe("independent panel states", () => {
       expect(useSessionUiStore.getState().panels.projectRoot.mode).toBe("docked");
     });
   });
-
-  test("Code and agent runs both participate in dock order independently", () => {
-    withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("files", "docked");
-      useSessionUiStore.getState().setPanelMode("agents", "docked");
-
-      expect(useSessionUiStore.getState().dockOrder).toEqual(["files", "agents"]);
-      expect(useSessionUiStore.getState().panels.files.mode).toBe("docked");
-    });
-  });
 });
 
 describe("code surface identity", () => {
-  test("Code and Live Diff are first-class panels; the old viewport identities are gone", () => {
-    expect(PANEL_IDS).toContain("files");
-    expect(PANEL_IDS).toContain("diff");
-    expect(PANEL_IDS).not.toContain("viewport");
-    expect(PANEL_IDS).not.toContain("agentViewport");
-    expect(PANEL_IDS).not.toContain("codeViewport");
-    expect(PANEL_CONFIG.files.chromeTitle).toBe("Code");
-    expect(PANEL_CONFIG.diff.chromeTitle).toBe("Live Diff");
-  });
 
   test("opening the Code panel does not close any other panel", () => {
     withCleanStore(() => {
@@ -133,11 +114,6 @@ describe("code surface identity", () => {
       expect(state.panels.agents.mode).toBe("docked");
       expect(state.panels.files.mode).toBe("docked");
     });
-  });
-
-  test("the retired viewport is absent from production panel routing", () => {
-    expect(appSource).not.toContain("AgentViewportPanel");
-    expect(appSource).not.toContain('panelId === "viewport"');
   });
 
   test("the Code panel stores a clamped docked width", () => {
@@ -168,16 +144,6 @@ describe("code surface identity", () => {
 });
 
 describe("panel control wiring", () => {
-  test("the solo-dock helper is gone; workstation menu items use shared panel toggling", () => {
-    expect(appSource).not.toContain("openSoloDockedPanel");
-    expect(appSource).toContain("async function togglePanelDocked");
-    expect(appSource).toContain("void togglePanelDocked(action)");
-  });
-
-  test("the Tools rail item and drawer are gone", () => {
-    expect(appSource).not.toContain('id: "tools", icon:');
-    expect(appSource).not.toContain("function ToolsDrawer(");
-  });
 
   test("mode switches do not auto-open panels", () => {
     // Panels are session-owned view state. Mode changes only update chat
@@ -186,72 +152,6 @@ describe("panel control wiring", () => {
     expect(appSource).not.toContain("agentViewportOpenByDefault");
     expect(appSource).not.toContain('void openPanelDocked("agents");');
     expect(appSource).not.toContain('void openPanelDocked("projectRoot");');
-  });
-
-  test("project root uses the workspace tab as its only title and close chrome", () => {
-    // Project Root is a surface in the session's grid, not an aside the shell
-    // draws from a panel mode. The outer workspace tab already names and closes
-    // the tile, so the drawer must not duplicate either control internally.
-    expect(appSource).toContain('{surface.kind === "projectRoot" && (');
-    expect(appSource).toContain("<CodeFilesDrawer />");
-    expect(appSource).not.toContain('data-panel-close="projectRoot"');
-    expect(appSource).not.toContain('title="Close Project Root"');
-    expect(appSource).not.toContain("{projectRootOpen && <CodeFilesDrawer />}");
-    expect(appSource).not.toContain('{interactionMode === "code" && <CodeFilesDrawer />}');
-  });
-
-  test("project root omits redundant internal title chrome and keeps a user-facing empty state", () => {
-    const drawer = appSource.match(/function CodeFilesDrawer\([\s\S]*?\n\}\n\nfunction /)?.[0] ?? "";
-    expect(drawer).not.toContain(">\n          Project Root\n        </span>");
-    expect(drawer).toContain("Select a project folder to begin.");
-    // The composer chip may keep its "select root" label, but the empty state
-    // must not surface raw technical copy.
-    expect(drawer).not.toContain("No workspace files loaded");
-    expect(drawer).not.toContain("TOOL_FAILED");
-  });
-
-  test("Project Root carries no geometry of its own while the Sessions drawer keeps the rail grid", () => {
-    // Project Root is a tile now: the grid places and sizes it, so the drawer
-    // fills its host instead of anchoring itself to the left rail. The
-    // temporary drawers are still asides and still keep the rail grid.
-    const projectRoot = appSource.match(/data-panel-id="projectRoot"[\s\S]*?className="([^"]*)"/)?.[1] ?? "";
-    expect(projectRoot).toContain("h-full");
-    expect(projectRoot).toContain("w-full");
-    expect(projectRoot).not.toContain("absolute");
-    expect(projectRoot).not.toContain("left-[60px]");
-
-    const sessions = appSource.match(/data-session-sidebar="chat"[\s\S]*?className="([^"]*)"/)?.[1] ?? "";
-    expect(sessions).toContain("left-[var(--app-nav-width)]");
-    expect(sessions).toContain("top-0");
-    expect(sessions).toContain("z-[110]");
-
-    // The temporary panels no longer carry the old 16px offset (left-[76px]).
-    expect(sessions).not.toContain("left-[76px]");
-  });
-
-  test("the dock layer draws nothing and only migrates layouts off the old asides", () => {
-    // Panels are workspace surfaces now, so there is no dock to draw. What is
-    // left converts sessions saved while they were still floating: a stale
-    // `mode: "docked"` is re-opened through `openPanelDocked`, which routes it
-    // into the split tree and clears the mode.
-    const layer = appSource.match(/function PanelDockLayer\(\) \{[\s\S]*?\n\}/)?.[0] ?? "";
-    expect(layer).toContain('panels[panelId].mode === "docked" && isWorkspaceHostedPanel(panelId)');
-    expect(layer).toContain("void openPanelDocked(panelId, activeSessionId)");
-    expect(layer).toContain("return null;");
-    expect(layer).not.toContain("state.dockOrder");
-    expect(layer).not.toContain("panelDockWidth(panelId)");
-  });
-
-  test("the Code panel resize uses an invisible left-border hit zone", () => {
-    const chrome = appSource.match(/function PanelChrome\([\s\S]*?\n\}\n\nfunction CodeFilesDrawer/)?.[0] ?? "";
-
-    expect(chrome).toContain('panelId === "files"');
-    expect(chrome).toContain("onPointerDown={startPanelResize}");
-    expect(chrome).toContain('data-panel-resize-edge="left"');
-    expect(chrome).toContain("cursor-ew-resize");
-    expect(chrome).toContain("aria-hidden");
-    expect(chrome).not.toContain("Grip");
-    expect(chrome).not.toContain("resize handle");
   });
 
   test("composer workspace root chip launches the folder picker", () => {

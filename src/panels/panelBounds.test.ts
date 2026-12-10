@@ -16,7 +16,6 @@ describe("detached window DPI and restoration bounds", () => {
     const old = physicalBoundsToLogical({ x: 1800, y: 240, width: 3600, height: 1400 }, 2);
     const fitted = fitPanelBoundsToWorkArea(old, { x: 0, y: 0, width: 1920, height: 1040 }, { width: 360, height: 240 });
     expect(fitted).toEqual({ x: 120, y: 120, width: 1800, height: 700 });
-    expect(fitted.x + fitted.width).toBeLessThanOrEqual(1920);
   });
 
   test("preserves a normally sized browser without moving or resizing it", () => {

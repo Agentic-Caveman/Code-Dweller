@@ -38,6 +38,8 @@ struct RetainedComparisonReceipt {
     actual_split: RetainedActualSplit,
     host_model_bytes: u64,
     host_allocation: u64,
+    file_backed_lookup_bytes: Option<u64>,
+    file_backed_model_bytes: Option<u64>,
     // Recollected from the live context after the final synchronized decode;
     // name/PCI must come from the backend, not the request or the screen.
     allocation: Vec<RetainedAllocation>,
@@ -197,13 +199,26 @@ fn retained_comparison_rate(
     if expected.len() != n + 1 || expected.get("Host") != Some(&receipt.host_model_bytes) {
         return Err("Retained comparison host model buffer mismatch".into());
     }
+    let metadata_lookup=metadata.iter().find(|r|r.name=="Host").and_then(|r|r.file_backed_lookup_bytes);
+    if receipt.file_backed_lookup_bytes!=screen.file_backed_lookup_bytes || receipt.file_backed_lookup_bytes!=metadata_lookup
+        || (arg("--lazy-mode")==Some("hybrid") && !metadata_lookup.is_some_and(|b|b>0))
+        || (matches!(arg("--lazy-mode"),Some("ram"|"off")) && metadata_lookup.is_some_and(|b|b!=0)) {
+        return Err("Retained comparison file-backed lookup allocation mismatch".into());
+    }
+    let metadata_mapped=metadata.iter().find(|r|r.name=="Host").and_then(|r|r.file_backed_model_bytes);
+    if receipt.file_backed_model_bytes!=screen.file_backed_model_bytes || receipt.file_backed_model_bytes!=metadata_mapped
+        || (candidate.mmap=="none" && metadata_mapped.is_some_and(|b|b!=0)) {
+        return Err("Retained comparison ordinary mapped model bytes mismatch".into());
+    }
+    let resident_model=receipt.host_model_bytes.checked_sub(metadata_mapped.unwrap_or(0))
+        .ok_or("Mapped model bytes exceed total host model bytes")?;
     let projector=arg("--mmproj").is_some();
     let projector_host=receipt.projector_host_bytes.unwrap_or(0);
     let screened_host=screen.host_allocation.ok_or("Missing screen host allocation proof")?;
     // Both receipts already include their live projector bytes. Do not count twice.
     let host_required=receipt.host_allocation.max(screened_host);
-    if receipt.host_allocation.checked_sub(projector_host).is_none_or(|n|n<receipt.host_model_bytes)
-        || screened_host.checked_sub(screen.projector_host_bytes.unwrap_or(0)).is_none_or(|n|n<receipt.host_model_bytes)
+    if receipt.host_allocation.checked_sub(projector_host).is_none_or(|n|n<resident_model)
+        || screened_host.checked_sub(screen.projector_host_bytes.unwrap_or(0)).is_none_or(|n|n<resident_model)
         || (projector && (receipt.allocation.iter().any(|a|a.projector_bytes.is_none())
             || screened.iter().any(|a|a.projector_bytes.is_none())
             || (projector_host==0 && receipt.allocation.iter().all(|a|a.projector_bytes==Some(0)))
@@ -276,6 +291,7 @@ fn retained_comparison_rate(
         memory,
         pipeline_parallelism: Some(receipt.pipeline),
         host_model_mib: Some(mib(receipt.host_model_bytes)),
+        file_backed_model_bytes: receipt.file_backed_model_bytes,
         gpu_model_mib,
         allocation_pci,
         allocated_gpu_mib_lower_bound,
@@ -338,7 +354,7 @@ mod interactive_receipt_tests {
                             "workload":[1024,1024]}}
                 })).unwrap(),
                 metadata: [("Host",150),("CUDA1",300),("CUDA0",400)].into_iter().map(|(name,model)| {
-                    ContextMemoryRow {name:name.into(),model,context:0,compute:0}
+                    ContextMemoryRow {name:name.into(),model,context:0,compute:0,file_backed_lookup_bytes:None,file_backed_model_bytes:None}
                 }).collect(),
                 free: vec![2000,2000],
                 host: Some(300),
@@ -371,6 +387,48 @@ mod interactive_receipt_tests {
         assert_eq!(rate.memory[0].min_free_bytes, 1300);
         assert_eq!(rate.allocated_gpu_mib_lower_bound[0], 500. / 1_048_576.);
         assert_eq!(rate.host_required_bytes, Some(250));
+    }
+
+    #[test]
+    fn mapped_ordinary_model_does_not_consume_physical_host_budget() {
+        let mut f=Fixture::new();
+        let mapped=51_219_961_720u64;
+        f.metadata.iter_mut().find(|r|r.name=="Host").unwrap().model=mapped+150;
+        f.metadata.iter_mut().find(|r|r.name=="Host").unwrap().file_backed_model_bytes=Some(mapped);
+        f.screen.file_backed_model_bytes=Some(mapped);
+        f.receipt["hostModelBytes"]=json!(mapped+150);
+        f.receipt["fileBackedModelBytes"]=json!(mapped);
+        let rate=f.rate().unwrap();
+        assert_eq!(rate.file_backed_model_bytes,Some(mapped));
+        assert_eq!(rate.host_required_bytes,Some(250));
+        f.host=Some(249);assert!(f.rate().is_err());
+        f.host=Some(300);
+        f.receipt["hostAllocation"]=json!(149);assert!(f.rate().is_err());
+        f.receipt["hostAllocation"]=json!(250);
+        f.screen.file_backed_model_bytes=None;assert!(f.rate().is_err());
+        f.screen.file_backed_model_bytes=Some(mapped);
+        f.receipt["fileBackedModelBytes"]=json!(mapped+151);assert!(f.rate().is_err());
+        f.receipt["fileBackedModelBytes"]=json!(mapped);
+        f.metadata.iter_mut().find(|r|r.name=="Host").unwrap().file_backed_model_bytes=None;
+        assert!(f.rate().is_err());
+    }
+
+    #[test]
+    fn file_backed_lookup_bytes_must_match_screen_and_metadata() {
+        let mut f=Fixture::new();
+        f.plan.args.extend(["--lazy-mode".into(),"hybrid".into(),"--lookup-cache-ram-mib".into(),"16".into()]);
+        f.receipt["fileBackedLookupBytes"]=json!(14080315392u64);
+        f.screen.file_backed_lookup_bytes=Some(14080315392);
+        f.metadata.iter_mut().find(|r|r.name=="Host").unwrap().file_backed_lookup_bytes=Some(14080315392);
+        assert!(f.rate().is_ok());
+        f.receipt["fileBackedLookupBytes"]=json!(0);
+        assert!(f.rate().is_err());
+        f.receipt["fileBackedLookupBytes"]=json!(14080315392u64);
+        f.screen.file_backed_lookup_bytes=Some(0);
+        assert!(f.rate().is_err());
+        f.screen.file_backed_lookup_bytes=Some(14080315392);
+        f.metadata.iter_mut().find(|r|r.name=="Host").unwrap().file_backed_lookup_bytes=None;
+        assert!(f.rate().is_err());
     }
 
     #[test]

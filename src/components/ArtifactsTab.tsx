@@ -84,7 +84,7 @@ function openArtifactSourceLink(
 ): boolean {
   const reference = documentPath
     ? resolveArtifactCitation(href, documentPath)
-    : parseSourceReference(href);
+    : parseSourceReference(href, true);
   if (!reference || !sessionId) {
     if (href.startsWith(CITATION_BASE_ORIGIN)) {
       onFailure("This local citation cannot be resolved from the artifact.");

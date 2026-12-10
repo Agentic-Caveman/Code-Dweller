@@ -5234,6 +5234,25 @@ fn execution_owner_ids(paths: &crate::paths::CodeDwellerPaths) -> Result<Vec<Str
     Ok(owner_ids)
 }
 
+#[cfg(test)]
+pub(crate) fn execution_owners_for_run_for_test(
+    paths: &crate::paths::CodeDwellerPaths,
+    run_id: &str,
+) -> Result<Vec<DurableExecutionOwner>, String> {
+    // Never read live ownership files outside the store gate: on Windows
+    // even a delete-sharing reader can prevent an atomic metadata replacement.
+    // Enumeration is a snapshot; the canonical reader also resolves retired
+    // terminal records if publication or retirement wins between the calls.
+    let mut owners = Vec::new();
+    for id in execution_owner_ids(paths)? {
+        let owner = load_execution_owner(paths, &id)?;
+        if owner.permit.admission.run_session_id == run_id {
+            owners.push(owner);
+        }
+    }
+    Ok(owners)
+}
+
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkspaceExecutionBlocker {
@@ -7837,8 +7856,10 @@ mod tests {
                 assert!(output.status.success());
             };
             git(&["init", "--initial-branch", "main"]);
-            git(&["config", "user.email", "t@e.test"]);
-            git(&["config", "user.name", "t"]);
+            crate::git_test_fixture::configure_fresh_repo(
+                &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+                |key, value| { git(&["config", key, value]); },
+            );
             std::fs::write(repo.join("App.ts"), "x\n").unwrap();
             git(&["add", "-A"]);
             git(&["commit", "-m", "initial"]);
@@ -7981,8 +8002,10 @@ mod tests {
             assert!(output.status.success());
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "t@e.test"]);
-        git(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "x
 ").unwrap();
         git(&["add", "-A"]);
@@ -8726,8 +8749,10 @@ mod tests {
             assert!(output.status.success(), "git {args:?} failed");
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "t@e.test"]);
-        git(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git(&["config", key, value]); },
+        );
         std::fs::write(repo.join("keep.txt"), b"parent bytes\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);
@@ -9012,8 +9037,10 @@ mod tests {
             assert!(output.status.success(), "git {args:?} failed: {output:?}");
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "t@e.test"]);
-        git(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git(&["config", key, value]); },
+        );
         std::fs::write(repo.join("keep.txt"), b"parent bytes\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);
@@ -9294,8 +9321,10 @@ mod tests {
             assert!(output.status.success());
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "t@e.test"]);
-        git(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "x\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);

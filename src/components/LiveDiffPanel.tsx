@@ -1,5 +1,8 @@
 import { Check, ChevronLeft, ChevronRight, Diff, Maximize2, RotateCcw, X, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { latestTurnReview, reviewTargetKey, reviewStats } from "../lib/diffReview";
+import { TurnDiffCards } from "./chat/ToolTimelineBlock";
+import { AgentRunEvidenceCard } from "./chat/AgentRunEvidenceCard";
 import { buildLiveDiffRenderState } from "../lib/liveDiffModel";
 import { pendingDiffLines } from "../lib/diffRowsModel";
 import { describeError } from "../lib/describeError";
@@ -78,7 +81,15 @@ export function LiveDiffPanel() {
   const addDiffComment = codeMode((state) => state.addDiffComment);
   const removeDiffComment = codeMode((state) => state.removeDiffComment);
   const clearDiffComments = codeMode((state) => state.clearDiffComments);
-  const sessionId = useChatHistoryStoreForSurface()((state) => state.sessionId);
+  const chatStore = useChatHistoryStoreForSurface();
+  const sessionId = chatStore((state) => state.sessionId);
+  const messages = chatStore((state) => state.messages);
+  const reviewTarget = codeMode((state) => state.reviewTarget);
+  const lastTurn = useMemo(() => latestTurnReview(messages), [messages]);
+  const turnView = diffView === "review" || diffView === "last_turn";
+  const target = diffView === "review" ? reviewTarget : lastTurn;
+  const targetStats = reviewStats(target, scope);
+  const hasRecordedChanges = target?.kind === "run" ? (target.artifact.totalFiles ?? target.artifact.files.length) > 0 : targetStats.added !== 0 || targetStats.removed !== 0;
 
   const commentsFor = useCallback(
     (path: string) =>
@@ -143,7 +154,7 @@ export function LiveDiffPanel() {
       <header className="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-2 text-meta font-semibold text-[var(--text-secondary)]">
         <Diff size={11} className="shrink-0 text-[var(--mode-accent)]" />
         <span className="truncate">Live Diff</span>
-        {pendingDiffs.length > 0 && (
+        {!turnView && pendingDiffs.length > 0 && (
           <span className="mono shrink-0 rounded-control bg-[rgba(231,229,224,0.12)] px-1 py-0.5 text-micro tracking-[0.2px] text-[var(--mode-accent)]">
             +{pendingDiffs.reduce((sum, diff) => sum + diff.added, 0)} -
             {pendingDiffs.reduce((sum, diff) => sum + diff.removed, 0)}
@@ -162,7 +173,7 @@ export function LiveDiffPanel() {
               Request {diffComments.length} {diffComments.length === 1 ? "change" : "changes"}
             </button>
           )}
-          {pendingDiffs.length > 0 && (
+          {!turnView && pendingDiffs.length > 0 && (
             <button
               type="button"
               data-code-mode-accept-all="true"
@@ -177,7 +188,24 @@ export function LiveDiffPanel() {
       {/* The body owns the single vertical scrollbar; the header above it is
           shrink-0 so it can never be scrolled away or clipped. */}
       <div className="min-h-0 flex-1 overflow-hidden">
-        <LiveDiffBody
+        {turnView ? (
+          <div data-live-diff-tab="true" data-live-diff-evidence-view={diffView} className="h-full overflow-y-auto overflow-x-hidden">
+            <div className="flex items-center gap-2 px-3 py-1.5">
+              <DiffViewSelect value={diffView} onChange={setDiffView} compact />
+              {scope && <button type="button" onClick={() => setDiffScope(null)}>Clear scope</button>}
+            </div>
+            {target && hasRecordedChanges ? (
+              target.kind === "turn" ? (
+                <TurnDiffCards key={diffView + reviewTargetKey(target)} timeline={target.timeline} review scope={scope} layout={layout} wrap={wrap} />
+              ) : (
+                <AgentRunEvidenceCard key={diffView + reviewTargetKey(target)} artifact={target.artifact} disposition={target.disposition}
+                  initiallyExpandedPaths={target.artifact.files.map(file => file.path)} review layout={layout} wrap={wrap} />
+              )
+            ) : (
+              <div className="px-3 py-2"><EmptyLine>No recorded changes for this {diffView === "last_turn" ? "last turn" : "review"}.</EmptyLine></div>
+            )}
+          </div>
+        ) : <LiveDiffBody
           pendingDiffs={pendingDiffs}
           appliedDiffs={appliedDiffs}
           diffView={diffView}
@@ -204,7 +232,7 @@ export function LiveDiffPanel() {
           commentsFor={commentsFor}
           onAddComment={addDiffComment}
           onRemoveComment={removeDiffComment}
-        />
+        />}
       </div>
     </div>
   );

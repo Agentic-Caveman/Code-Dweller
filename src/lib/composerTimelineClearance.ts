@@ -1,10 +1,10 @@
-/** Bottom clearance for chat when composer-owned content extends above it. */
+/** Preserve the normal timeline inset and keep its bottom above the live
+ * composer stack (including the goal strip) and any unsent attachments. */
 export function composerTimelineClearance(
   surfaceBottom: number,
-  goalTop: number | null,
+  composerTop: number,
   attachmentsTop: number | null,
-): number | null {
-  const visibleTops = [goalTop, attachmentsTop].filter((top): top is number => top !== null);
-  if (visibleTops.length === 0) return null;
-  return Math.max(0, Math.ceil(surfaceBottom - Math.min(...visibleTops) + 8));
+): number {
+  const top = Math.min(composerTop, attachmentsTop ?? composerTop);
+  return Math.max(164, Math.ceil(surfaceBottom - top + 8));
 }

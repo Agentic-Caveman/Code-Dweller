@@ -122,6 +122,21 @@ describe("loading a file body in place", () => {
     nextTreeBranch = "main";
   });
 
+  test("a changed file with an empty body is not cached as a successful load", async () => {
+    const store = createCodeModeStore("empty-diff-body");
+    store.setState({ workspaceRoot: "E:/repo" });
+    nextResponse = () => scopeResponse();
+    await store.getState().loadGitDiffPage({ kind: "all" });
+    nextResponse = () => ({ scopeKind: "file", path: "B.ts", diff: "", fileIndex: [], complete: true });
+    await store.getState().loadGitFileBody("B.ts");
+    expect(store.getState().gitFileBodies["B.ts"].error).toContain("returned no patch");
+    expect(store.getState().gitFileBodies["B.ts"].complete).toBe(false);
+    nextResponse = () => bodyResponse("one", "+real change");
+    await store.getState().loadGitFileBody("B.ts");
+    expect(store.getState().gitFileBodies["B.ts"].pages).toEqual(["+real change"]);
+    expect(store.getState().gitFileBodies["B.ts"].error).toBeNull();
+  });
+
   test("leaves the scope response and its file index untouched", async () => {
     const store = createCodeModeStore();
     store.setState({ workspaceRoot: "E:/repo", sessionId: "sess-1" });

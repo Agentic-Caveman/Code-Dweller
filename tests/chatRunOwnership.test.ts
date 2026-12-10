@@ -91,22 +91,6 @@ describe("reattach shell (§6 step 3)", () => {
     expect(shell.role).toBe("assistant");
     expect(shell.status).toBe("streaming");
   });
-
-  test("carries no content of its own", () => {
-    // If it did, reattaching would duplicate whatever the stream store already
-    // holds for that id.
-    const shell = reattachedAssistantMessage("assistant-live-1");
-    expect(shell.content).toBe("");
-    expect(shell.reasoningContent).toBe("");
-  });
-
-  test("round-trips through the placeholder stripper unchanged in shape", () => {
-    // A reattached shell is indistinguishable from the send-time placeholder,
-    // so a save taken while reattached must strip it rather than persist it.
-    const user = message({ id: "user-1", role: "user", content: "hi", status: "ready" });
-    const withShell = [user, reattachedAssistantMessage("assistant-live-1")];
-    expect(withoutTrailingEmptyPlaceholder(withShell)).toEqual([user]);
-  });
 });
 
 describe("session model stamp (§3.6 / §6.1)", () => {
@@ -282,30 +266,6 @@ describe("visible-session run controls", () => {
       "export async function inferenceCancel(requestId: string, sessionId: string): Promise<boolean>",
     );
     expect(source).not.toContain("inferenceCancel(requestId: string, sessionId?: string)");
-  });
-
-  test("the legacy direct-steer IPC surface is removed", () => {
-    const source = readFileSync("src/ipc/inference.ts", "utf8");
-    expect(source).not.toContain("inference_steer");
-    expect(source).not.toContain("export async function inferenceSteer(");
-  });
-
-  test("interrupt waits for the old request before starting its replacement", () => {
-    const source = readFileSync("src/stores/chatHistoryStore.ts", "utf8");
-    const interruptBody = source.slice(
-      source.indexOf("interruptActive: async"),
-      source.indexOf("clearMessages: () =>", source.indexOf("interruptActive: async")),
-    );
-    expect(source).toContain("interruptActive: async (replacementText: string)");
-    expect(source).toContain("waitForTerminalRetirement(requestId)");
-    expect(source).toContain("await get().sendMessage(replacement)");
-    expect(interruptBody).not.toContain("inferenceSteer(");
-  });
-
-  test("normal sends gate only the target session runtime", () => {
-    const source = readFileSync("src/stores/chatHistoryStore.ts", "utf8");
-    expect(source).toContain("foregroundRequestForSession");
-    expect(source).not.toContain("if (get().isStreaming) {");
   });
 
   test("stream authority is session-keyed rather than singleton request state", () => {

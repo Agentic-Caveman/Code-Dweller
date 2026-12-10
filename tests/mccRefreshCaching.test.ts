@@ -284,11 +284,4 @@ describe("MCC refresh caching", () => {
     expect(app).toContain("const catalog = useModelCatalogStore((state) => state.catalog)");
     expect(app).not.toContain("buildCanonicalCatalog");
   });
-
-  test("provider feature flag UI is removed from Frontier cards", () => {
-    const source = readFileSync(mccSourcePath, "utf8");
-    expect(source).not.toContain("data-frontier-feature-toggle");
-    expect(source).not.toContain("Feature flag");
-    expect(source).not.toContain("setEnabled = useFrontierStore");
-  });
 });

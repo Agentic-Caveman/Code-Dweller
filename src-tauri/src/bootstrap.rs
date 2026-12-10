@@ -60,6 +60,31 @@ pub struct KnowledgeSeedResult {
     pub seeded_identity_nodes: bool,
 }
 
+// Release qualification stamps both identifiers at compile time. Ordinary
+// source builds, including optimized local builds, carry the unverified marker.
+// This is an update-routing decision, not proof of executable authenticity.
+fn app_update_mode_for_build(debug: bool, commit: &str, build_id: &str) -> &'static str {
+    if !debug
+        && commit.len() == 40
+        && commit.bytes().all(|b| b.is_ascii_hexdigit())
+        && !build_id.is_empty()
+        && build_id != "development-unverified"
+    {
+        "packaged"
+    } else {
+        "source"
+    }
+}
+
+#[tauri::command]
+pub fn app_update_mode() -> &'static str {
+    app_update_mode_for_build(
+        cfg!(debug_assertions),
+        env!("CODE_DWELLER_BUILD_COMMIT"),
+        env!("CODE_DWELLER_BUILD_ID"),
+    )
+}
+
 /// Run the full first-run bootstrap: create directories, then seed default
 /// files. Safe to run on every startup — idempotent and non-destructive.
 pub(crate) fn run_first_run_bootstrap(
@@ -412,6 +437,18 @@ fn atomic_overwrite(path: &Path, bytes: &[u8]) -> CommandResult<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn app_update_mode_requires_a_non_debug_release_build_identity() {
+        let commit = "a".repeat(40);
+        assert_eq!(app_update_mode_for_build(false, &commit, "release-123"), "packaged");
+        assert_eq!(app_update_mode_for_build(true, &commit, "release-123"), "source");
+        assert_eq!(app_update_mode_for_build(false, "development-unverified", "development-unverified"), "source");
+        assert_eq!(app_update_mode_for_build(false, &commit, "development-unverified"), "source");
+        assert_eq!(app_update_mode_for_build(false, "bad", "release-123"), "source");
+        assert_eq!(app_update_mode_for_build(false, &commit, ""), "source");
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 

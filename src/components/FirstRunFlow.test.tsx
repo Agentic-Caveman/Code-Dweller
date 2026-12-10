@@ -70,6 +70,7 @@ describe("First Run onboarding", () => {
     });
     expect(initialize).toHaveBeenCalledWith([{ command: "git", executable: "C:\\Git\\git.exe", source: "automatic" }]);
     expect(complete).toHaveBeenCalledTimes(1);
+    expect(initialize.mock.invocationCallOrder[0]).toBeLessThan(complete.mock.invocationCallOrder[0]);
     await act(async () => renderer.unmount());
   });
 
@@ -109,8 +110,12 @@ describe("First Run onboarding", () => {
     pickExecutable.mockResolvedValue("C:\\tools\\bun.exe");
     const renderer = await mount();
     await act(async () => renderer.root.findByProps({ "data-first-run-continue": true }).props.onClick());
+    expect(renderer.root.findByProps({ className: "first-run-security-note" }).children.join(" ")).toContain("If an approved program is later removed, moved, or changed");
     await act(async () => renderer.root.findByProps({ "data-first-run-program-manual": true }).props.onClick());
     await act(async () => renderer.root.findByProps({ "data-first-run-program-browse": "bun" }).props.onClick());
+    expect(pickExecutable).toHaveBeenCalledWith("plugin:dialog|open", expect.objectContaining({
+      options: expect.objectContaining({ directory: false, multiple: false }),
+    }));
     expect(renderer.root.findByProps({ "data-first-run-program-selected": "bun" }).props.checked).toBe(true);
     await act(async () => renderer.root.findByProps({ "data-first-run-program-confirm": true }).props.onClick());
     expect(initialize).toHaveBeenCalledWith([{ command: "bun", executable: "C:\\tools\\bun.exe", source: "manual" }]);

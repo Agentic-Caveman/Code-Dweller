@@ -326,6 +326,8 @@ export interface ModelControlState {
   hardware: ModelHardwareSummary;
   runtime: RuntimeLaneState;
   runtimeBuildSignature?: string;
+  lookupTableArchitectures?: string[];
+  lookupTableHybridArchitectures?: string[];
   inferenceStatus: SidecarStatus;
   embeddingStatus: SidecarStatus;
   localServers: LocalServerStatus[];
@@ -365,6 +367,11 @@ export interface RuntimePlacementReport {
   pipelineParallelism: boolean | null;
   effectiveMmap?: boolean | null;
   modelBuffersMib?: Record<string, number>;
+  fileBackedModelBytes?: number | null;
+  fileBackedLookupBytes?: number;
+  ramLookupBytes?: number;
+  lookupCache?: Record<string, RuntimeLookupCacheTier>;
+  mtp?: { sharedWeights: boolean; fileBackedModelBytes?: number | null; fileBackedLookupBytes?: number; ramLookupBytes?: number; lookupCache?: Record<string, RuntimeLookupCacheTier> } | null;
   partialRamOffload?: boolean | null;
 }
 
@@ -533,6 +540,7 @@ export function defaultModelProfile(): ModelProfile {
     cacheTypeV: "f16",
     batchSize: 2048,
     ubatchSize: 512,
+    lookupTablePlacement: "auto",
     mmap: false,
     mlock: false,
     parallel: 4,
@@ -549,3 +557,5 @@ export function defaultModelProfile(): ModelProfile {
     specDraftNMax: 2,
   };
 }
+
+export interface RuntimeLookupCacheTier { device: string; requestedBytes: number; payloadBytes: number; tagBytes: number; rows: number; }

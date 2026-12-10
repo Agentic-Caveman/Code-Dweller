@@ -307,7 +307,16 @@ bun run tauri dev
 
 This starts Code Dweller in development mode. It is not the recommended installation method for regular users.
 
-### Contributor verification
+### Verification tiers
+
+| Command | Purpose |
+| --- | --- |
+| `bun run verify:dev` | Fast development checks |
+| `bun run verify:pr` | Public contributor verification |
+| `bun run verify:extended` | Extended qualification; requires the private Flint oracle corpus |
+| `bun run release:gate` | Full production release qualification |
+
+The public contributor command remains available as:
 
 ```powershell
 bun run verify:public
@@ -321,7 +330,10 @@ Windows C++/Tauri prerequisites. Run the command on an elevated clean Windows
 machine or disposable VM with no existing Code Dweller sandbox account. The
 harness provisions its own sandbox binding and credentials, installs ripgrep
 if missing, and verifies SID-bound cleanup. It does not adopt an existing
-installation. The same command runs in Windows CI.
+installation. Windows CI runs the public verification command, with dependency
+caches and fail-closed change detection. Only narrowly defined metadata-only
+changes or an identical previously verified merge tree can reuse verification;
+production release qualification is not replaced by cached CI results.
 
 For independent live authorization verification, from a clean committed checkout:
 

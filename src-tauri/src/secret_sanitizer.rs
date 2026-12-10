@@ -173,8 +173,16 @@ pub fn detect(text: &str) -> DetectionResult {
     scan_jwt(bytes, &mut raw);
     scan_pem(text, &mut raw);
     scan_url_userinfo(bytes, &mut raw);
-    scan_keyword_assignment(text, &mut raw);
-    scan_entropy(bytes, &mut raw);
+    let mut diagnostics = Vec::new();
+    scan_keyword_assignment(text, &mut raw, &mut diagnostics);
+    // Diagnostic context exempts only the exact recognized value from the
+    // generic entropy heuristic. Provider-specific detectors remain independent.
+    let mut entropy = Vec::new();
+    scan_entropy(bytes, &mut entropy);
+    raw.extend(entropy.into_iter().filter(|m| {
+        let index = diagnostics.partition_point(|&(start, _)| start <= m.start);
+        index == 0 || m.end > diagnostics[index - 1].1
+    }));
 
     dedup_and_filter(text, raw)
 }
@@ -446,19 +454,70 @@ fn is_diagnostic_code(key: &str, value: &str) -> bool {
 /// Named gRPC status codes are public diagnostics only when explicitly
 /// labelled as an error/status code. Bare `code` and credential-specific
 /// assignments remain protected, even when their value is a status word.
-fn is_named_status_diagnostic_code(prefix: &str, key: &str, value: &str) -> bool {
-    key.eq_ignore_ascii_case("code")
-        && prefix.trim_end().rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-').next().is_some_and(|word| {
+fn has_diagnostic_label(prefix: &str) -> bool {
+    prefix.trim_end().rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-').next().is_some_and(|word| {
             word.eq_ignore_ascii_case("error") || word.eq_ignore_ascii_case("status")
         })
-        && matches!(
-            value.trim().trim_end_matches([')', ']', '.', ',']),
+}
+
+fn is_named_status_diagnostic_code(prefix: &str, key: &str, value: &str) -> bool {
+    if !key.eq_ignore_ascii_case("code") || !has_diagnostic_label(prefix) {
+        return false;
+    }
+    let value = value.trim().trim_end_matches([')', ']', '.', ',']);
+    matches!(
+            value,
             "OK" | "CANCELLED" | "UNKNOWN" | "INVALID_ARGUMENT"
                 | "DEADLINE_EXCEEDED" | "NOT_FOUND" | "ALREADY_EXISTS"
                 | "PERMISSION_DENIED" | "RESOURCE_EXHAUSTED" | "FAILED_PRECONDITION"
                 | "ABORTED" | "OUT_OF_RANGE" | "UNIMPLEMENTED" | "INTERNAL"
                 | "UNAVAILABLE" | "DATA_LOSS" | "UNAUTHENTICATED"
-        )
+        ) || is_namespaced_diagnostic_code(value)
+}
+
+/// Public diagnostic identifiers such as Wsl/Service/CreateInstance/MountDisk/
+/// HCS/ERROR_SHARING_VIOLATION have a readable namespace and a symbolic error
+/// leaf. Classify the structure, not individual error names. Do not treat an
+/// arbitrary slash-delimited opaque token as a diagnostic, or exempt it under
+/// a bare OAuth `code` or credential-specific key.
+fn is_namespaced_diagnostic_code(value: &str) -> bool {
+    let Some((namespace, symbol)) = value.rsplit_once('/') else {
+        return false;
+    };
+    let mut components = namespace.split('/');
+    let Some(first) = components.next() else { return false; };
+    // Require a known diagnostic family and at least one service component.
+    // Other families must establish their own public namespace, not merely
+    // contain a slash or an ERROR_ suffix.
+    if !matches!(first, "Wsl" | "WSL" | "HCS" | "Hcn" | "HCN") {
+        return false;
+    }
+    let mut count = 0;
+    for component in components {
+        if component.is_empty() || component.len() > 32
+            || !component.as_bytes()[0].is_ascii_uppercase()
+            || !component.bytes().all(|b| b.is_ascii_alphabetic())
+            || (component.len() >= 16 && shannon_entropy(component.as_bytes()) >= ENTROPY_THRESHOLD)
+        {
+            return false;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return false;
+    }
+    if let Some(hex) = symbol.strip_prefix("0x").or_else(|| symbol.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.len() <= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let body = ["ERROR_", "STATUS_", "E_"]
+        .iter().find_map(|prefix| symbol.strip_prefix(*prefix))
+        .or_else(|| {
+            let (family, suffix) = symbol.split_once("_E_")?;
+            (!family.is_empty() && family.len() <= 12 && family.bytes().all(|b| b.is_ascii_uppercase())).then_some(suffix)
+        });
+    body.is_some_and(|body| !body.is_empty() && body.len() <= 128 && body.split('_').all(|word| {
+        !word.is_empty() && word.len() <= 24 && word.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    }))
 }
 
 /// `Debug` output from Flint uses named, non-secret error variants:
@@ -486,10 +545,16 @@ fn is_flint_error_diagnostic_code(prefix: &str, key: &str, value: &str) -> bool 
 
 /// Key and value together decide a keyword assignment, so an ambiguous key can
 /// be resolved by what it was assigned.
-fn is_secret_assignment(key: &str, value: &str) -> bool {
+fn is_diagnostic_assignment(prefix: &str, key: &str, value: &str) -> bool {
+    is_diagnostic_code(key, value)
+        || is_named_status_diagnostic_code(prefix, key, value)
+        || is_flint_error_diagnostic_code(prefix, key, value)
+}
+
+fn is_secret_assignment(prefix: &str, key: &str, value: &str) -> bool {
     is_secret_assignment_key(key)
         && is_vaultable_assignment_value(value)
-        && !is_diagnostic_code(key, value)
+        && !is_diagnostic_assignment(prefix, key, value)
 }
 
 /// True when an assignment value is real material worth vaulting — filters
@@ -535,16 +600,16 @@ fn is_vaultable_assignment_value(value: &str) -> bool {
 /// syntax survives the handle substitution. The key must be the exact token
 /// immediately before `=`/`:` — `color: red`, `Orbitron:wght@400`, and prose
 /// mentioning "password" never match.
-fn scan_keyword_assignment(text: &str, out: &mut Vec<SecretMatch>) {
+fn scan_keyword_assignment(text: &str, out: &mut Vec<SecretMatch>, diagnostics: &mut Vec<(usize, usize)>) {
     let mut line_start = 0usize;
     for raw_line in text.split_inclusive('\n') {
         let line = raw_line.trim_end_matches(['\n', '\r']);
-        scan_keyword_assignment_line(line, line_start, out);
+        scan_keyword_assignment_line(line, line_start, out, diagnostics);
         line_start += raw_line.len();
     }
 }
 
-fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<SecretMatch>) {
+fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<SecretMatch>, diagnostics: &mut Vec<(usize, usize)>) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -603,9 +668,10 @@ fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<Sec
                 if let Some(escaped_break) = line[start..].find("\\n") {
                     let prefix = &line[start..start + escaped_break];
                     let prefix = prefix.strip_suffix("\\r").unwrap_or(prefix);
-                    if is_diagnostic_code(assignment_key, prefix)
-                        || is_named_status_diagnostic_code(&line[..k], assignment_key, prefix)
-                    {
+                    if is_diagnostic_assignment(&line[..k], assignment_key, prefix) {
+                        if is_namespaced_diagnostic_code(prefix.trim().trim_end_matches([')', ']', '.', ','])) {
+                            diagnostics.push((line_start + start, line_start + start + prefix.len()));
+                        }
                         i = start + escaped_break + 2;
                         continue;
                     }
@@ -638,16 +704,12 @@ fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<Sec
             }
             (v, end)
         };
-        if value_end > value_start
-            && is_vaultable_assignment_value(&line[value_start..value_end])
-            && !is_diagnostic_code(assignment_key, &line[value_start..value_end])
-            && !is_named_status_diagnostic_code(&line[..k], assignment_key, &line[value_start..value_end])
-            && !is_flint_error_diagnostic_code(
-                &line[..k],
-                assignment_key,
-                &line[value_start..value_end],
-            )
-        {
+        let value = &line[value_start..value_end];
+        if is_diagnostic_assignment(&line[..k], assignment_key, value) {
+            if is_namespaced_diagnostic_code(value.trim().trim_end_matches([')', ']', '.', ','])) {
+                diagnostics.push((line_start + value_start, line_start + value_end));
+            }
+        } else if value_end > value_start && is_secret_assignment(&line[..k], assignment_key, value) {
             out.push(SecretMatch {
                 start: line_start + value_start,
                 end: line_start + value_end,
@@ -1105,7 +1167,7 @@ pub fn commit_json_value(
     vault: &SecretVault,
 ) -> Result<Vec<VaultedHandle>, String> {
     let mut vaulted = Vec::new();
-    commit_json_inner(value, vault, &mut vaulted)?;
+    commit_json_inner(value, vault, &mut vaulted, "")?;
     Ok(vaulted)
 }
 
@@ -1158,6 +1220,7 @@ fn commit_json_inner(
     value: &mut Value,
     vault: &SecretVault,
     vaulted: &mut Vec<VaultedHandle>,
+    context: &str,
 ) -> Result<(), String> {
     match value {
         Value::String(s) => {
@@ -1172,7 +1235,7 @@ fn commit_json_inner(
         }
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                commit_json_inner(item, vault, vaulted)?;
+                commit_json_inner(item, vault, vaulted, "")?;
             }
         }
         Value::Object(obj) => {
@@ -1189,14 +1252,14 @@ fn commit_json_inner(
                 // keyword key is vaulted whole (low entropy or not), so the
                 // model only ever sees a reversible handle.
                 if let Value::String(s) = child {
-                    if is_secret_assignment(key, s) {
+                    if is_secret_assignment(context, key, s) {
                         let handle = vault.vault(s, "keyword-assignment")?;
                         *s = handle.token.clone();
                         vaulted.push(handle);
                         continue;
                     }
                 }
-                commit_json_inner(child, vault, vaulted)?;
+                commit_json_inner(child, vault, vaulted, json_diagnostic_context(key))?;
             }
         }
         _ => {}
@@ -1208,6 +1271,20 @@ fn commit_json_inner(
 /// secret. Applies the same image-payload skips as `commit_json_value` so the
 /// fail-closed re-check never flags a payload the committer deliberately kept.
 pub fn detect_json_value(value: &Value) -> bool {
+    detect_json_inner(value, "")
+}
+
+// Only the immediate, explicitly labelled error/status object supplies
+// diagnostic context. A bare JSON `code` remains credential-sensitive.
+fn json_diagnostic_context(key: &str) -> &str {
+    if key.eq_ignore_ascii_case("error") || key.eq_ignore_ascii_case("status") {
+        key
+    } else {
+        ""
+    }
+}
+
+fn detect_json_inner(value: &Value, context: &str) -> bool {
     match value {
         Value::String(s) => !is_image_data_url(s) && detect(s).has_secret(),
         Value::Array(arr) => arr.iter().any(detect_json_value),
@@ -1217,9 +1294,9 @@ pub fn detect_json_value(value: &Value) -> bool {
             } else if let Value::String(s) = child {
                 // Mirror the commit path's object-key rule so the fail-closed
                 // re-check flags exactly what the committer would vault.
-                is_secret_assignment(key, s) || detect_json_value(child)
+                is_secret_assignment(context, key, s) || detect_json_inner(child, "")
             } else {
-                detect_json_value(child)
+                detect_json_inner(child, json_diagnostic_context(key))
             }
         }) || obj.keys().any(|key| detect(key).has_secret()),
         _ => false,
@@ -1242,6 +1319,10 @@ pub fn redact_detected(text: &str) -> String {
 }
 
 pub fn redact_detected_json_value(value: &mut Value) {
+    redact_detected_json_inner(value, "");
+}
+
+fn redact_detected_json_inner(value: &mut Value, context: &str) {
     match value {
         Value::String(s) => {
             if is_image_data_url(s) {
@@ -1269,12 +1350,12 @@ pub fn redact_detected_json_value(value: &mut Value) {
                 }
                 // Fail-closed fallback mirrors the commit path's object-key rule.
                 if let Value::String(s) = child {
-                    if is_secret_assignment(key, s) {
+                    if is_secret_assignment(context, key, s) {
                         *s = "[REDACTED SECRET]".to_string();
                         continue;
                     }
                 }
-                redact_detected_json_value(child);
+                redact_detected_json_inner(child, json_diagnostic_context(key));
             }
         }
         _ => {}
@@ -1562,6 +1643,48 @@ mod tests {
             let matches = detect(line).matches;
             assert_eq!(matches.len(), 1, "wrong detection count: {line}");
             assert_eq!(&line[matches[0].start..matches[0].end], "hunter2");
+        }
+    }
+
+    #[test]
+    fn namespaced_diagnostics_survive_all_sanitizer_paths_without_hiding_credentials() {
+        let vault = SecretVault::in_memory_for_test();
+        let wsl = "Wsl/Service/CreateInstance/MountDisk/HCS/ERROR_SHARING_VIOLATION";
+        for code in [wsl, "Wsl/Service/RegisterDistro/ERROR_FILE_NOT_FOUND", "Wsl/Service/CreateInstance/HCS/HCS_E_SERVICE_NOT_AVAILABLE", "Wsl/Service/WSL_E_VM_MODE_INVALID", "Wsl/InstallDistro/Service/RegisterDistro/0x80070005"] {
+            for line in [format!("Error code: {code}"), format!("Status code: \"{code}\""), format!("Error code: {code}\\r\\nThe operation failed")] {
+                assert!(!detect(&line).has_secret(), "false positive: {line}");
+                assert_eq!(redact_detected(&line), line);
+                let out = commit(&line, &vault).unwrap();
+                assert!(!out.had_secrets);
+                assert_eq!(out.text, line);
+            }
+            let original = serde_json::json!({"error": {"code": code}, "message": format!("Error code: {code}")});
+            assert!(!detect_json_value(&original));
+            let mut vaulted = original.clone();
+            assert!(commit_json_value(&mut vaulted, &vault).unwrap().is_empty());
+            assert_eq!(vaulted, original);
+            redact_detected_json_value(&mut vaulted);
+            assert_eq!(vaulted, original);
+        }
+        for line in [format!("Error code: {wsl}; password=hunter2"), format!("Error code: {wsl}\\napi_key=hunter2")] {
+            let matches = detect(&line).matches;
+            assert_eq!(matches.len(), 1, "wrong detection count: {line}");
+            assert_eq!(&line[matches[0].start..matches[0].end], "hunter2");
+            let out = commit(&line, &vault).unwrap();
+            assert!(out.text.contains(wsl));
+            assert!(!out.text.contains("hunter2"));
+        }
+        for line in [format!("code: {wsl}"), format!("authorization_code: {wsl}"), format!("password: {wsl}"), "Error code: Wsl/Service/4wA0xRfQ7bTn2LmZ9pKd/ERROR_SHARING_VIOLATION".into(), "Error code: Wsl/Service/AKIAIOSFODNN7EXAMPLE/ERROR_SHARING_VIOLATION".into(), "Error code: arbitrary/opaque/ERROR_SHARING_VIOLATION".into()] {
+            assert!(detect(&line).has_secret(), "credential escaped: {line}");
+        }
+        for original in [serde_json::json!({"code": wsl}), serde_json::json!({"error": {"code": "realOpaqueAuthCode123"}}), serde_json::json!({"error": {"authorization_code": wsl}})] {
+            assert!(detect_json_value(&original));
+            let mut vaulted = original.clone();
+            assert!(!commit_json_value(&mut vaulted, &vault).unwrap().is_empty());
+            assert_ne!(vaulted, original);
+            let mut redacted = original.clone();
+            redact_detected_json_value(&mut redacted);
+            assert_ne!(redacted, original);
         }
     }
 

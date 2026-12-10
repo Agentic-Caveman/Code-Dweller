@@ -59,14 +59,81 @@ impl BackgroundCommandStatus {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackgroundTaskPresentation {
+    pub activity_title: Option<String>,
+    pub agent_intent: Option<String>,
+}
+
+impl BackgroundTaskPresentation {
+    pub(crate) fn from_target(
+        title: Option<&str>,
+        intent: Option<&str>,
+    ) -> Self {
+        let clean = |text: &str| {
+            let text = crate::secret_sanitizer::redact_detected(text);
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!text.is_empty()).then_some(text)
+        };
+        Self {
+            activity_title: title.and_then(clean),
+            agent_intent: intent.and_then(clean),
+        }
+    }
+}
+
+/// Empty activityTitle explicitly means continue the existing heading.
+/// Keep only a bounded, request-scoped display history; this is not authority.
+pub(crate) fn presentation_for_call(
+    session: Option<&str>,
+    request: Option<&str>,
+    agent: Option<&str>,
+    target: &crate::tool_timeline::ToolTargetView,
+) -> BackgroundTaskPresentation {
+    type Key = (String, String, Option<String>);
+    static HEADINGS: std::sync::OnceLock<Mutex<Vec<(Key, String)>>> = std::sync::OnceLock::new();
+    let mut presentation = BackgroundTaskPresentation::from_target(
+        target.activity_title.as_deref(), target.agent_intent.as_deref(),
+    );
+    let (Some(session), Some(request)) = (session, request) else { return presentation; };
+    if session.is_empty() || request.is_empty() { return presentation; }
+    let key = (session.to_string(), request.to_string(), agent.map(str::to_string));
+    if let Ok(mut headings) = HEADINGS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        let previous = headings.iter().position(|(existing, _)| existing == &key)
+            .map(|index| headings.remove(index).1);
+        if presentation.activity_title.is_none() {
+            presentation.activity_title = previous;
+        }
+        if let Some(title) = &presentation.activity_title {
+            if headings.len() >= 256 { headings.remove(0); }
+            headings.push((key, title.clone()));
+        }
+    }
+    presentation
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackgroundCommandMetadata {
+    /// Display-only metadata captured from the original tool call, not inferred from the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<BackgroundTaskPresentation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_security: Option<serde_json::Value>,
     pub session_id: String,
     pub request_id: String,
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_round_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_cwd: Option<String>,
     pub agent_id: Option<String>,
     pub origin: Option<String>,
     pub command: String,
@@ -118,6 +185,16 @@ pub(crate) struct BackgroundCommandSnapshot {
     pub session_id: String,
     pub request_id: String,
     pub tool_call_id: Option<String>,
+    #[serde(skip_serializing)]
+    pub attempt_id: Option<String>,
+    #[serde(skip_serializing)]
+    pub model_round_id: Option<String>,
+    #[serde(skip_serializing)]
+    pub tool_batch_id: Option<String>,
+    #[serde(skip_serializing)]
+    pub command_runtime: Option<String>,
+    #[serde(skip_serializing)]
+    pub command_cwd: Option<String>,
     pub agent_id: Option<String>,
     pub origin: Option<String>,
     pub command: String,
@@ -144,6 +221,8 @@ pub(crate) struct BackgroundCommandSnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackgroundCommandUiJob {
+    pub activity_title: Option<String>,
+    pub agent_intent: Option<String>,
     pub handle: String,
     pub job_id: String,
     pub session_id: String,
@@ -502,10 +581,16 @@ impl BackgroundCommandState {
         request_id: String,
     ) -> Result<(String, watch::Receiver<bool>), String> {
         let prepared = self.insert(BackgroundCommandMetadata {
+            presentation: None,
             execution_security: None,
             session_id,
             request_id,
             tool_call_id: None,
+            attempt_id: None,
+            model_round_id: None,
+            tool_batch_id: None,
+            command_runtime: None,
+            command_cwd: None,
             agent_id: None,
             origin: None,
             command: String::new(),
@@ -1350,6 +1435,8 @@ impl BackgroundCommandState {
                     MAX_LIST_TAIL_BYTES,
                 )?;
                 Ok(BackgroundCommandUiJob {
+                    activity_title: entry.metadata.presentation.as_ref().and_then(|p| p.activity_title.clone()),
+                    agent_intent: entry.metadata.presentation.as_ref().and_then(|p| p.agent_intent.clone()),
                     handle: snapshot.handle,
                     job_id: snapshot.job_id,
                     session_id: snapshot.session_id,
@@ -1540,14 +1627,29 @@ impl BackgroundCommandState {
     }
 }
 
-#[tauri::command(rename_all = "camelCase")]
+#[tauri::command(async, rename_all = "camelCase")]
 pub(crate) fn list_background_command_jobs(
     state: State<'_, BackgroundCommandState>,
+    paths: State<'_, crate::paths::CodeDwellerPaths>,
     session_id: String,
     workspace: Option<String>,
 ) -> Result<BackgroundCommandJobList, String> {
     let session_id = required_owner_part(session_id, "sessionId")?;
-    state.list_jobs(&session_id, workspace.as_deref())
+    let mut list = state.list_jobs(&session_id, workspace.as_deref())?;
+    // Older records predate presentation metadata. Recover only exact
+    // session/request/tool-call matches from the already-retained timeline.
+    if list.jobs.iter().any(|job| job.tool_call_id.is_some()
+        && (job.activity_title.is_none() || job.agent_intent.is_none())) {
+        if let Some(retained) = crate::sessions::background_task_presentations(&paths, &session_id) {
+            for job in &mut list.jobs {
+                let Some(id) = &job.tool_call_id else { continue; };
+                let Some(presentation) = retained.get(&(job.request_id.clone(), id.clone())) else { continue; };
+                if job.activity_title.is_none() { job.activity_title = presentation.activity_title.clone(); }
+                if job.agent_intent.is_none() { job.agent_intent = presentation.agent_intent.clone(); }
+            }
+        }
+    }
+    Ok(list)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1609,6 +1711,9 @@ fn validate_metadata(mut metadata: BackgroundCommandMetadata) -> Result<Backgrou
     metadata.session_id = required_owner_part(metadata.session_id, "sessionId")?;
     metadata.request_id = required_owner_part(metadata.request_id, "requestId")?;
     metadata.tool_call_id = trim_optional(metadata.tool_call_id);
+    metadata.attempt_id = trim_optional(metadata.attempt_id);
+    metadata.model_round_id = trim_optional(metadata.model_round_id);
+    metadata.tool_batch_id = trim_optional(metadata.tool_batch_id);
     metadata.agent_id = trim_optional(metadata.agent_id);
     metadata.origin = trim_optional(metadata.origin);
     metadata.workspace = trim_optional(metadata.workspace);
@@ -1881,6 +1986,11 @@ fn snapshot_entry(
         session_id: entry.metadata.session_id.clone(),
         request_id: entry.metadata.request_id.clone(),
         tool_call_id: entry.metadata.tool_call_id.clone(),
+        attempt_id: entry.metadata.attempt_id.clone(),
+        model_round_id: entry.metadata.model_round_id.clone(),
+        tool_batch_id: entry.metadata.tool_batch_id.clone(),
+        command_runtime: entry.metadata.command_runtime.clone(),
+        command_cwd: entry.metadata.command_cwd.clone(),
         agent_id: entry.metadata.agent_id.clone(),
         origin: entry.metadata.origin.clone(),
         command: entry.metadata.command.clone(),
@@ -2154,10 +2264,16 @@ mod tests {
 
     fn metadata(index: usize, workspace: Option<&str>) -> BackgroundCommandMetadata {
         BackgroundCommandMetadata {
+            presentation: None,
             execution_security: None,
             session_id: "sess-a".to_string(),
             request_id: format!("req-{index}"),
             tool_call_id: Some(format!("tool-{index}")),
+            attempt_id: Some(format!("attempt:{index}")),
+            model_round_id: Some(format!("round:{index}")),
+            tool_batch_id: Some(format!("batch:{index}")),
+            command_runtime: Some("flint".to_string()),
+            command_cwd: workspace.map(str::to_string),
             agent_id: Some("agent-a".to_string()),
             origin: Some("agent".to_string()),
             command: "echo durable".to_string(),
@@ -2390,7 +2506,23 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let state = BackgroundCommandState::default();
         state.initialize(directory.path().join("background-commands")).unwrap();
-        let prepared = state.prepare_managed_foreground(metadata(1, Some("E:/workspace"))).unwrap();
+        let mut job_metadata = metadata(1, Some("E:/workspace"));
+        job_metadata.command = format!("python -c \"{}\"\n# end", "x".repeat(4096));
+        let original_command = job_metadata.command.clone();
+        let target = crate::tool_timeline::ToolTargetView {
+            activity_title: Some("Checking disk storage".into()),
+            agent_intent: Some("Find large directories".into()),
+            ..Default::default()
+        };
+        let first = presentation_for_call(Some("sess-a"), Some("req-1"), Some("agent-a"), &target);
+        assert_eq!(first.activity_title.as_deref(), Some("Checking disk storage"));
+        let continued = crate::tool_timeline::ToolTargetView {
+            agent_intent: Some("Scan C drive".into()), ..Default::default()
+        };
+        job_metadata.presentation = Some(presentation_for_call(Some("sess-a"), Some("req-1"), Some("agent-a"), &continued));
+        assert!(presentation_for_call(Some("other-session"), Some("req-1"), Some("agent-a"), &continued).activity_title.is_none());
+        assert!(presentation_for_call(Some("sess-a"), Some("other-request"), Some("agent-a"), &continued).activity_title.is_none());
+        let prepared = state.prepare_managed_foreground(job_metadata).unwrap();
         let output = state.attach_process(&prepared.handle, 42).unwrap();
         state.append_stdout(&prepared.handle, b"durable tail").unwrap();
         state.promote_managed_foreground(&prepared.handle).unwrap();
@@ -2399,10 +2531,20 @@ mod tests {
 
         let restored = BackgroundCommandState::default();
         restored.initialize(directory.path().join("background-commands")).unwrap();
+        let list = restored.list_jobs("sess-a", Some("E:/workspace")).unwrap();
+        assert_eq!(list.jobs.len(), 1);
+        assert_eq!(list.jobs[0].activity_title.as_deref(), Some("Checking disk storage"));
+        assert_eq!(list.jobs[0].agent_intent.as_deref(), Some("Scan C drive"));
+        assert_eq!(list.jobs[0].command, original_command);
         let pending = restored.pending_terminal_notifications().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].status, "lost");
         assert_eq!(pending[0].tool_call_id.as_deref(), Some("tool-1"));
+        assert_eq!(pending[0].attempt_id.as_deref(), Some("attempt:1"));
+        assert_eq!(pending[0].model_round_id.as_deref(), Some("round:1"));
+        assert_eq!(pending[0].tool_batch_id.as_deref(), Some("batch:1"));
+        assert_eq!(pending[0].command_runtime.as_deref(), Some("flint"));
+        assert_eq!(pending[0].command_cwd.as_deref(), Some("E:/workspace"));
         assert_eq!(pending[0].agent_id.as_deref(), Some("agent-a"));
         assert_eq!(pending[0].origin.as_deref(), Some("agent"));
         assert_eq!(pending[0].output_details.stdout_tail, "durable tail");
@@ -2572,33 +2714,48 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let state = BackgroundCommandState::default();
         state.initialize(directory.path().join("background-commands")).unwrap();
-        let mut first_handle = String::new();
-        for index in 0..=MAX_TERMINAL_RECORDS {
-            let job = state
-                .prepare_managed_foreground(metadata(index, Some("E:/workspace")))
-                .unwrap();
-            state.mark_execution_running(&job.handle).unwrap();
-            state.promote_managed_foreground(&job.handle).unwrap();
-            state.finish(&job.handle, BackgroundCommandStatus::Completed, Some(0), None).unwrap();
-            assert!(state.begin_terminal_notification(&job.handle).unwrap());
-            state.acknowledge_terminal_notification(&job.handle).unwrap();
-            if index == 0 {
-                first_handle = job.handle;
+        let workspace = Some("E:/workspace");
+        let oldest = state.prepare_managed_foreground(metadata(0, workspace)).unwrap();
+        state.mark_execution_running(&oldest.handle).unwrap();
+        state.promote_managed_foreground(&oldest.handle).unwrap();
+        state.finish(&oldest.handle, BackgroundCommandStatus::Completed, Some(0), None).unwrap();
+        assert!(state.begin_terminal_notification(&oldest.handle).unwrap());
+        state.acknowledge_terminal_notification(&oldest.handle).unwrap();
+
+        // Seed the already completed history in one write, then exercise the real eviction.
+        {
+            let mut registry = state.inner.lock().unwrap();
+            let oldest_entry = registry.entries.get_mut(&oldest.handle).unwrap();
+            let mut template = oldest_entry.clone();
+            template.output_paths = None;
+            oldest_entry.finished_at = Some("2000-01-01T00:00:00Z".to_string());
+            for index in 1..MAX_TERMINAL_RECORDS {
+                let mut entry = template.clone();
+                entry.metadata = metadata(index, workspace);
+                registry.entries.insert(format!("cmd-{}", Uuid::new_v4()), entry);
             }
+            persist_registry(&registry).unwrap();
         }
-        for index in 300..600 {
-            let foreground = state
-                .prepare_managed_foreground(metadata(index, Some("E:/workspace")))
-                .unwrap();
-            state.mark_execution_running(&foreground.handle).unwrap();
-            state
-                .finish_foreground(&foreground.handle, BackgroundCommandStatus::Completed, Some(0), None)
-                .unwrap();
-        }
-        let list = state.list_jobs("sess-a", Some("E:/workspace")).unwrap();
-        assert_eq!(list.jobs.len(), MAX_TERMINAL_RECORDS);
-        assert!(list.has_history);
-        assert!(list.has_ever_backgrounded);
-        assert!(!list.jobs.iter().any(|job| job.handle == first_handle));
+
+        let overflow = state.prepare_managed_foreground(metadata(MAX_TERMINAL_RECORDS, workspace)).unwrap();
+        state.mark_execution_running(&overflow.handle).unwrap();
+        state.promote_managed_foreground(&overflow.handle).unwrap();
+        state.finish(&overflow.handle, BackgroundCommandStatus::Completed, Some(0), None).unwrap();
+        let before = state.list_jobs("sess-a", workspace).unwrap();
+        assert_eq!(before.jobs.len(), MAX_TERMINAL_RECORDS);
+        assert!(!before.jobs.iter().any(|job| job.handle == oldest.handle));
+        assert!(before.jobs.iter().any(|job| job.handle == overflow.handle));
+
+        let foreground = state.prepare_managed_foreground(metadata(MAX_TERMINAL_RECORDS + 1, workspace)).unwrap();
+        state.mark_execution_running(&foreground.handle).unwrap();
+        state
+            .finish_foreground(&foreground.handle, BackgroundCommandStatus::Completed, Some(0), None)
+            .unwrap();
+
+        let after = state.list_jobs("sess-a", workspace).unwrap();
+        assert!(after.has_history);
+        assert!(after.has_ever_backgrounded);
+        assert!(after.jobs.iter().map(|job| &job.handle).eq(before.jobs.iter().map(|job| &job.handle)));
+        assert!(!state.inner.lock().unwrap().entries.contains_key(&foreground.handle));
     }
 }

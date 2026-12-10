@@ -32,10 +32,11 @@ async fn run_frontier_fixture(fail_leaders: bool) -> (SearchSelection, Vec<Front
     };
     let events = Mutex::new(Vec::new());
     let result = run_candidate_flow(
-        SearchInput {
+        SearchInput {requested_minimum:0,
             baseline: &FRONTIER_BASELINE,
+            native_proportional: None,
             devices: &DEVICES,
-            contexts: adaptive_contexts(8192, true, 1_048_576, 1, &seeds),
+            contexts: adaptive_contexts(8192, true, 1_048_576, 1, &seeds, 0),
             seeds: &seeds,
             mode: "none".into(),
             explicit_pipeline: Some(false),
@@ -56,7 +57,7 @@ async fn run_frontier_fixture(fail_leaders: bool) -> (SearchSelection, Vec<Front
         &|| false,
         || async { Ok((free.clone(), host)) },
         || async { idle.clone() },
-        |family, history| {
+        |family,history,_minimum_history| {
             let events = &events;
             async move {
                 let first = &family[0];
@@ -238,9 +239,9 @@ async fn check_standby(case: StandbyCase) {
     let measured = Cell::new(false);
     let seq = Cell::new(0);
     let idle = BenchmarkEnvironment { pool: Default::default(), gpu_utilization: Some(vec![0, 0]) };
-    let result = run_candidate_flow(SearchInput {
-        baseline: &FRONTIER_BASELINE, devices: &DEVICES,
-        contexts: adaptive_contexts(8192, true, 1_048_576, 1, &seeds), seeds: &seeds,
+    let result = run_candidate_flow(SearchInput {requested_minimum:0,
+        baseline: &FRONTIER_BASELINE, native_proportional: None, devices: &DEVICES,
+        contexts: adaptive_contexts(8192, true, 1_048_576, 1, &seeds, 0), seeds: &seeds,
         mode: "none".into(), explicit_pipeline: requested, recommended: true,
         policy: "off", slots: 1, workload: FRONTIER_SUSTAINED, prior: None, requested: false,
         initial_free: initial.clone(), initial_host: host, rejected: &[], recheck: &[],
@@ -248,7 +249,7 @@ async fn check_standby(case: StandbyCase) {
         let mut free = initial.clone();
         if case == StandbyCase::LiveBudget && measured.get() { free[1] = tight; }
         Ok((free, host))
-    }, || async {idle.clone()}, |family,history| async move {
+    }, || async {idle.clone()}, |family,history,_minimum_history| async move {
         if family[0].split != FRONTIER_HISTORY { return Ok(DiscoveryOutcome { rejected: true, ..Default::default() }); }
         let screen = |ctx| {
             let mut c = family[0].clone(); c.context=ctx; assert_eq!(c.pipeline,requested);

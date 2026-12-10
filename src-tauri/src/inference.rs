@@ -25321,6 +25321,12 @@ fn subscription_response_tools(allowed_tools: &[String]) -> Vec<Value> {
                 "name": tool.name,
                 "description": tool.description,
                 "parameters": parameters,
+                // Responses defaults to strict-schema normalization when this
+                // is omitted, turning optional arguments into required ones.
+                // Preserve the registry/MCP schema on subscription and API
+                // Responses routes; execution validation and permissions stay
+                // independent of provider-side constrained generation.
+                "strict": false,
             })
         })
         .collect()
@@ -39997,6 +40003,75 @@ mod tests {
             default_reasoning_effort: None,
             discovered_reasoning: None,
         }
+    }
+
+    #[test]
+    fn model_routes_preserve_required_and_optional_tool_schema_contract() {
+        // Exercise the shared request builders, not a separately constructed
+        // approximation of the provider payload. Cover the complete available
+        // built-in registry and the same MCP exposure used for web research.
+        let server_id = "optional-schema-transport-test";
+        let mcp_names = crate::mcp::install_test_parallel_web_tools(server_id);
+        let definitions: Vec<_> = filtered_registry(&[]).into_iter()
+            .filter(|tool| !tool.name.starts_with(crate::mcp::MCP_TOOL_PREFIX)
+                || mcp_names.contains(&tool.name))
+            .collect();
+        let names: Vec<String> = definitions.iter().map(|tool| tool.name.clone()).collect();
+        let expected: BTreeMap<String, Value> = definitions.iter()
+            .map(|tool| (tool.name.clone(), tool_parameters(tool))).collect();
+        let messages = vec![json!({"role": "user", "content": "Discover the available MCP tools."})];
+        let params = GenerateParams::default();
+
+        let mut frontier_responses = frontier_test_route("openai");
+        if let GenerationRoute::Frontier { spec, .. } = &mut frontier_responses {
+            *spec = Some(crate::frontier::FrontierRouteSpec {
+                api_format: crate::frontier::FrontierApiFormat::OpenaiResponses,
+                api_key_required: true, vision: false, tools: true, reasoning: None,
+            });
+        }
+        assert!(frontier_responses.uses_responses_transport());
+        for route in [subscription_test_route(), frontier_responses] {
+            let body = subscription_responses_body(&route, &messages, true, &names, "", None,
+                None, None, ResponsesToolExposure::default()).unwrap();
+            let definitions = body["tools"].as_array().unwrap();
+            assert_eq!(definitions.len(), expected.len());
+            for tool in definitions {
+                let name = tool["name"].as_str().unwrap();
+                assert_eq!(tool["strict"], json!(false), "Responses must not normalize {name}");
+                assert_eq!(&tool["parameters"], &expected[name], "Responses schema changed for {name}");
+            }
+        }
+        // Chat Completions already defaults to non-strict tool calling. Keep
+        // that wire format for compatible gateways and the local runtime.
+        for route in [frontier_test_route("openai"), local_route()] {
+            let body = chat_completion_request_body(&route, &messages, &params, true, &names).unwrap();
+            let definitions = body["tools"].as_array().unwrap();
+            assert_eq!(definitions.len(), expected.len());
+            for tool in definitions {
+                let function = &tool["function"];
+                let name = function["name"].as_str().unwrap();
+                assert!(function.get("strict").is_none(), "unexpected protocol field for {name}");
+                assert_eq!(&function["parameters"], &expected[name], "Chat Completions schema changed for {name}");
+            }
+        }
+        for (definitions, field) in [(anthropic_tools(&names, false), "input_schema"), (google_tools(&names), "parameters")] {
+            assert_eq!(definitions.len(), expected.len());
+            for tool in definitions {
+                let name = tool["name"].as_str().unwrap();
+                assert!(tool.get("strict").is_none());
+                assert_eq!(&tool[field], &expected[name], "native provider schema changed for {name}");
+            }
+        }
+        let discovery = &expected["cave_tools_search"];
+        assert_eq!(discovery["properties"]["toolNames"]["minItems"], json!(1));
+        let required = discovery["required"].as_array().unwrap();
+        for field in ["family", "agentIntent", "activityTitle"] {
+            assert!(required.contains(&json!(field)));
+        }
+        for field in ["toolNames", "query", "limit"] {
+            assert!(!required.contains(&json!(field)));
+        }
+        crate::mcp::remove_test_tools(server_id);
     }
 
     #[test]

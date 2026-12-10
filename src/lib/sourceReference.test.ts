@@ -39,8 +39,11 @@ describe("assistant source references", () => {
     });
   });
 
-  test("does not treat a directory or ordinary prose as a source", () => {
-    expect(parseSourceReference("E:/repo/src")).toBeNull();
+  test("recognizes explicit local paths without treating ordinary prose as a source", () => {
+    expect(parseSourceReference("E:/repo/src")?.path).toBe("E:/repo/src");
+    expect(parseSourceReference("C:\\Users\\sampleuser\\.cache")?.path).toBe("C:\\Users\\sampleuser\\.cache");
+    expect(parseSourceReference("src", true)?.path).toBe("src");
+    expect(parseSourceReference("file:///C:/Users/sampleuser/.cache")?.path).toBe("C:/Users/sampleuser/.cache");
     expect(parseSourceReference("run_command")).toBeNull();
     expect(parseSourceReference("javascript:alert(1).md")).toBeNull();
     expect(parseSourceReference("data:text/plain,report.md")).toBeNull();

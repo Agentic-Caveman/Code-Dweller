@@ -59,8 +59,9 @@ function stripCitationBase(value: string): string {
   return value.slice(CITATION_BASE_ORIGIN.length).replace(/^\//, "");
 }
 
-/** Parse only citations that can navigate to a real file or web page. */
-export function parseSourceReference(href: string | null | undefined): SourceReference | null {
+/** Parse local file/directory and web references. Bare extensionless relative
+ * names are recognized only when the author supplied an explicit link. */
+export function parseSourceReference(href: string | null | undefined, explicitLink = false): SourceReference | null {
   if (!href?.trim()) return null;
   const decoded = decodeHref(stripCitationBase(href.trim().replace(/^<|>$/g, "")));
   if (/^https?:\/\//i.test(decoded)) return { url: decoded };
@@ -73,7 +74,7 @@ export function parseSourceReference(href: string | null | undefined): SourceRef
   if (/^--?[a-z][\w-]*(?:\s|=)/i.test(decoded)) return null;
   if (/^[a-z_][\w.-]*\s*=/i.test(decoded)) return null;
 
-  const withoutFileScheme = decoded.replace(/^file:\/\//i, "");
+  const withoutFileScheme = decoded.replace(/^file:\/\/\/(?=[a-z]:[\\/])/i, "").replace(/^file:\/\/(?=\/)/i, "");
   const location = lineSuffix(withoutFileScheme);
   const path = location.path.trim();
   if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return null;
@@ -83,7 +84,9 @@ export function parseSourceReference(href: string | null | undefined): SourceRef
   // extensions such as .7z valid for real archives.
   if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(basename)) return null;
   const looksLikeFilename = /\.[A-Za-z0-9_-]+$/.test(basename) || /^(Makefile|Dockerfile|LICENSE|README)$/i.test(basename);
-  if (!looksLikeFilename) return null;
+  const explicitLocalPath = /^(?:[a-z]:[\\/]|[\\/]|\.\.?[\\/])/i.test(path) || /[\\/]$/.test(path);
+  const explicitRelativePath = explicitLink && !/[:?#<>|*"\u0000-\u001f]/.test(path);
+  if (!looksLikeFilename && !explicitLocalPath && !explicitRelativePath) return null;
 
   return {
     path,

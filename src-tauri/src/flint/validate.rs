@@ -62,6 +62,8 @@ use super::{
 /// What Flint will do with an argv, decided once.
 pub enum ValidatedInvocation {
     Cp(CpPlan),
+    // Acceptance-only census variants; production dispatch owns the parsed plans.
+    Diff,
     Test(TestPlan),
     Sed(ValidatedSed),
     Sort(ValidatedSort),
@@ -75,6 +77,7 @@ pub enum ValidatedInvocation {
     /// interpretation, grew a second parser of its own (FLINT-WC-002).
     Wc(ValidatedWc),
     Cut(ValidatedCut),
+    Tr,
     Find(ValidatedFind),
     Xargs(ValidatedXargs),
     /// `None` when a required operand is missing; the builtin reports that as a
@@ -106,6 +109,7 @@ pub enum ValidatedInvocation {
     NoValidator,
 }
 
+#[cfg(code_dweller_internal_flint_oracle)]
 impl ValidatedInvocation {
     /// Where the child command's argv begins, for tools that wrap one.
     pub fn child_argv(&self) -> Option<&[String]> {
@@ -129,6 +133,7 @@ pub fn validate_builtin_argv(
         "sed" => ValidatedInvocation::Sed(builtins::validate_sed_argv(args)?),
         "sort" => ValidatedInvocation::Sort(builtins::validate_sort_argv(args)?),
         "cut" => ValidatedInvocation::Cut(coreutils::parse_cut(args)?),
+        "tr" => { coreutils::parse_tr(args)?; ValidatedInvocation::Tr },
         "find" => ValidatedInvocation::Find(coreutils::parse_find(args)?),
         "xargs" => ValidatedInvocation::Xargs(super::executor::parse_xargs(args)?),
         "timeout" => ValidatedInvocation::Timeout(super::executor::parse_timeout(args)?),
@@ -136,6 +141,9 @@ pub fn validate_builtin_argv(
         "zip" => ValidatedInvocation::Zip(archive::parse_zip(args)?),
         "unzip" => ValidatedInvocation::Unzip(archive::parse_unzip(args)?),
         "printf" => ValidatedInvocation::Printf(builtins::validate_printf_argv(args)?),
+        "dirname" => { builtins::dirname_operands(args)?; ValidatedInvocation::Unguarded },
+        "df" => { coreutils::df_args(args)?; ValidatedInvocation::FlagGuarded },
+        "ps" => { coreutils::validate_ps_args(args)?; ValidatedInvocation::FlagGuarded },
         "awk" => ValidatedInvocation::Awk(builtins::validate_awk_argv(args)?),
         // Flag-guarded builtins: run the same guard dispatch runs.
         //
@@ -174,8 +182,9 @@ pub fn validate_builtin_argv(
             builtins::parse_touch_args(args)?;
             ValidatedInvocation::FlagGuarded
         }
-        "cp" => ValidatedInvocation::Cp(builtins::parse_cp_args(args)?),
-        "test" | "[" => ValidatedInvocation::Test(builtins::parse_test_args(args)?),
+        "cp" | "copy" => ValidatedInvocation::Cp(builtins::parse_copy_args(name, args)?),
+        "diff" => { coreutils::parse_diff_args(args)?; ValidatedInvocation::Diff },
+        "test" | "[" => ValidatedInvocation::Test(builtins::parse_test_invocation(name, args)?),
         "cat" | "head" | "tail" | "uniq" | "du" | "tee" | "mv" => {
             builtins::validate_flag_guarded_argv(name, args)?;
             builtins::reject_extra_operands(name, args)?;
@@ -192,12 +201,12 @@ pub fn validate_builtin_argv(
         // given and reads only what it implements, so ACCEPTED is the honest
         // classification — but it is recorded as unguarded, because acceptance
         // proves nothing about support.
-        "echo" | "diff" | "tr" | "comm"
-        | "paste" | "nl" | "seq" | "sleep" | "date" | "basename" | "dirname" | "pwd"
-        | "realpath" | "readlink" | "stat" | "df" | "rev" | "which" | "type" | "ps"
+        "echo" | "comm"
+        | "paste" | "nl" | "seq" | "sleep" | "date" | "basename" | "pwd"
+        | "realpath" | "readlink" | "stat" | "rev" | "which" | "type"
         | "kill" | "exit" | "true" | "false" | ":"
         | "fetch" | "curl" | "wget" | "env" | "export" | "unset" | "cd"
-        | "move" | "ren" | "rename" | "copy" | "del" | "erase" | "md" | "dir"
+        | "move" | "ren" | "rename" | "del" | "erase" | "md" | "dir"
         | "findstr" => ValidatedInvocation::Unguarded,
         _ => ValidatedInvocation::NoValidator,
     })

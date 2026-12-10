@@ -91,6 +91,11 @@ pub enum IoFailure {
     NotFound,
     PermissionDenied,
     NotADirectory,
+    IsDirectory,
+    AlreadyExists,
+    SameFile,
+    DirectoryNotEmpty,
+    InvalidInput,
     Other,
 }
 
@@ -100,6 +105,9 @@ impl From<std::io::ErrorKind> for IoFailure {
             std::io::ErrorKind::NotFound => IoFailure::NotFound,
             std::io::ErrorKind::PermissionDenied => IoFailure::PermissionDenied,
             std::io::ErrorKind::NotADirectory => IoFailure::NotADirectory,
+            std::io::ErrorKind::IsADirectory => IoFailure::IsDirectory,
+            std::io::ErrorKind::AlreadyExists => IoFailure::AlreadyExists,
+            std::io::ErrorKind::DirectoryNotEmpty => IoFailure::DirectoryNotEmpty,
             _ => IoFailure::Other,
         }
     }
@@ -234,6 +242,20 @@ pub(crate) struct PartialExecutionOutput {
     pub stderr: Vec<u8>,
 }
 
+/// Proof that a mutation failed at an ordinary operand boundary, before
+/// publication, or in one atomic namespace operation. A raw OS error alone
+/// is not proof: host authorization and transaction failures can carry an
+/// OS error too. Only the IO implementation may attach this internal tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MutationOperand {
+    Target,
+    Source,
+    Destination,
+    BlockingAncestor(PathBuf),
+    DirectoryDestination,
+    SelfTree,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlintError {
@@ -253,12 +275,20 @@ pub struct FlintError {
     pub partial_mutations: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_result: Option<Box<FlintExecutionResult>>,
+    /// Shell-language termination status, independent of a native process.
+    /// Absent for policy, containment, capability and infrastructure errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_exit_code: Option<i32>,
+    #[serde(skip)]
+    pub(crate) required_parameter_failure: bool,
     #[serde(skip)]
     pub(crate) partial_output: Option<PartialExecutionOutput>,
     /// Internal distinction between an individual path denial and loss of
     /// the read authority needed by the entire execution.
     #[serde(skip)]
     pub(crate) read_authority_unavailable: bool,
+    #[serde(skip)]
+    pub(crate) mutation_operand: Option<MutationOperand>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,8 +330,11 @@ impl FlintError {
             io_failure: None,
             partial_mutations: Vec::new(),
             execution_result: None,
+            shell_exit_code: None,
+            required_parameter_failure: false,
             partial_output: None,
             read_authority_unavailable: false,
+            mutation_operand: None,
         }
     }
 
@@ -319,8 +352,11 @@ impl FlintError {
             io_failure: None,
             partial_mutations: Vec::new(),
             execution_result: None,
+            shell_exit_code: None,
+            required_parameter_failure: false,
             partial_output: None,
             read_authority_unavailable: false,
+            mutation_operand: None,
         }
     }
 
@@ -335,15 +371,39 @@ impl FlintError {
             io_failure: None,
             partial_mutations: Vec::new(),
             execution_result: None,
+            shell_exit_code: None,
+            required_parameter_failure: false,
             partial_output: None,
             read_authority_unavailable: false,
+            mutation_operand: None,
         }
+    }
+
+    pub(crate) fn required_parameter(message: String, stderr: Vec<u8>) -> Self {
+        let mut error = Self::runtime(FlintErrorCode::ExpansionFailed, message);
+        error.shell_exit_code = Some(127);
+        error.required_parameter_failure = true;
+        error.with_partial_output(Vec::new(), stderr)
     }
 
     /// Attach the filesystem reason. Used only by the IO layer, at the one
     /// place a `std::io::Error` is converted.
     pub fn with_io_failure(mut self, failure: IoFailure) -> Self {
         self.io_failure = Some(failure);
+        self
+    }
+
+    pub(crate) fn at_mutation_operand(mut self, operand: MutationOperand) -> Self {
+        // PermissionDenied can originate from the host's write/delete
+        // authorization. Other can represent a failed journal or lost
+        // authority. Neither is a recoverable shell operand error.
+        if self.code == FlintErrorCode::ExecutionFailed && self.partial_mutations.is_empty()
+            && matches!(self.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory |
+                IoFailure::IsDirectory | IoFailure::AlreadyExists | IoFailure::SameFile |
+                IoFailure::DirectoryNotEmpty | IoFailure::InvalidInput))
+            && self.mutation_operand.is_none() {
+            self.mutation_operand = Some(operand);
+        }
         self
     }
 

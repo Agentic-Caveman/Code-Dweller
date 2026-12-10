@@ -296,7 +296,7 @@ impl CapabilityManifest {
             return Ok(Self::empty(config_dir));
         }
 
-        let body = io.read_to_string(&path)?;
+        let body = io.read_physical_to_string(&path)?;
         let wire = serde_json::from_str::<CapabilityManifestWire>(&body).map_err(|error| {
             FlintError::runtime(
                 FlintErrorCode::CapabilityDenied,
@@ -516,8 +516,11 @@ impl CapabilityManifest {
                 ),
                 partial_mutations: Vec::new(),
                 execution_result: None,
+                shell_exit_code: None,
+                required_parameter_failure: false,
                 partial_output: None,
                 read_authority_unavailable: false,
+                mutation_operand: None,
             });
         }
         // C15 ordering, from strongest claim to weakest:
@@ -652,8 +655,11 @@ impl CapabilityManifest {
                 ),
                 partial_mutations: Vec::new(),
                 execution_result: None,
+                shell_exit_code: None,
+                required_parameter_failure: false,
                 partial_output: None,
                 read_authority_unavailable: false,
+                mutation_operand: None,
             });
         }
         // (C15 note: the unconditional `alias_steer` and the `preference_steer`
@@ -1138,13 +1144,14 @@ mod tests {
 
         fn commit_write_bound(
             &self,
-            _target: &mut crate::flint::io::FlintBoundFile,
-            _bytes: &[u8],
-        ) -> std::io::Result<()> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "workspace mutation broker rejected runtime file",
-            ))
+            request: crate::flint::io::BoundWriteRequest<'_>,
+        ) -> Result<(), crate::flint::FlintError> {
+            request.execute(|target, _intent| Err(crate::flint::io::io_error(
+                "write", target.logical_path(), std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "workspace mutation broker rejected runtime file",
+                ),
+            )))
         }
 
         fn authorize_egress(&self, _url: &str, _url_host: &str) -> Result<(), String> {

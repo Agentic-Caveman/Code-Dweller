@@ -4,7 +4,6 @@ import {
   useContext,
   useCallback,
   useMemo,
-  useState,
   isValidElement,
   type ComponentPropsWithoutRef,
   type MouseEvent as ReactMouseEvent,
@@ -25,7 +24,6 @@ import { deliverableFromPath, isHtmlDeliverable, repairVaultedDocumentLinksForDi
 import { planProjectionForSession, usePlanArtifactStore } from "../../stores/planArtifactStore";
 import { requestBrowserLocalOpen } from "../../lib/browserLocalOpen";
 import { openCodeSurface } from "../../lib/openWorkspaceSurface";
-import { authorizedSourcePath } from "../../lib/sourceFileActions";
 import { citationSelectionMarkdown } from "../../lib/citationSelectionClipboard";
 import { CavemanCodeBlock } from "./CavemanCodeBlock";
 
@@ -43,7 +41,7 @@ function sourceLabelText(node: ReactNode): string {
   return "";
 }
 function sourceCopyKey(href: string, label: string): string {
-  const reference = parseSourceReference(href);
+  const reference = parseSourceReference(href, true);
   return JSON.stringify([
     reference?.path ?? reference?.url ?? href,
     reference?.lineStart ?? null,
@@ -80,7 +78,6 @@ const ChatMessageMarkdownRenderer = memo(function ChatMessageMarkdownRenderer({
   const chatStore = useChatHistoryStoreForSurface();
   const sessionId = chatStore((state) => state.sessionId);
   const workspaceRoot = chatStore((state) => state.workspaceRoot);
-  const [resolvedTitles, setResolvedTitles] = useState<Record<string, string>>({});
   const createdPaths = usePlanArtifactStore((state) => planProjectionForSession(state, sessionId).createdPaths);
   const renderedContent = useMemo(
     () => repairVaultedDocumentLinksForDisplay(content, createdPaths),
@@ -103,7 +100,7 @@ const ChatMessageMarkdownRenderer = memo(function ChatMessageMarkdownRenderer({
   const explicitFileByName = useMemo(() => {
     const matches = new Map<string, string | null>();
     for (const [, , href] of content.matchAll(/\[([^\]]+)\]\(([^\s)]+)\)/g)) {
-      const source = parseSourceReference(href);
+      const source = parseSourceReference(href, true);
       if (!source?.path) continue;
       const name = source.path.split(/[\\/]/).pop()?.toLowerCase();
       if (!name) continue;
@@ -119,11 +116,11 @@ const ChatMessageMarkdownRenderer = memo(function ChatMessageMarkdownRenderer({
     return workspaceRoot.replace(/[\\/]$/, "") + "/" + path.replace(/^[\\/]/, "");
   }, [workspaceRoot]);
   const handleSourceLink = useCallback((href: string): boolean => {
-    const reference = parseSourceReference(href);
+    const reference = parseSourceReference(href, true);
     if (!reference || !sessionId) return false;
     if (reference.path && reference.lineStart === undefined) {
       const artifact = deliverableFromPath(reference.path);
-      if (artifact && isHtmlDeliverable(artifact)) {
+      if (artifact && isHtmlDeliverable(artifact) && createdPaths.some((path) => path.replace(/\\/g, "/").toLowerCase() === resolveLocalPath(reference.path!).replace(/\\/g, "/").toLowerCase())) {
         requestBrowserLocalOpen(resolveLocalPath(reference.path), sessionId);
         void openPanelDocked("browser", sessionId).catch((error) =>
           console.error("[citation] failed to open HTML result:", error));
@@ -149,15 +146,7 @@ const ChatMessageMarkdownRenderer = memo(function ChatMessageMarkdownRenderer({
       openCodeSurface,
     ).catch((error) => console.error("[citation] failed to open source:", error));
     return true;
-  }, [resolveLocalPath, sessionId, workspaceRoot]);
-  const onSourceHover = useCallback((href: string) => {
-    const reference = parseSourceReference(href);
-    if (!reference?.path || !sessionId || resolvedTitles[href]) return;
-    void authorizedSourcePath(href, sessionId).then(
-      ({ absolute }) => setResolvedTitles((previous) => ({ ...previous, [href]: absolute })),
-      () => { /* A missing/foreign path retains the original citation tooltip. */ },
-    );
-  }, [resolvedTitles, sessionId]);
+  }, [createdPaths, resolveLocalPath, sessionId, workspaceRoot]);
   const components = useMemo(() => ({
     // Streamdown marks fenced code via the enclosing <pre> (data-block).
     // Render those with the same Shiki-powered surface as OpenUI, while
@@ -182,8 +171,7 @@ const ChatMessageMarkdownRenderer = memo(function ChatMessageMarkdownRenderer({
           {...props}
           href={href}
           onClick={onClick}
-          onMouseEnter={href ? () => onSourceHover(href) : undefined}
-          title={href ? (resolvedTitles[href] ?? parseSourceReference(href)?.path ?? href) : undefined}
+          title={href ? (parseSourceReference(href, true)?.path ?? href) : undefined}
           data-context-session-id={href ? sessionId ?? undefined : undefined}
           data-source-markdown={href ? (authoredLinks.get(sourceCopyKey(href, sourceLabelText(children))) ??
             `[${sourceLabelText(children)}](${href.startsWith(CITATION_BASE_ORIGIN) ? href.slice(CITATION_BASE_ORIGIN.length).replace(/^\//, "") : href})`) : undefined}
@@ -222,10 +210,9 @@ const ChatMessageMarkdownRenderer = memo(function ChatMessageMarkdownRenderer({
             href="#"
             onClick={(event) => {
               event.preventDefault();
-              handleSourceLink(resolvedPath ?? value);
+              handleSourceLink(resolvedPath && resolvedPath !== reference?.path ? resolvedPath : value);
             }}
-            onMouseEnter={() => onSourceHover(resolvedPath ?? value)}
-            title={resolvedTitles[resolvedPath ?? value] ?? resolvedPath}
+            title={resolvedPath}
             data-source-reference-path={resolvedPath}
             data-context-session-id={sessionId}
             data-source-markdown={`\`${value}\``}
@@ -241,7 +228,7 @@ const ChatMessageMarkdownRenderer = memo(function ChatMessageMarkdownRenderer({
         </code>
       );
     },
-  }), [authoredLinks, explicitFileByName, handleSourceLink, onSourceHover, resolvedTitles, sessionId]);
+  }), [authoredLinks, explicitFileByName, handleSourceLink, sessionId]);
 
   return (
     <>

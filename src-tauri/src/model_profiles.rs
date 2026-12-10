@@ -160,7 +160,11 @@ fn inference_launch_profile_value(profile: &ModelProfile) -> CommandResult<Value
         // Compare the effective server allocation, not the raw slider value.
         map.insert("ctxSize".to_string(), json!(context_max));
         map.insert("fitTarget".to_string(), json!(fit_target));
-        if map.get("gpuLayersMode").and_then(Value::as_str) == Some("adaptive") {
+        if map.get("contextMode").and_then(Value::as_str)!=Some("recommended")
+            || !matches!(map.get("gpuLayersMode").and_then(Value::as_str),Some("adaptive" | "adaptive_ram")) {
+            map.remove("recommendedMinContext");
+        }
+        if matches!(map.get("gpuLayersMode").and_then(Value::as_str),Some("adaptive" | "adaptive_ram")) {
             // Match the actual launch geometry, not inactive manual settings.
             map.insert("splitMode".into(), json!("layer"));
             map.insert("mainGpu".into(), json!(DEFAULT_MAIN_GPU));
@@ -441,15 +445,26 @@ pub struct ModelProfileSaveResult {
 }
 
 #[tauri::command]
-pub fn load_model_profile(
+pub async fn load_model_profile(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     model_id: String,
 ) -> CommandResult<ModelProfile> {
-    profile_for_launch(&app, paths.inner(), &model_id)
+    profile_for_launch(&app, paths.inner(), &model_id).await
 }
 
-pub(crate) fn profile_for_launch(
+pub(crate) async fn profile_for_launch(
+    app: &AppHandle, paths: &CodeDwellerPaths, model_id: &str,
+) -> CommandResult<ModelProfile> {
+    let app = app.clone();
+    let paths = paths.clone();
+    let model_id = model_id.to_owned();
+    // New profiles may need to verify the installed CUDA binaries. Never
+    // perform that filesystem/cryptographic work on the native UI thread.
+    run_profile_blocking(move || profile_for_launch_sync(&app, &paths, &model_id)).await
+}
+
+fn profile_for_launch_sync(
     app: &AppHandle, paths: &CodeDwellerPaths, model_id: &str,
 ) -> CommandResult<ModelProfile> {
     validate_model_id(model_id)?;
@@ -580,15 +595,17 @@ pub(crate) fn patch_tool_transport_probe_sync(
 }
 
 fn normalize_profile(profile: ModelProfile) -> ModelProfile {
+    let direct_ram = profile.gpu_layers_mode.as_deref() == Some("adaptive_ram");
+    let direct_policy = direct_ram.then(||profile.effective_adaptive_ram_mode().to_owned());
     ModelProfile {
         n_gpu_layers: Some(profile.n_gpu_layers.unwrap_or(0)),
         gpu_layers_mode: Some(
             non_empty(profile.gpu_layers_mode)
-                .filter(|value| matches!(value.as_str(), "manual" | "auto" | "adaptive" | "all"))
+                .filter(|value| matches!(value.as_str(), "manual" | "auto" | "adaptive" | "adaptive_ram" | "all"))
                 .unwrap_or_else(|| DEFAULT_GPU_LAYERS_MODE.to_string()),
         ),
-        adaptive_ram_offload: profile.adaptive_ram_offload,
-        adaptive_ram_mode: non_empty(profile.adaptive_ram_mode).filter(|s|matches!(s.as_str(),"light"|"balanced"|"aggressive"|"off")),
+        adaptive_ram_offload: if direct_ram {Some(true)} else {profile.adaptive_ram_offload},
+        adaptive_ram_mode: direct_policy.or_else(||non_empty(profile.adaptive_ram_mode).filter(|s|matches!(s.as_str(),"light"|"balanced"|"aggressive"|"off"))),
         pipeline_parallelism: profile.pipeline_parallelism,
         tensor_split: profile
             .tensor_split
@@ -607,6 +624,7 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         main_gpu: Some(profile.main_gpu.unwrap_or(DEFAULT_MAIN_GPU)),
         ctx_size: Some(profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE)),
         context_mode: non_empty(profile.context_mode).filter(|v|v=="recommended"),
+        recommended_min_context: profile.recommended_min_context.filter(|n|*n>0),
         threads: profile.threads,
         mmproj: non_empty(profile.mmproj),
         vision: profile.vision,
@@ -622,6 +640,9 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         batch_size: Some(profile.batch_size.unwrap_or(DEFAULT_BATCH_SIZE)),
         ubatch_size: Some(profile.ubatch_size.unwrap_or(DEFAULT_UBATCH_SIZE)),
         seed: profile.seed,
+        lookup_table_placement: non_empty(profile.lookup_table_placement).filter(|s|matches!(s.as_str(),"ram"|"ssd"|"hybrid")),
+        lookup_cache_ram_mib: profile.lookup_cache_ram_mib,
+        lookup_cache_gpu_mib: profile.lookup_cache_gpu_mib,
         mmap: Some(profile.mmap.unwrap_or(DEFAULT_MMAP)),
         mlock: Some(profile.mlock.unwrap_or(false)),
         parallel: Some(

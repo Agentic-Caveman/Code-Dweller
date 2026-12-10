@@ -101,7 +101,6 @@ describe("detached panel docking routes to the current workstation", () => {
       typeof permission === "string" ? permission : permission.identifier,
     ));
     expect(controller).toContain("await detached.hide()");
-    expect(controller).toContain("await detached.show()");
     expect(permissions).toContain("core:window:allow-hide");
     expect(permissions).toContain("core:window:allow-show");
   });

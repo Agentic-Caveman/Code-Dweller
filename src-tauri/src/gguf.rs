@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
@@ -524,6 +524,50 @@ pub fn read_dominant_tensor_type(path: &Path) -> Option<String> {
     ggml_type_name(dominant).map(str::to_string)
 }
 
+/// A detached NextN/MTP file may retain the parent architecture and its
+/// original block numbering/count. Identify it by the actual tensor directory:
+/// every present transformer block belongs to a prediction head. A complete
+/// model with embedded heads also contains ordinary transformer blocks.
+/// Read descriptors only, never the weight payload. Split GGUF shards are
+/// not standalone files and must not be mistaken for detached heads.
+pub(crate) fn has_only_mtp_blocks(path: &Path) -> Option<bool> {
+    let mut reader = BufReader::with_capacity(1 << 20, File::open(path).ok()?);
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).ok()?;
+    if &magic != MAGIC { return None; }
+    let version = read_u32(&mut reader)?;
+    if !matches!(version, 2 | 3) { return None; }
+    let tensor_count = read_u64(&mut reader)?;
+    let kv_count = read_u64(&mut reader)?;
+    for _ in 0..kv_count {
+        let key = read_gguf_string(&mut reader)?;
+        if matches!(key.as_str(), "split.no" | "split.count" | "split.tensors.count") {
+            return Some(false);
+        }
+        let value_type = read_u32(&mut reader)?;
+        skip_value(&mut reader, value_type)?;
+    }
+
+    let mut blocks = HashSet::new();
+    let mut prediction_blocks = HashSet::new();
+    for _ in 0..tensor_count {
+        let name = read_gguf_string(&mut reader)?;
+        let dimensions = read_u32(&mut reader)?;
+        if dimensions > 4 { return None; }
+        for _ in 0..dimensions { read_u64(&mut reader)?; }
+        read_u32(&mut reader)?; // tensor type
+        read_u64(&mut reader)?; // data offset
+        if let Some((index, suffix)) = name.strip_prefix("blk.").and_then(|s| s.split_once('.')) {
+            let index = index.parse::<u32>().ok()?;
+            blocks.insert(index);
+            if suffix.starts_with("nextn.") {
+                prediction_blocks.insert(index);
+            }
+        }
+    }
+    Some(!prediction_blocks.is_empty() && blocks == prediction_blocks)
+}
+
 /// `ggml_type`, the per-tensor encoding.
 fn ggml_type_name(value: u32) -> Option<&'static str> {
     Some(match value {
@@ -577,7 +621,7 @@ fn skip_gguf_string(reader: &mut BufReader<File>) -> Option<()> {
 /// A plain `Seek` drops it on every call, which for a six-figure tokenizer
 /// vocabulary is a syscall per token.
 fn skip_bytes(reader: &mut BufReader<File>, count: u64) -> Option<()> {
-    reader.seek_relative(count as i64).ok()?;
+    reader.seek_relative(i64::try_from(count).ok()?).ok()?;
     Some(())
 }
 
@@ -600,7 +644,7 @@ fn skip_value(reader: &mut BufReader<File>, value_type: u32) -> Option<()> {
             // elements are one seek for the whole run; only strings have to be
             // stepped through individually.
             match fixed_width(element_type) {
-                Some(width) => skip_bytes(reader, count * width as u64)?,
+                Some(width) => skip_bytes(reader, count.checked_mul(width as u64)?)?,
                 None => {
                     for _ in 0..count {
                         skip_value(reader, element_type)?;

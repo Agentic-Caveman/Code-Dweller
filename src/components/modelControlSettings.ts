@@ -1,17 +1,25 @@
 import type { ModelProfile } from "../ipc/sidecar";
 export { resolveKvContext, type KvMode, type ResolvedKvContext } from "./vramModel";
 
+export function isAdaptivePlacement(mode: ModelProfile["gpuLayersMode"]): boolean {
+  return mode === "adaptive" || mode === "adaptive_ram";
+}
+
+export const RAM_OFFLOAD_POLICIES = ["light", "balanced", "aggressive"];
+export const RAM_OFFLOAD_LABELS = ["Light", "Balanced", "Aggressive"];
+
 export function effectiveAdaptiveRamMode(profile: ModelProfile): NonNullable<ModelProfile["adaptiveRamMode"]> {
-  if (profile.gpuLayersMode !== "adaptive" || profile.adaptiveRamOffload !== true) return "off";
+  if (profile.gpuLayersMode === "adaptive_ram") return profile.adaptiveRamMode && profile.adaptiveRamMode !== "off" ? profile.adaptiveRamMode : "light";
+  if (!isAdaptivePlacement(profile.gpuLayersMode) || profile.adaptiveRamOffload !== true) return "off";
   return profile.adaptiveRamMode ?? "balanced";
 }
 
 export function effectiveSplitMode(profile: ModelProfile): NonNullable<ModelProfile["splitMode"]> {
-  return profile.gpuLayersMode === "adaptive" ? "layer" : profile.splitMode ?? "layer";
+  return isAdaptivePlacement(profile.gpuLayersMode) ? "layer" : profile.splitMode ?? "layer";
 }
 
 export function disabledSplitModes(profile: ModelProfile): readonly string[] {
-  return profile.gpuLayersMode === "adaptive" ? ["row", "tensor", "none"] : [];
+  return isAdaptivePlacement(profile.gpuLayersMode) ? ["row", "tensor", "none"] : [];
 }
 
 export const localMccLayoutSections = [
@@ -135,4 +143,55 @@ export function normalizeOptionalInteger(value: number, min?: number, max?: numb
 
 export function normalizeSpecDraftNMax(value: number): number {
   return Math.min(MAX_SPEC_DRAFT_N_MAX, Math.max(MIN_SPEC_DRAFT_N_MAX, Math.floor(Number.isFinite(value) ? value : 2)));
+}
+
+export function samePlacementProfile(left: ModelProfile, right: ModelProfile) {
+  return JSON.stringify(placementProfileKey(left)) === JSON.stringify(placementProfileKey(right));
+}
+
+export function placementProfileKey(profile: ModelProfile) {
+  return {
+    nGpuLayers: Number(profile.nGpuLayers ?? 0),
+    gpuLayersMode: profile.gpuLayersMode ?? "manual",
+    adaptiveRamOffload: effectiveAdaptiveRamMode(profile) !== "off",
+    adaptiveRamMode: effectiveAdaptiveRamMode(profile),
+    contextMode: profile.contextMode ?? "custom",
+    recommendedMinContext: profile.contextMode === "recommended" && isAdaptivePlacement(profile.gpuLayersMode) ? profile.recommendedMinContext || null : null,
+    tensorSplit: profile.tensorSplit ?? null,
+    splitMode: effectiveSplitMode(profile),
+    mainGpu: isAdaptivePlacement(profile.gpuLayersMode) ? 0 : Number(profile.mainGpu ?? 0),
+    ctxSize: Number(profile.ctxSize ?? 4096),
+    cacheTypeK: profile.cacheTypeK ?? "f16",
+    cacheTypeV: profile.cacheTypeV ?? "f16",
+    batchSize: Number(profile.batchSize ?? 2048),
+    ubatchSize: Number(profile.ubatchSize ?? 512),
+    parallel: Number(profile.parallel ?? profile.parallelSlots ?? 1),
+    kvMode: profile.kvMode ?? "unified",
+    contextPerSlot: Number(profile.contextPerSlot ?? 0),
+    flashAttention: Boolean(profile.flashAttention ?? true),
+    fit: Boolean(profile.fit ?? true),
+    fitTarget: isAdaptivePlacement(profile.gpuLayersMode) ? 0 : Number(profile.fitTarget ?? 0),
+    pipelineParallelism: profile.pipelineParallelism === undefined ? false : profile.pipelineParallelism,
+    lookupTablePlacement: profile.lookupTablePlacement ?? "auto",
+    lookupCacheRamMib: profile.lookupTablePlacement === "hybrid" ? profile.lookupCacheRamMib ?? 0 : 0,
+    lookupCacheGpuMib: profile.lookupTablePlacement === "hybrid" ? profile.lookupCacheGpuMib ?? 0 : 0,
+    mmproj: profile.mmproj ?? null,
+    embeddingModelId: profile.embeddingModelId ?? null,
+    embeddingMode: Boolean(profile.embeddingMode ?? false),
+    specType: profile.specType ?? "disabled",
+    specDraftModel: profile.specDraftModel ?? null,
+    specDraftNMax: Math.min(20, Math.max(1, Number(profile.specDraftNMax ?? 16))),
+    // Null-preserving, like the launcher: an unset knob is a distinct state
+    // from one that happens to equal llama.cpp's default, so re-planning is
+    // triggered by the user setting it, not by the number it lands on.
+    specNgramModNMatch: profile.specNgramModNMatch ?? null,
+    specNgramModNMin: profile.specNgramModNMin ?? null,
+    specNgramModNMax: profile.specNgramModNMax ?? null,
+    moeCacheMib: profile.moeCacheMib ?? null,
+    nCpuMoe: profile.nCpuMoe ?? null,
+    moeCacheProfile: profile.moeCacheProfile ?? null,
+    moeCacheSlots: profile.moeCacheSlots ?? null,
+    moeCacheMultiGpu: profile.moeCacheMultiGpu ?? false,
+    schedAsyncCpu: profile.schedAsyncCpu ?? false,
+  };
 }

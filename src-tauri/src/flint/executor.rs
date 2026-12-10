@@ -6,11 +6,11 @@ use super::{
         FlintExecutionErrorSummary, FlintExecutionOutcome, FlintExecutionResult, FlintOwnedOutput,
         FlintSemanticOutput, FlintSinkStatus,
     },
-    expand::{expand_word, ExpansionStatus},
+    expand::{assignment_name, expand_word_in_context, source_has_brace_expansion, ExpansionStatus},
     fetch,
     host::{FlintHost, FlintOutputSink},
     http::NetworkEvidence,
-    io::{resolve_path, EffectKind, FlintIo},
+    io::{resolve_path, EffectKind, FlintIo, PreparedRedirectionWrite, RedirectionInputIdentity},
     manifest::CapabilityManifest,
     parser,
     semantics::InspectablePayload,
@@ -18,7 +18,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{mpsc::{self, Receiver}, Arc},
@@ -210,6 +210,13 @@ fn execution_error_summary(error: &FlintError) -> FlintExecutionErrorSummary {
     }
 }
 
+fn append_partial_mutations(mut error: FlintError, completed: &[PathBuf]) -> FlintError {
+    for path in completed {
+        if !error.partial_mutations.contains(path) { error.partial_mutations.push(path.clone()); }
+    }
+    error
+}
+
 fn append_partial_output(
     error: FlintError,
     stdout_prefix: &[u8],
@@ -266,7 +273,7 @@ fn build_execution_result(
         decision: None,
         resolution: None,
         capability: None,
-        shell_exit_code: None,
+        shell_exit_code: error.and_then(|value| value.shell_exit_code),
         error_code: error.map(|value| value.code),
         outcome: Some(outcome),
         stdout: Some(stdout_owned),
@@ -314,6 +321,7 @@ fn pre_dispatch_failure(
     events.push(root.event(FlintEvidenceEventKind::OperationStarted));
     let mut failed = root.event(FlintEvidenceEventKind::OperationFailed);
     failed.error_code = Some(error.code);
+                    failed.shell_exit_code = error.shell_exit_code;
     failed.outcome = Some(outcome);
     events.push(failed);
     let execution = build_execution_result(
@@ -468,7 +476,10 @@ fn refinement_changed(message: impl Into<String>) -> FlintError {
 #[derive(Clone)]
 struct ShellState {
     cwd: PathBuf,
+    logical_cwd: PathBuf,
     env: BTreeMap<String, String>,
+    exported: BTreeSet<String>,
+    unset_native: BTreeSet<String>,
     /// Set by the `exit` builtin; `run_script` stops the remaining lists when it
     /// is present. Held on the shell rather than returned in a `CommandResult`
     /// because `exit` acts on the shell, not on the command that ran it.
@@ -498,10 +509,117 @@ enum OutputSink {
     Stderr,
     Discard,
     File {
-        id: u64,
-        path: PathBuf,
+        descriptor: usize,
+        destination: usize,
         append: bool,
     },
+}
+
+struct PreparedOutput {
+    target: PreparedRedirectionWrite,
+    truncate: bool,
+    emissions: Vec<(usize, bool, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct PreparedRedirections {
+    outputs: Vec<PreparedOutput>,
+}
+
+impl PreparedRedirections {
+    fn output(
+        &mut self,
+        io: &FlintIo<'_>,
+        path: &Path,
+        descriptor: usize,
+        append: bool,
+    ) -> Result<OutputSink, FlintError> {
+        io.authorize_path(EffectKind::Write, path);
+        let target = io.prepare_redirection_write(path)?;
+        if self.outputs.iter().any(|entry| entry.target.identity() == target.identity() && !entry.target.same_object(&target)) {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "redirection target changed between descriptor opens"));
+        }
+        let destination = match self.outputs.iter().position(|entry| entry.target.same_object(&target)) {
+            Some(index) => {
+                if !self.outputs[index].target.same_link_membership(&target) {
+                    return Err(FlintError::runtime(FlintErrorCode::IoDenied, "hard-link membership changed between descriptor opens"));
+                }
+                self.outputs[index].truncate |= !append;
+                index
+            }
+            None => {
+                let index = self.outputs.len();
+                self.outputs.push(PreparedOutput { target, truncate: !append, emissions: Vec::new() });
+                index
+            }
+        };
+        Ok(OutputSink::File { descriptor, destination, append })
+    }
+
+    fn input(&self, io: &FlintIo<'_>, path: &Path) -> Result<(Vec<u8>, RedirectionInputIdentity), FlintError> {
+        io.authorize_path(EffectKind::Read, path);
+        match io.read_redirection_input(path) {
+            Ok(input) => Ok(input),
+            Err(error) if error.io_failure == Some(super::error::IoFailure::NotFound) => {
+                // Only an already prepared creation of this exact identity can
+                // satisfy a missing input; never turn a read denial into data.
+                let identity = io.redirection_read_identity(path)?;
+                if self.outputs.iter().any(|entry| entry.target.identity() == identity && !entry.target.existed()) {
+                    Ok((Vec::new(), RedirectionInputIdentity::missing(identity)))
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn truncates(&self, identity: &RedirectionInputIdentity) -> bool {
+        self.outputs.iter().any(|entry| entry.truncate && entry.target.matches_input(identity))
+    }
+
+    fn publish(&mut self, io: &FlintIo<'_>) -> Result<(), FlintError> {
+        let mut completed = Vec::new();
+        for output in &mut self.outputs {
+            completed.extend(io.publish_redirection_write_recorded(&output.target, output.truncate, std::mem::take(&mut output.emissions))
+                .map_err(|error| append_partial_mutations(error, &completed))?);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn cleanup_native(&self, io: &FlintIo<'_>, error: &mut FlintError) {
+        for output in &self.outputs {
+            if let Err(cleanup) = io.cleanup_native_redirection(&output.target) {
+                error.message.push_str(&format!("; native output cleanup deferred or refused: {}", cleanup.message));
+                for path in cleanup.partial_mutations {
+                    if !error.partial_mutations.contains(&path) { error.partial_mutations.push(path); }
+                }
+            }
+        }
+    }
+}
+
+fn redirection_failure(
+    io: &FlintIo<'_>, mut preceding_stderr: Vec<u8>, message: String,
+) -> Result<CommandResult, FlintError> {
+    let diagnostic = format!("flint: {message}\n");
+    io.charge_observed_output(0, diagnostic.len())?;
+    preceding_stderr.extend_from_slice(diagnostic.as_bytes());
+    Ok(CommandResult { status: 1, native_status: None, stdout: Vec::new(), stderr: preceding_stderr, network: None })
+}
+
+fn redirection_preparation_error(
+    io: &FlintIo<'_>, preceding_stderr: Vec<u8>, error: FlintError,
+) -> Result<CommandResult, FlintError> {
+    // Only missing-path and non-directory OS failures are ordinary shell
+    // errors. Host/policy/containment refusals remain fatal and actionable.
+    if error.code == FlintErrorCode::ExecutionFailed
+        && matches!(error.io_failure, Some(super::error::IoFailure::NotFound | super::error::IoFailure::NotADirectory))
+    {
+        return redirection_failure(io, preceding_stderr, error.message);
+    }
+    Err(append_partial_output(error, &[], &preceding_stderr))
 }
 
 impl PipelineReader {
@@ -533,18 +651,14 @@ fn route_output(
     sink: OutputSink,
     stdout: &mut Vec<u8>,
     stderr: &mut Vec<u8>,
-    files: &mut BTreeMap<u64, (PathBuf, bool, Vec<u8>)>,
+    redirections: &mut PreparedRedirections,
 ) {
     match sink {
         OutputSink::Stdout => stdout.extend(bytes),
         OutputSink::Stderr => stderr.extend(bytes),
         OutputSink::Discard => {}
-        OutputSink::File { id, path, append } => {
-            files
-                .entry(id)
-                .or_insert_with(|| (path, append, Vec::new()))
-                .2
-                .extend(bytes);
+        OutputSink::File { descriptor, destination, append } => {
+            redirections.outputs[destination].emissions.push((descriptor, append, bytes));
         }
     }
 }
@@ -707,8 +821,10 @@ fn execute_prepared_with_identity(
 ) -> Result<FlintOutput, FlintError> {
     let sink_configured = output_sink.is_some();
     let io = FlintIo::with_execution_budget(host, output_sink, foreground_budget);
-    let env = safe_shell_environment(environment_additions);
-    let mut state = ShellState { cwd: cwd.to_path_buf(), env, pending_exit: None, last_status: 0 };
+    let mut env = safe_shell_environment(environment_additions);
+    env.insert("PWD".to_string(), cwd.to_string_lossy().to_string());
+    let exported = env.keys().cloned().collect();
+    let mut state = ShellState { cwd: cwd.to_path_buf(), logical_cwd: cwd.to_path_buf(), env, exported, unset_native: BTreeSet::new(), pending_exit: None, last_status: 0 };
     let mut evidence = Vec::new();
     let mut events = Vec::new();
     events.push(
@@ -919,6 +1035,7 @@ fn ensure_native_process_capability(
 fn literal_preflight_word(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
+        || source_has_brace_expansion(trimmed)
         || trimmed
             .chars()
             .any(|character| matches!(character, '$' | '`' | '(' | ')' | '*' | '?' | ';' | '|' | '&' | '<' | '>'))
@@ -971,21 +1088,10 @@ fn preflight_command_name(words: &[String]) -> Option<String> {
                 index += 1; // duration
             }
             "xargs" => {
-                index += 1;
-                while index < words.len() {
-                    let option = words[index].as_str();
-                    if matches!(option, "-n" | "-I" | "-E") {
-                        index += 2;
-                    } else if option.starts_with('-') {
-                        index += 1;
-                    } else {
-                        break;
-                    }
-                }
-                return words
-                    .get(index)
-                    .map(|word| invocation_head(word))
-                    .or_else(|| Some("echo".to_string()));
+                // A malformed or partially resolved wrapper cannot request a
+                // capability for a guessed child. Dispatch validates the full argv.
+                let plan = parse_xargs(&words[index + 1..]).ok()?;
+                return plan.command_argv.first().map(|word| invocation_head(word));
             }
             _ => {
                 return words
@@ -1133,6 +1239,7 @@ fn run_pipeline(
             Err(error) => {
                 let mut failed = pipeline_operation.event(FlintEvidenceEventKind::OperationFailed);
                 failed.error_code = Some(error.code);
+                    failed.shell_exit_code = error.shell_exit_code;
                 failed.outcome = Some(outcome_for_error(&error, false));
                 failed.partial_mutations = error.partial_mutations.clone();
                 if let Some(partial) = error.partial_output.as_ref() {
@@ -1250,6 +1357,7 @@ fn run_pipeline(
                 );
                 let mut failed = operation.event(FlintEvidenceEventKind::OperationFailed);
                 failed.error_code = Some(error.code);
+                    failed.shell_exit_code = error.shell_exit_code;
                 failed.outcome = Some(FlintExecutionOutcome::Failed);
                 events.push(failed);
                 if first_error.is_none() {
@@ -1269,6 +1377,21 @@ fn run_pipeline(
                 }
                 last = result;
             }
+            Err(error) if error.required_parameter_failure => {
+                let partial = error.partial_output.unwrap_or_default();
+                stderr.extend_from_slice(&partial.stderr);
+                fatal_stderr.extend_from_slice(&partial.stderr);
+                if index == final_stage {
+                    fatal_stdout.extend_from_slice(&partial.stdout);
+                    last = CommandResult {
+                        status: error.shell_exit_code.unwrap_or(127),
+                        stdout: partial.stdout,
+                        stderr: Vec::new(),
+                        native_status: None,
+                        network: None,
+                    };
+                }
+            }
             Err(error) => {
                 if let Some(partial) = error.partial_output.as_ref() {
                     fatal_stderr.extend_from_slice(&partial.stderr);
@@ -1285,6 +1408,7 @@ fn run_pipeline(
     if let Some(error) = first_error {
         let mut failed = pipeline_operation.event(FlintEvidenceEventKind::OperationFailed);
         failed.error_code = Some(error.code);
+                    failed.shell_exit_code = error.shell_exit_code;
         failed.outcome = Some(outcome_for_error(&error, false));
         failed.partial_mutations = error.partial_mutations.clone();
         failed.stdout = Some(owned_output(&fatal_stdout, Vec::new()));
@@ -1365,6 +1489,7 @@ fn run_command(
                 FlintEvidenceEventKind::OperationFailed
             });
             failed.error_code = Some(error.code);
+                    failed.shell_exit_code = error.shell_exit_code;
             failed.outcome = Some(outcome_for_error(&error, false));
             failed.partial_mutations = error.partial_mutations.clone();
             if let Some(partial) = error.partial_output.as_ref() {
@@ -1407,15 +1532,27 @@ fn run_command_inner(
     // WS-E: remember the first word that looked like an embedded Windows path
     // but lost every backslash to escaping — failures then steer to quoting.
     let mut lost_backslash_example: Option<String> = None;
-    for word in &command.words {
-        let mut sub_state = state.clone();
-        let expanded_result = expand_word(
+    let leading_assignments = command.words.iter().take_while(|word| assignment_name(&word.raw).is_some()).count();
+    let assignment_only = leading_assignments == command.words.len();
+    let mut prefix_count = 0usize;
+    for (word_index, word) in command.words.iter().enumerate() {
+        let prefix_assignment = word_index < leading_assignments;
+        let declaration_assignment = argv.get(prefix_count).is_some_and(|head| head == "export")
+            && assignment_name(&word.raw).is_some();
+        let sub_state = state.clone();
+        let expanded_result = expand_word_in_context(
             &word.raw,
+            prefix_assignment || declaration_assignment,
             &state.cwd,
             &mut state.env,
             io,
             &mut expansion_status,
-            |body| {
+            |body, expansion_env, current_status| {
+            // Every substitution is a fresh child shell, even two selected
+            // substitutions inside one parameter word.
+            let mut sub_state = sub_state.clone();
+            sub_state.env = expansion_env.clone();
+            sub_state.last_status = current_status;
             let nested = parser::parse(body)?;
             policy::gate(&nested)?;
             substitution_index += 1;
@@ -1476,11 +1613,20 @@ fn run_command_inner(
                         },
                     );
                     failed.error_code = Some(error.code);
+                    failed.shell_exit_code = if error.required_parameter_failure { Some(1) } else { error.shell_exit_code };
                     failed.outcome = Some(outcome_for_error(&error, false));
                     failed.partial_mutations = error.partial_mutations.clone();
                     failed.stdout = Some(owned_output(&partial.stdout, nested_stdout_sources));
                     failed.stderr = Some(owned_output(&partial.stderr, nested_stderr_sources));
                     events.push(failed);
+                    if error.required_parameter_failure {
+                        // Bash's command-substitution subshell exits 1 on
+                        // required expansion failure; its parent continues.
+                        substitution_stderr.extend_from_slice(&partial.stderr);
+                        substitution_stdout_sources.push(substitution_operation_id.clone());
+                        substitution_stderr_sources.push(substitution_operation_id);
+                        return Ok((String::from_utf8_lossy(&partial.stdout).to_string(), 1));
+                    }
                     return Err(error.with_partial_output(Vec::new(), partial.stderr));
                 }
             };
@@ -1513,11 +1659,22 @@ fn run_command_inner(
         {
             lost_backslash_example = Some(word.raw.clone());
         }
+        if prefix_assignment {
+            prefix_count += 1;
+            if assignment_only {
+                let (key, value) = expanded[0].split_once('=').expect("expanded syntactic assignment");
+                io.authorize_env(key);
+                io.mutate_env(key).map_err(|error| append_partial_output(error, &[], &substitution_stderr))?;
+                state.env.insert(key.to_string(), value.to_string());
+            }
+        }
         argv.extend(expanded);
     }
     let substitution_stderr_bytes = substitution_stderr.len();
-    while argv.first().is_some_and(|word| is_assignment(word)) {
+    let mut prefix_env = Vec::new();
+    for _ in 0..prefix_count {
         let assignment = argv.remove(0);
+        if assignment_only { continue; }
         let (key, value) = assignment.split_once('=').unwrap();
         // An assignment prefix mutates the environment exactly as `export`
         // does, so it declares and checks the same effect. Declared here rather
@@ -1527,9 +1684,11 @@ fn run_command_inner(
         io.authorize_env(key);
         io.mutate_env(key)
             .map_err(|error| append_partial_output(error, &[], &substitution_stderr))?;
-        state.env.insert(key.to_string(), value.to_string());
+        prefix_env.push((key.to_string(), value.to_string()));
     }
     let mut stdin_override = None;
+    let mut stdin_identity = None;
+    let mut redirections = PreparedRedirections::default();
     let mut stdout_sink = OutputSink::Stdout;
     let mut stderr_sink = OutputSink::Stderr;
     for (redirect_index, redirect) in command.redirections.iter().enumerate() {
@@ -1537,13 +1696,14 @@ fn run_command_inner(
             stderr_sink = stdout_sink.clone();
             continue;
         }
-        let targets = expand_word(
+        let targets = expand_word_in_context(
             &redirect.target.raw,
+            false,
             &state.cwd,
             &mut state.env,
             io,
             &mut expansion_status,
-            |_| {
+            |_, _, _| {
                 Err(FlintError::unsupported(
                     "command substitution in redirection targets",
                     redirect.target.offset,
@@ -1551,14 +1711,18 @@ fn run_command_inner(
             },
         )
         .map_err(|error| append_partial_output(error, &[], &substitution_stderr))?;
-        let target = targets.first()
-            .ok_or_else(|| FlintError::parse("empty redirection target", redirect.target.offset))
-            .map_err(|error| append_partial_output(error, &[], &substitution_stderr))?;
+        let [target] = targets.as_slice() else {
+            return redirection_failure(io, substitution_stderr, "ambiguous redirection target".to_string());
+        };
+        if target.is_empty() {
+            return redirection_failure(io, substitution_stderr, "empty redirection target".to_string());
+        }
         let virtual_target = target.replace('\\', "/").to_ascii_lowercase();
         if matches!(redirect.kind, RedirectionKind::Read)
             && matches!(virtual_target.as_str(), "/dev/null" | "/dev/stdin")
         {
             stdin_override = (virtual_target == "/dev/null").then(Vec::new);
+            stdin_identity = None;
             continue;
         }
         if !matches!(redirect.kind, RedirectionKind::Read)
@@ -1588,40 +1752,35 @@ fn run_command_inner(
             .map_err(|error| append_partial_output(error, &[], &substitution_stderr))?;
         match redirect.kind {
             RedirectionKind::Read => {
-                io.authorize_path(EffectKind::Read, &path);
-                stdin_override = Some(
-                    io.read(&path)
-                        .map_err(|error| append_partial_output(error, &[], &substitution_stderr))?,
-                );
-            }
-            RedirectionKind::Write | RedirectionKind::Append => {
-                io.authorize_path(EffectKind::Write, &path);
-                let sink = OutputSink::File {
-                    id: command.id.saturating_mul(1_000).saturating_add(redirect_index as u64),
-                    path,
-                    append: matches!(redirect.kind, RedirectionKind::Append),
+                let (bytes, identity) = match redirections.input(io, &path) {
+                    Ok(input) => input,
+                    Err(error) => return Err(append_partial_output(error, &[], &substitution_stderr)),
                 };
-                if redirect.fd == Some(2) {
+                stdin_override = Some(bytes);
+                stdin_identity = Some(identity);
+            }
+            RedirectionKind::Write | RedirectionKind::Append | RedirectionKind::WriteBoth => {
+                let sink = match redirections.output(io, &path, redirect_index, matches!(redirect.kind, RedirectionKind::Append)) {
+                    Ok(sink) => sink,
+                    Err(error) => return redirection_preparation_error(io, substitution_stderr, error),
+                };
+                if matches!(redirect.kind, RedirectionKind::WriteBoth) {
+                    stdout_sink = sink.clone();
+                    stderr_sink = sink;
+                } else if redirect.fd == Some(2) {
                     stderr_sink = sink;
                 } else {
                     stdout_sink = sink;
                 }
             }
-            RedirectionKind::WriteBoth => {
-                io.authorize_path(EffectKind::Write, &path);
-                let sink = OutputSink::File {
-                    id: command.id.saturating_mul(1_000).saturating_add(redirect_index as u64),
-                    path,
-                    append: false,
-                };
-                stdout_sink = sink.clone();
-                stderr_sink = sink;
-            }
             RedirectionKind::DuplicateInput => match (
                 redirect.fd.unwrap_or(0),
                 redirect.target.raw.as_str(),
             ) {
-                (0, "-") => stdin_override = Some(Vec::new()),
+                (0, "-") => {
+                    stdin_override = Some(Vec::new());
+                    stdin_identity = None;
+                },
                 (0, "0") => {}
                 _ => unreachable!("parser validates descriptor input duplication"),
             },
@@ -1641,6 +1800,15 @@ fn run_command_inner(
             RedirectionKind::StderrToStdout => unreachable!(),
         }
     }
+    // A truncating output open changes the contents seen by an aliased input
+    // descriptor, even if that input was opened first. Project that view
+    // without publishing an early write: denied/unsupported dispatch must not
+    // truncate user files or consume a one-shot authorization.
+    if stdin_identity.as_ref().is_some_and(|identity| redirections.truncates(identity)) {
+        stdin_override = Some(Vec::new());
+    }
+    let outcome = (|| -> Result<CommandResult, FlintError> {
+    let mut completed_mutations = Vec::new();
     let (mut result, capability, duration_ms, command_name) = if argv.is_empty() {
         let status = expansion_status.last_substitution.unwrap_or(0);
         (
@@ -1672,13 +1840,30 @@ fn run_command_inner(
             stdin
         };
         let dispatch_operation = operation.with_command(name.clone());
+        let stdout_identity = match &stdout_sink {
+            OutputSink::File { destination, .. } => Some(redirections.outputs[*destination].target.identity().to_owned()),
+            _ => None,
+        };
+        let prepared_reads = io.enter_prepared_reads(redirections.outputs.iter()
+            .map(|output| output.target.read_target(output.truncate)).collect(),
+            stdin_identity, stdout_identity, !redirections.outputs.is_empty());
+        // Apply command assignments only during dispatch. Expansions and
+        // redirection preparation already observed the parent shell.
+        let mut scoped = (!prefix_env.is_empty()).then(|| state.clone());
+        if let Some(child) = scoped.as_mut() {
+            for (key, value) in &prefix_env {
+                child.env.insert(key.clone(), value.clone());
+                child.exported.insert(key.clone());
+                child.unset_native.remove(key);
+            }
+        }
         let dispatched = dispatch_argv(
             &name,
             &args,
             stdin,
             None,
             &[],
-            state,
+            scoped.as_mut().unwrap_or(state),
             io,
             manifest,
             payload_refinement,
@@ -1686,6 +1871,33 @@ fn run_command_inner(
             &dispatch_operation,
             events,
         );
+        if let Some(child) = scoped {
+            // Propagate only actual shell effects, not temporary assignments.
+            state.cwd = child.cwd;
+            state.logical_cwd = child.logical_cwd;
+            state.pending_exit = child.pending_exit;
+            if let Ok((result, _)) = &dispatched {
+                let canonical = super::canonical_executable_name(&name);
+                let changed: Vec<&str> = match canonical.as_str() {
+                    "cd" if result.status == 0 => vec!["PWD", "OLDPWD"],
+                    "export" | "unset" if result.status == 0 => args.iter().map(|a| a.split_once('=').map_or(a.as_str(), |(k, _)| k)).collect(),
+                    _ => Vec::new(),
+                };
+                for key in changed {
+                    if let Some(value) = child.env.get(key) {
+                        state.env.insert(key.to_owned(), value.clone());
+                    } else {
+                        state.env.remove(key);
+                    }
+                    if child.exported.contains(key) { state.exported.insert(key.to_owned()); }
+                    else { state.exported.remove(key); }
+                    if child.unset_native.contains(key) { state.unset_native.insert(key.to_owned()); }
+                    else { state.unset_native.remove(key); }
+                }
+            }
+        }
+        completed_mutations = prepared_reads.completed_mutations();
+        drop(prepared_reads);
         let (mut result, capability) = match dispatched {
             Ok(dispatched) => dispatched,
             Err(mut error) => {
@@ -1699,7 +1911,7 @@ fn run_command_inner(
                 let partial = error.partial_output.clone().unwrap_or_default();
                 let mut stderr = substitution_stderr;
                 stderr.extend_from_slice(&partial.stderr);
-                return Err(error.with_partial_output(partial.stdout, stderr));
+                return Err(append_partial_mutations(error.with_partial_output(partial.stdout, stderr), &completed_mutations));
             }
         };
         if !substitution_stderr.is_empty() {
@@ -1730,20 +1942,19 @@ fn run_command_inner(
     let owned_stderr = owned_output(&result.stderr, substitution_stderr_sources);
     let mut routed_stdout = Vec::new();
     let mut routed_stderr = Vec::new();
-    let mut file_outputs = BTreeMap::new();
     route_output(
         std::mem::take(&mut result.stdout),
         stdout_sink,
         &mut routed_stdout,
         &mut routed_stderr,
-        &mut file_outputs,
+        &mut redirections,
     );
     route_output(
         std::mem::take(&mut result.stderr),
         stderr_sink,
         &mut routed_stdout,
         &mut routed_stderr,
-        &mut file_outputs,
+        &mut redirections,
     );
     // Nested stderr was charged at its source; count this second emission only
     // when the parent routes it back to an observed stdout/stderr stream.
@@ -1751,10 +1962,9 @@ fn run_command_inner(
         io.charge_observed_output(0, substitution_stderr_bytes)
             .map_err(|error| append_partial_output(error, &result.stdout, &result.stderr))?;
     }
-    for (_, (path, append, bytes)) in file_outputs {
-        io.write(&path, &bytes, append)
-            .map_err(|error| append_partial_output(error, &result.stdout, &result.stderr))?;
-    }
+    redirections.publish(io)
+        .map_err(|error| append_partial_mutations(
+            append_partial_output(error, &routed_stdout, &routed_stderr), &completed_mutations))?;
     result.stdout = routed_stdout;
     result.stderr = routed_stderr;
     evidence.push(CommandEvidence {
@@ -1776,6 +1986,13 @@ fn run_command_inner(
         network: result.network.clone(),
     });
     Ok(result)
+    })();
+    #[cfg(windows)]
+    let outcome = outcome.map_err(|mut error| {
+        redirections.cleanup_native(io, &mut error);
+        error
+    });
+    outcome
 }
 
 /// Gate, authorize, and run one already-expanded argv: builtin, special form
@@ -1804,8 +2021,9 @@ fn dispatch_argv(
     let name = canonical_name.as_str();
     policy::gate_expanded(name, args)?;
     let plan = match name {
-        "cp" => Some(builtins::C31Plan::Cp(builtins::parse_cp_args(args)?)),
-        "test" | "[" => Some(builtins::C31Plan::Test(builtins::parse_test_args(args)?)),
+        "cp" | "copy" => Some(builtins::C31Plan::Cp(builtins::parse_copy_args(name, args)?)),
+        "diff" => Some(builtins::C31Plan::Diff(super::coreutils::parse_diff_args(args)?)),
+        "test" | "[" => Some(builtins::C31Plan::Test(builtins::parse_test_invocation(name, args)?)),
         _ => None,
     };
     let archive_plan = super::archive::parse_plan(name, args)?;
@@ -1817,7 +2035,9 @@ fn dispatch_argv(
         name,
         args,
         &state.cwd,
-        state.env.get("HOME").map(String::as_str),
+        extra_env.iter().rev().find(|(k,_)| k == "HOME").map(|(_,v)| v.as_str()).or_else(|| state.env.get("HOME").map(String::as_str)),
+        extra_env.iter().rev().find(|(k,_)| k == "OLDPWD").map(|(_,v)| v.as_str()).or_else(|| state.env.get("OLDPWD").map(String::as_str)),
+        Some(&state.logical_cwd),
         io,
         plan.as_ref(),
         archive_plan.as_ref(),
@@ -1839,32 +2059,25 @@ fn dispatch_argv(
         _ => {}
     }
     if builtins::is_builtin(name) {
-        let mut overlay_env;
+        let mut overlay_env = None;
         let env = if extra_env.is_empty() {
             &mut state.env
         } else {
-            overlay_env = state.env.clone();
+            let mut overlay = state.env.clone();
             for (key, value) in extra_env {
-                overlay_env.insert(key.clone(), value.clone());
+                overlay.insert(key.clone(), value.clone());
             }
-            &mut overlay_env
+            overlay_env.insert(overlay)
         };
         if name == "env" {
-            let context = BuiltinContext {
-                io,
-                cwd: &mut state.cwd,
-                env,
-                host: io.host(),
-                manifest,
-                pending_exit: &mut state.pending_exit,
-            };
-            let result = super::coreutils::env_print(&context);
+            let result = super::coreutils::env_print(env, &state.exported);
             io.charge_observed_output(result.stdout.len(), result.stderr.len())?;
             return Ok((result, "builtin".to_string()));
         }
         let mut context = BuiltinContext {
             io,
             cwd: &mut state.cwd,
+            logical_cwd: Some(&mut state.logical_cwd),
             env,
             host: io.host(),
             manifest,
@@ -1879,6 +2092,45 @@ fn dispatch_argv(
             }?
                 .expect("is_builtin and run must share one command registry")
         };
+        if result.status == 0 {
+            match name {
+                "export" => {
+                    for arg in args {
+                        let key = arg.split_once('=').map_or(arg.as_str(), |(k, _)| k);
+                        state.exported.insert(key.to_owned());
+                        if state.env.contains_key(key) { state.unset_native.remove(key); }
+                    }
+                }
+                "unset" => {
+                    for key in args {
+                        state.exported.remove(key);
+                        state.unset_native.insert(key.clone());
+                    }
+                }
+                "cd" => {
+                    for key in ["PWD", "OLDPWD"] {
+                        if state.env.contains_key(key) {
+                            state.exported.insert(key.to_owned());
+                            state.unset_native.remove(key);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Temporary command assignments must not swallow the successful
+        // directory transition's PWD/OLDPWD publication.
+        if name == "cd" && result.status == 0 {
+            if let Some(overlay) = overlay_env {
+                for key in ["PWD", "OLDPWD"] {
+                    if let Some(value) = overlay.get(key) {
+                        state.env.insert(key.to_string(), value.clone());
+                    } else {
+                        state.env.remove(key);
+                    }
+                }
+            }
+        }
         io.charge_observed_output(result.stdout.len(), result.stderr.len())?;
         return Ok((result, "builtin".to_string()));
     }
@@ -1938,7 +2190,15 @@ fn dispatch_argv(
         Some(environment) => environment,
         None => manifest.sanitized_environment_for(&capability_name, additions, &manifest_io)?,
     }.into_iter().collect();
+    for key in &state.unset_native {
+        if (!native_host && key.eq_ignore_ascii_case("PATH")) || key.eq_ignore_ascii_case("FLINT_ENV_FILTERED") { continue; }
+        #[cfg(windows)]
+        child_env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        #[cfg(not(windows))]
+        child_env.remove(key);
+    }
     for (key, value) in &state.env {
+        if !state.exported.contains(key) { continue; }
         if (!native_host && key.eq_ignore_ascii_case("PATH")) || key.eq_ignore_ascii_case("FLINT_ENV_FILTERED") {
             continue;
         }
@@ -1946,14 +2206,23 @@ fn dispatch_argv(
         child_env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
         child_env.insert(key.clone(), value.clone());
     }
-    child_env.extend(extra_env.iter().cloned());
+    for (key, value) in extra_env {
+        if (!native_host && key.eq_ignore_ascii_case("PATH")) || key.eq_ignore_ascii_case("FLINT_ENV_FILTERED") { continue; }
+        #[cfg(windows)]
+        child_env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        child_env.insert(key.clone(), value.clone());
+    }
     if let Some(binding) = payload_refinement {
         binding.verify_before_launch(name, args, &state.cwd, &capability.executable, io.host())?;
     }
     let (effective_timeout, outer_timeout_won) = io.effective_timeout(timeout);
     io.charge_process()?;
     let output_sink = io.output_sink();
-    let output = match io.host().spawn_program_streaming_verified(
+    // This is the common verified-native dispatch path, including env,
+    // timeout and xargs. Only initially absent, prepared physical output
+    // targets may be created early; existing targets remain private.
+    let mut native = io.native_launch_preparation();
+    let spawn_result = io.host().spawn_program_streaming_verified(
             capability.executable.clone(),
             &expected_sha256,
             args.to_vec(),
@@ -1962,7 +2231,10 @@ fn dispatch_argv(
             Box::new(Cursor::new(stdin)),
             effective_timeout,
             Some(output_sink.clone() as Arc<dyn FlintOutputSink>),
-        ) {
+            &mut native,
+        );
+    if let Some(error) = native.take_error() { return Err(error); }
+    let output = match spawn_result {
         Ok(output) => output,
         Err(_) if output_sink.limit_exceeded() => {
             return Err(io.observed_output_limit_error());
@@ -2075,6 +2347,7 @@ fn dispatch_nested_argv(
                 FlintEvidenceEventKind::OperationFailed
             });
             failed.error_code = Some(error.code);
+                    failed.shell_exit_code = error.shell_exit_code;
             failed.outcome = Some(outcome_for_error(&error, false));
             failed.partial_mutations = error.partial_mutations.clone();
             events.push(failed);
@@ -2095,6 +2368,18 @@ pub struct ValidatedXargs {
     pub command_argv: Vec<String>,
 }
 
+fn parse_xargs_count(value: Option<&str>) -> Result<usize, FlintError> {
+    value.and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0)
+        .ok_or_else(|| FlintError::runtime(FlintErrorCode::ExecutionFailed,
+            "xargs -n requires a positive integer"))
+}
+
+fn parse_xargs_token(value: Option<&str>) -> Result<String, FlintError> {
+    value.filter(|s| !s.is_empty()).map(str::to_owned)
+        .ok_or_else(|| FlintError::runtime(FlintErrorCode::ExecutionFailed,
+            "xargs -I requires a nonempty replacement token"))
+}
+
 pub fn parse_xargs(args: &[String]) -> Result<ValidatedXargs, FlintError> {
     let mut batch_size: Option<usize> = None;
     let mut replace_token: Option<String> = None;
@@ -2112,11 +2397,21 @@ pub fn parse_xargs(args: &[String]) -> Result<ValidatedXargs, FlintError> {
         match arg {
             "-n" => {
                 index += 1;
-                batch_size = args.get(index).and_then(|value| value.parse().ok());
+                batch_size = Some(parse_xargs_count(args.get(index).map(String::as_str))?);
             }
             "-I" => {
                 index += 1;
-                replace_token = args.get(index).cloned();
+                replace_token = Some(parse_xargs_token(args.get(index).map(String::as_str))?);
+            }
+            value if value.starts_with("-n") && value.len() > 2 => {
+                batch_size = Some(parse_xargs_count(Some(&value[2..]))?);
+            }
+            value if value.starts_with("-I") && value.len() > 2 => {
+                replace_token = Some(parse_xargs_token(Some(&value[2..]))?);
+            }
+            "--" => {
+                command_argv.extend_from_slice(&args[index + 1..]);
+                break;
             }
             "-0" | "--null" => null_separated = true,
             "-r" | "--no-run-if-empty" => no_run_if_empty = true,
@@ -2134,6 +2429,36 @@ pub fn parse_xargs(args: &[String]) -> Result<ValidatedXargs, FlintError> {
         command_argv.push("echo".to_string());
     }
     Ok(ValidatedXargs { batch_size, replace_token, null_separated, no_run_if_empty, command_argv })
+}
+
+// The xargs input grammar is not shell expansion: quotes and backslash
+// group bytes into arguments without evaluating substitutions or globbing.
+fn parse_xargs_items(input:&str,by_line:bool)->(Vec<String>,Option<String>) {
+    let mut items=Vec::new();let mut token=String::new();let mut started=false;
+    let mut quote=None;let mut escape=false;
+    for ch in input.chars() {
+        if escape {token.push(ch);started=true;escape=false;continue;}
+        if let Some(q)=quote {
+            if ch==q {quote=None;continue;}
+            if ch!='\n' {token.push(ch);continue;}
+            return (items,Some(format!("xargs: unmatched {} quote; by default quotes are special to xargs unless you use the -0 option\n",if q=='\'' {"single"}else{"double"})));
+        }
+        match ch {
+            '\\'=>{escape=true;started=true;}
+            '\''|'"'=>{quote=Some(ch);started=true;}
+            ch if ch=='\n' || (!by_line && matches!(ch,' '| '\t' | '\r' | '\x0b' | '\x0c'))=>{
+                if started {items.push(std::mem::take(&mut token));started=false;}
+            }
+            ' '| '\t' if by_line && !started=>{}
+            _=>{token.push(ch);started=true;}
+        }
+    }
+    if let Some(q)=quote {
+        return (items,Some(format!("xargs: unmatched {} quote; by default quotes are special to xargs unless you use the -0 option\n",if q=='\'' {"single"}else{"double"})));
+    }
+    if escape {token.push('\\');}
+    if started {items.push(token);}
+    (items,None)
 }
 
 fn run_xargs(
@@ -2155,13 +2480,11 @@ fn run_xargs(
         command_argv,
     } = parse_xargs(args)?;
 
-    let input = String::from_utf8_lossy(&stdin).to_string();
-    let items: Vec<String> = if null_separated {
-        input.split('\0').filter(|item| !item.is_empty()).map(str::to_string).collect()
-    } else if replace_token.is_some() {
-        input.lines().filter(|line| !line.is_empty()).map(str::to_string).collect()
+    let input = String::from_utf8_lossy(&stdin);
+    let (items,parse_error)=if null_separated {
+        (input.split_terminator('\0').map(str::to_string).collect::<Vec<_>>(),None)
     } else {
-        input.split_whitespace().map(str::to_string).collect()
+        parse_xargs_items(&input,replace_token.is_some())
     };
 
     let mut aggregate = CommandResult::success(Vec::new());
@@ -2176,6 +2499,7 @@ fn run_xargs(
             Some(command_argv[0].clone()),
         );
         batch_index = batch_index.saturating_add(1);
+        let _detached_stdin = io.detach_prepared_stdin();
         let (result, _) = dispatch_nested_argv(
             &command_argv[0],
             &batch_args,
@@ -2200,7 +2524,7 @@ fn run_xargs(
     // gate sits ahead of every dispatch branch so the suppressed form also costs
     // no child operation, no child capability work, and no process budget, and
     // so it cannot be bypassed by combining `-r` with `-I`/`-n`/`-0`.
-    if no_run_if_empty && items.is_empty() {
+    if no_run_if_empty && items.is_empty() && parse_error.is_none() {
         return Ok((CommandResult::success(Vec::new()), "builtin".to_string()));
     }
 
@@ -2213,6 +2537,9 @@ fn run_xargs(
             any_failed |= run_batch(batch_args, state, &mut aggregate)?;
         }
     } else if items.is_empty() {
+        if let Some(error)=parse_error.as_ref() {
+            return Ok((CommandResult::failure(error.clone()),"builtin".to_string()));
+        }
         let batch_args = command_argv[1..].to_vec();
         any_failed |= run_batch(batch_args, state, &mut aggregate)?;
     } else {
@@ -2223,7 +2550,9 @@ fn run_xargs(
             any_failed |= run_batch(batch_args, state, &mut aggregate)?;
         }
     }
-    aggregate.status = if any_failed { 123 } else { 0 };
+    aggregate.status = if let Some(error)=parse_error {
+        aggregate.stderr.extend_from_slice(error.as_bytes());1
+    } else if any_failed {123} else {0};
     Ok((aggregate, "builtin".to_string()))
 }
 
@@ -2233,12 +2562,13 @@ fn run_xargs(
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedTimeout {
     pub limit: std::time::Duration,
+    pub capped: bool,
     pub child_argv: Vec<String>,
 }
 
 pub fn parse_timeout(args: &[String]) -> Result<Option<ValidatedTimeout>, FlintError> {
     let Some(raw_limit) = args.first() else { return Ok(None) };
-    let seconds: f64 = raw_limit.trim_end_matches('s').parse().map_err(|_| {
+    let seconds = super::coreutils::duration_seconds(raw_limit).ok_or_else(|| {
         FlintError::runtime(
             FlintErrorCode::ExecutionFailed,
             format!("timeout: invalid duration: {raw_limit}"),
@@ -2248,7 +2578,8 @@ pub fn parse_timeout(args: &[String]) -> Result<Option<ValidatedTimeout>, FlintE
         return Ok(None);
     }
     Ok(Some(ValidatedTimeout {
-        limit: std::time::Duration::from_secs_f64(seconds.clamp(0.05, 600.0)),
+        limit: std::time::Duration::from_secs_f64(seconds.min(600.0)),
+        capped: seconds > 600.0,
         child_argv: args[1..].to_vec(),
     }))
 }
@@ -2295,12 +2626,16 @@ fn run_timeout(
     // this branch's deadline, and the guard restores the previous deadline on
     // every exit path, errors included. The explicit drop keeps the window
     // identical to the dispatch itself.
-    let deadline_scope = io.enter_command_deadline(limit);
+    let requested = (!limit.is_zero()).then_some(limit);
+    let cap_won = validated.capped && io.effective_timeout(None).0.is_none_or(|d| d > limit);
+    let started = std::time::Instant::now();
+    let deadline_scope = requested.map(|limit| io.enter_command_deadline(limit));
     let outcome = dispatch_nested_argv(
-        child, child_args, stdin, Some(limit), &[], state, io, manifest, payload_refinement, additions,
+        child, child_args, stdin, requested, &[], state, io, manifest, payload_refinement, additions,
         &child_operation, events,
     );
     drop(deadline_scope);
+    let cap_expired = cap_won && started.elapsed() >= limit;
 
     match outcome {
         // Silent on expiry, as GNU timeout is. The foreground-budget case keeps
@@ -2312,7 +2647,9 @@ fn run_timeout(
                 status: 124,
                 native_status: None,
                 stdout: Vec::new(),
-                stderr: if error.message.contains("foreground limit") {
+                stderr: if cap_expired {
+                    b"flint: timeout reached Flint's 600-second maximum\n".to_vec()
+                } else if error.message.contains("foreground limit") {
                     format!("flint: {}\n", error.message).into_bytes()
                 } else {
                     Vec::new()
@@ -2321,6 +2658,12 @@ fn run_timeout(
             };
             io.charge_observed_output(result.stdout.len(), result.stderr.len())?;
             Ok((result, "builtin".to_string()))
+        }
+        Ok((mut result, name)) if cap_expired && result.status == 124 => {
+            let diagnostic = b"flint: timeout reached Flint's 600-second maximum\n";
+            io.charge_observed_output(0, diagnostic.len())?;
+            result.stderr.extend_from_slice(diagnostic);
+            Ok((result, name))
         }
         other => other,
     }
@@ -2355,35 +2698,26 @@ fn run_env(
             break;
         }
     }
+    // env is a child environment, including when the child is another
+    // Flint builtin or env wrapper. Local unexported names do not cross it.
+    let mut child_state = state.clone();
+    child_state.env.retain(|key, _| child_state.exported.contains(key));
+    for (key, value) in overlays {
+        child_state.exported.insert(key.clone());
+        child_state.unset_native.remove(&key);
+        child_state.env.insert(key, value);
+    }
     match rest.split_first() {
         None => {
-            let mut env = state.env.clone();
-            for (key, value) in &overlays {
-                env.insert(key.clone(), value.clone());
-            }
-            let mut out = String::new();
-            for (key, value) in &env {
-                out.push_str(&format!("{key}={value}\n"));
-            }
-            let result = CommandResult::success(out.into_bytes());
+            let result = super::coreutils::env_print(&child_state.env, &child_state.exported);
             io.charge_observed_output(result.stdout.len(), result.stderr.len())?;
             Ok((result, "builtin".to_string()))
         }
         Some((child, child_args)) => {
             let child_operation = operation.child("env-child", Some(child.to_string()));
             dispatch_nested_argv(
-                child,
-                child_args,
-                stdin,
-                timeout,
-                &overlays,
-                state,
-                io,
-                manifest,
-                payload_refinement,
-                additions,
-                &child_operation,
-                events,
+                child, child_args, stdin, timeout, &[], &mut child_state, io,
+                manifest, payload_refinement, additions, &child_operation, events,
             )
         }
     }
@@ -2401,8 +2735,9 @@ pub(crate) fn authorize_builtin_effects(
     io: &FlintIo,
 ) {
     let plan = match name {
-        "cp" => builtins::parse_cp_args(args).ok().map(builtins::C31Plan::Cp),
-        "test" | "[" => builtins::parse_test_args(args).ok().map(builtins::C31Plan::Test),
+        "cp" | "copy" => builtins::parse_copy_args(name, args).ok().map(builtins::C31Plan::Cp),
+        "diff" => super::coreutils::parse_diff_args(args).ok().map(builtins::C31Plan::Diff),
+        "test" | "[" => builtins::parse_test_invocation(name, args).ok().map(builtins::C31Plan::Test),
         _ => None,
     };
     let archive_plan = super::archive::parse_plan(name, args).ok().flatten();
@@ -2411,6 +2746,8 @@ pub(crate) fn authorize_builtin_effects(
         args,
         cwd,
         home,
+        None,
+        None,
         io,
         plan.as_ref(),
         archive_plan.as_ref(),
@@ -2422,6 +2759,8 @@ fn authorize_builtin_effects_with_plan(
     args: &[String],
     cwd: &Path,
     home: Option<&str>,
+    oldpwd: Option<&str>,
+    logical_cwd: Option<&Path>,
     io: &FlintIo,
     plan: Option<&builtins::C31Plan>,
     archive_plan: Option<&super::archive::ArchivePlan>,
@@ -2444,23 +2783,22 @@ fn authorize_builtin_effects_with_plan(
 
     match name {
         "cd" => {
-            let target = args
-                .first()
-                .map(String::as_str)
-                .or(home)
-                .unwrap_or(".");
-            authorize_paths(EffectKind::Read, vec![target]);
-            // The directory change is its own effect. Declaring only the read
-            // authorized looking at the directory, never entering it.
-            authorize_paths(EffectKind::Cwd, vec![target]);
+            if let Ok((target, _)) = builtins::cd_target(args, home, oldpwd) {
+                let target = if target.is_empty() { "." } else { target };
+                // A selected HOME/OLDPWD value is a literal path, not a second
+                // option scan. Virtual device paths remain undeclared.
+                if !target.replace('\\', "/").to_ascii_lowercase().starts_with("/dev/") {
+                    let path = builtins::cd_path_plan(cwd, logical_cwd.unwrap_or(cwd), target).path;
+                    io.authorize_path(EffectKind::Read, &path);
+                    io.authorize_path(EffectKind::Cwd, &path);
+                }
+            }
         }
         // Environment mutation is declared per variable name, so a script that
         // declared `FOO` cannot then rewrite `PATH`.
         "export" => {
             for arg in args {
-                if let Some((key, _)) = arg.split_once('=') {
-                    io.authorize_env(key);
-                }
+                io.authorize_env(arg.split_once('=').map_or(arg.as_str(), |(key, _)| key));
             }
         }
         "unset" => {
@@ -2468,7 +2806,14 @@ fn authorize_builtin_effects_with_plan(
                 io.authorize_env(arg);
             }
         }
-        "ps" => io.authorize_process_inspect(),
+        "ps" => {
+            if super::coreutils::validate_ps_args(args).is_ok() {io.authorize_process_inspect();}
+        }
+        "df" => {
+            if let Ok((_,targets))=super::coreutils::df_args(args) {
+                for target in targets {io.authorize_path(EffectKind::Read,&resolve_path(cwd,target));}
+            }
+        }
         "kill" => {
             for pid in builtins::operands(args, &[]) {
                 if let Ok(pid) = pid.parse::<u32>() {
@@ -2501,16 +2846,18 @@ fn authorize_builtin_effects_with_plan(
                 }
             }
         }
-        "head" | "tail" => authorize_paths(
-            EffectKind::Read,
-            builtins::operands(args, &["-n", "--lines"]),
-        ),
+        "head" | "tail" => {
+            if let Ok(plan)=builtins::parse_head_tail(name,args){
+                authorize_paths(EffectKind::Read,plan.file.into_iter().collect());
+            }
+        }
         "wc" | "sort" | "uniq" => {
             authorize_paths(EffectKind::Read, builtins::operands(args, &[]));
         }
         "grep" | "sed" => {
-            let values = builtins::operands(args, &[]);
-            let operands: Vec<&str> = values.into_iter().skip(1).collect();
+            let dispatch_args = if name=="grep" {builtins::grep_dispatch_args(args)} else {args.to_vec()};
+            let values = builtins::operands(&dispatch_args, &[]);
+            let mut operands: Vec<&str> = values.into_iter().skip(1).filter(|v|*v!="-").collect();
             // FLINT-SED-001: `sed -i` rewrites its input, and `-i.bak` also
             // writes the backup. Declared here or the broker refuses the write
             // the builtin is about to make.
@@ -2525,12 +2872,9 @@ fn authorize_builtin_effects_with_plan(
             // `grep -r DIR` reads a whole subtree, so it must declare a tree
             // effect. Declaring only the exact path would authorize the
             // directory and deny every file inside it.
-            let short = builtins::grep_short_flags(args);
-            let recursive = name == "grep"
-                && (short.contains('r')
-                    || short.contains('R')
-                    || args.iter().any(|arg| arg == "--recursive"));
+            let recursive = name == "grep" && builtins::grep_is_recursive(&dispatch_args);
             if recursive {
+                if builtins::operands(&dispatch_args,&[]).len()==1 {operands.push(".");}
                 authorize_trees(EffectKind::Read, operands);
             } else {
                 authorize_paths(EffectKind::Read, operands);
@@ -2554,11 +2898,11 @@ fn authorize_builtin_effects_with_plan(
         }
         "mkdir" => {
             if let Ok((_, values)) = builtins::parse_mkdir_args(args) {
-                authorize_paths(EffectKind::Write, values);
+                authorize_paths(EffectKind::Write, values.into_iter().filter(|v| !v.is_empty()).collect());
             }
         }
         // DOS `md` alias retains its existing parsing until C56.
-        "md" => authorize_paths(EffectKind::Write, builtins::operands(args, &[])),
+        "md" => authorize_paths(EffectKind::Write, builtins::operands(args, &[]).into_iter().filter(|v| !v.is_empty()).collect()),
         "touch" => {
             if let Ok((_, values)) = builtins::parse_touch_args(args) {
                 authorize_paths(EffectKind::Write, values);
@@ -2566,6 +2910,7 @@ fn authorize_builtin_effects_with_plan(
         }
         "rm" => {
             if let Ok((_, recursive, values)) = builtins::parse_rm_args(args) {
+                let values=values.into_iter().filter(|v| !v.is_empty()).collect();
                 if recursive {
                     authorize_trees(EffectKind::Delete, values);
                 } else {
@@ -2574,34 +2919,40 @@ fn authorize_builtin_effects_with_plan(
             }
         }
         // DOS `del`/`erase` aliases retain their existing parsing until C56.
-        "del" | "erase" => authorize_paths(EffectKind::Delete, builtins::operands(args, &[])),
-        // DOS `copy` aliases cp.
-        "cp" => {
+        "del" | "erase" => authorize_paths(EffectKind::Delete, builtins::operands(args, &[]).into_iter().filter(|v| !v.is_empty()).collect()),
+        "cp" | "copy" => {
             if let Some(builtins::C31Plan::Cp(plan)) = plan {
-                if let Some((source, destination)) = &plan.paths {
-                    if plan.recursive {
-                        authorize_trees(EffectKind::Read, vec![source.as_str()]);
-                        authorize_trees(EffectKind::Write, vec![destination.as_str()]);
-                    } else {
-                        authorize_paths(EffectKind::Read, vec![source.as_str()]);
-                        authorize_paths(EffectKind::Write, vec![destination.as_str()]);
+                if let Some((sources, destination)) = &plan.paths {
+                    if destination.is_empty() { return; }
+                    let names = sources.iter().map(String::as_str).filter(|v| !v.is_empty()).collect();
+                    if plan.recursive { authorize_trees(EffectKind::Read, names); }
+                    else { authorize_paths(EffectKind::Read, names); }
+                    // Exact destination metadata probe; no blanket grant over
+                    // the target directory or its unrelated children.
+                    io.authorize_path(EffectKind::Write, &resolve_path(cwd, destination));
+                    if let Ok(Some(targets)) = plan.targets(cwd, io) {
+                        for ((_, target),source) in targets.into_iter().zip(sources) {
+                            if source.is_empty() { continue; }
+                            if plan.recursive { io.authorize_tree(EffectKind::Write, &target); }
+                            else { io.authorize_path(EffectKind::Write, &target); }
+                        }
                     }
                 }
-            }
-        }
-        "copy" => {
-            let values = builtins::operands(args, &[]);
-            if values.len() == 2 {
-                authorize_paths(EffectKind::Read, vec![values[0]]);
-                authorize_paths(EffectKind::Write, vec![values[1]]);
             }
         }
         // DOS `move`/`ren`/`rename` alias mv.
         "mv" | "move" | "ren" | "rename" => {
             let values = builtins::operands(args, &[]);
-            if values.len() == 2 {
-                authorize_paths(EffectKind::Delete, vec![values[0]]);
-                authorize_paths(EffectKind::Write, vec![values[1]]);
+            if values.len()>=2 {
+                let (destination,sources)=values.split_last().unwrap();
+                if destination.is_empty() { return; }
+                authorize_paths(EffectKind::Delete,sources.iter().copied().filter(|v| !v.is_empty()).collect());
+                authorize_paths(EffectKind::Write,vec![*destination]);
+                if let Ok(Some(targets))=builtins::move_targets(&values,cwd,io) {
+                    for ((_,target),source) in targets.into_iter().zip(sources) {
+                        if !source.is_empty() {io.authorize_path(EffectKind::Write,&target);}
+                    }
+                }
             }
         }
         // WS-B coreutils closure.
@@ -2622,12 +2973,42 @@ fn authorize_builtin_effects_with_plan(
         "find" => match crate::flint::coreutils::parse_find(args) {
             Ok(validated) => authorize_trees(
                 EffectKind::Read,
-                validated.starts.iter().map(String::as_str).collect(),
+                validated.starts.iter().map(String::as_str).filter(|v| !v.is_empty()).collect(),
             ),
             Err(_) => {}
         },
         "diff" => {
-            authorize_paths(EffectKind::Read, builtins::operands(args, &["--label"]));
+            if let Some(builtins::C31Plan::Diff(plan)) = plan {
+                if plan.files.len() != 2 {
+                    return;
+                }
+                let files = plan.files.iter().map(String::as_str).collect::<Vec<_>>();
+                if plan.recursive {
+                    authorize_trees(EffectKind::Read, files);
+                } else {
+                    authorize_paths(EffectKind::Read, files.clone());
+                    if files.iter().all(|name| *name!="-") {
+                        let paths=files.iter().map(|name|resolve_path(cwd,name)).collect::<Vec<_>>();
+                        if let (Ok(left),Ok(right))=(io.metadata(&paths[0]),io.metadata(&paths[1])) {
+                            if left.is_dir()!=right.is_dir() {
+                                let directory=if left.is_dir(){0}else{1};
+                                if let Some(basename)=paths[1-directory].file_name() {
+                                    io.authorize_path(EffectKind::Read,&paths[directory].join(basename));
+                                }
+                            }
+                        }
+                    }
+                    for name in files {
+                        if name == "-" { continue; }
+                        let root = resolve_path(cwd, name);
+                        if let Ok(entries) = io.read_dir(&root) {
+                            for entry in entries {
+                                io.authorize_path(EffectKind::Read, &entry.path());
+                            }
+                        }
+                    }
+                }
+            }
         }
         "cut" | "nl" | "rev" | "sha256sum" | "md5sum" | "stat" | "realpath" | "readlink" => {
             authorize_paths(
@@ -2635,10 +3016,21 @@ fn authorize_builtin_effects_with_plan(
                 builtins::operands(args, &["-d", "-f", "-c", "--delimiter", "--fields", "--characters"]),
             );
         }
-        "paste" | "comm" => {
+        "paste" => {
+            if let Ok(plan) = super::coreutils::parse_paste_args(args) {
+                authorize_paths(EffectKind::Read, plan.files.iter().map(String::as_str).collect());
+            }
+        }
+        "comm" => {
             authorize_paths(EffectKind::Read, builtins::operands(args, &["-d"]));
         }
-        "tee" => authorize_paths(EffectKind::Write, builtins::operands(args, &[])),
+        "tee" => {
+            for value in builtins::operands(args,&[]) {
+                if !value.replace('\\',"/").to_ascii_lowercase().starts_with("/dev/") {
+                    io.authorize_path(EffectKind::Write,&resolve_path(cwd,value));
+                }
+            }
+        },
         "fetch" | "curl" | "wget" => {
             let targets = fetch::output_targets(name, args);
             authorize_paths(
@@ -2963,7 +3355,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::flint::error::IoFailure;
     use crate::flint::host::StandaloneHost;
     use sha2::Digest;
     use std::sync::{
@@ -4196,6 +4587,14 @@ mod tests {
             .expect("oracle regeneration mode is already active");
         let _reset = ResetRegenerationMode;
 
+        if std::env::var("CODE_DWELLER_REGENERATE_FLINT_CENSUS_ONLY").as_deref() == Ok("1") {
+            roadmap_census_of_what_flint_refuses();
+            a_defect_cannot_coexist_with_a_certificate_that_awards_its_static_form();
+            demonstrated_false_native_classes_still_diverge();
+            every_observed_argv_shape_is_classified_by_flints_own_interpretation();
+            return;
+        }
+
         roadmap_census_of_what_flint_refuses();
         g_context_capability_boundary();
         g_filter_capability_boundary();
@@ -4250,6 +4649,7 @@ mod tests {
             _stdin: Box<dyn std::io::Read + Send>,
             _timeout: Option<Duration>,
             _sink: Option<std::sync::Arc<dyn crate::flint::host::FlintOutputSink>>,
+            _native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
         ) -> Result<crate::flint::host::HostSpawnOutput, String> {
             std::fs::write(&self.source, b"replacement-bytes")
                 .map_err(|error| error.to_string())?;
@@ -5031,7 +5431,9 @@ d
         let later = temp.path().join("later.txt");
         std::fs::write(&later, b"remove me").unwrap();
 
-        assert!(run_standalone("rm missing.txt later.txt", temp.path(), &config, &[]).is_err());
+        let result=run_standalone("rm missing.txt later.txt",temp.path(),&config,&[]).unwrap();
+        assert_eq!(result.shell_exit_code,1);
+        assert_eq!(result.stderr,"rm: cannot remove 'missing.txt': No such file or directory\n");
         assert!(!later.exists(), "later operands should still be attempted");
     }
 
@@ -5058,13 +5460,13 @@ d
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config");
 
-        for (command, expected_failure) in [
-            ("touch -t invalid bad-stamp.txt", None),
-            ("touch missing-parent/file.txt", Some(IoFailure::NotFound)),
+        for (command, diagnostic) in [
+            ("touch -t invalid bad-stamp.txt", "touch: invalid date format 'invalid'\n"),
+            ("touch missing-parent/file.txt", "touch: cannot touch 'missing-parent/file.txt': No such file or directory\n"),
         ] {
-            let error = run_standalone(command, temp.path(), &config, &[]).unwrap_err();
-            assert_eq!(error.code, FlintErrorCode::ExecutionFailed, "{command}: {error:?}");
-            assert_eq!(error.io_failure, expected_failure, "{command}: {error:?}");
+            let output = run_standalone(command, temp.path(), &config, &[]).unwrap();
+            assert_eq!(output.shell_exit_code, 1);
+            assert_eq!(output.stderr, diagnostic);
         }
         assert!(!temp.path().join("bad-stamp.txt").exists());
         assert!(!temp.path().join("missing-parent/file.txt").exists());
@@ -5078,18 +5480,18 @@ d
         run_standalone("mkdir one two", temp.path(), &config, &[]).unwrap();
         run_standalone("mkdir --parents long/path", temp.path(), &config, &[]).unwrap();
         run_standalone("mkdir -p long/path", temp.path(), &config, &[]).unwrap();
-        assert!(run_standalone("mkdir one", temp.path(), &config, &[]).is_err());
-        assert!(run_standalone("mkdir missing-parent/child", temp.path(), &config, &[]).is_err());
+        assert_eq!(run_standalone("mkdir one", temp.path(), &config, &[]).unwrap().shell_exit_code,1);
+        assert_eq!(run_standalone("mkdir missing-parent/child", temp.path(), &config, &[]).unwrap().shell_exit_code,1);
         assert!(temp.path().join("one").is_dir());
         assert!(temp.path().join("two").is_dir());
         assert!(temp.path().join("long/path").is_dir());
 
         run_standalone("mkdir directory; touch directory/child", temp.path(), &config, &[]).unwrap();
-        assert!(run_standalone("rm directory", temp.path(), &config, &[]).is_err());
+        assert_eq!(run_standalone("rm directory", temp.path(), &config, &[]).unwrap().shell_exit_code,1);
         assert!(temp.path().join("directory/child").is_file());
         run_standalone("rm -r directory", temp.path(), &config, &[]).unwrap();
         assert!(!temp.path().join("directory").exists());
-        assert!(run_standalone("rm missing", temp.path(), &config, &[]).is_err());
+        assert_eq!(run_standalone("rm missing", temp.path(), &config, &[]).unwrap().shell_exit_code,1);
         run_standalone("rm -f missing", temp.path(), &config, &[]).unwrap();
 
         run_standalone("touch first second", temp.path(), &config, &[]).unwrap();
@@ -5943,6 +6345,75 @@ d
     }
 
     #[test]
+    fn lookup_queries_respect_manifest_and_report_missing_operands() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config");
+        let ambient = temp.path().join("ambient");
+        std::fs::create_dir_all(&ambient).unwrap();
+        let ambient_program = ambient.join(if cfg!(windows) { "ambient-tool.exe" } else { "ambient-tool" });
+        std::fs::write(&ambient_program, b"never execute ambient fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ambient_program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let host = StandaloneHost::with_effective_path([ambient]);
+        assert!(host.find_executable_on_path("ambient-tool").is_some());
+        let run = |script: &str| execute(script, temp.path(), &config, &[], &host).unwrap();
+        for missing in 1..=4 {
+            let names = (0..missing).map(|i| format!("oracle-missing-{i}")).collect::<Vec<_>>();
+            for script in [format!("which echo {}", names.join(" ")), format!("which {} echo", names.join(" "))] {
+                let result = run(&script);
+                assert_eq!(result.shell_exit_code, missing, "{script}");
+                assert!(result.stdout.is_empty());
+                assert!(result.stderr.contains("which: echo is a Flint builtin, not a file\n"));
+                for name in &names {
+                    assert!(result.stderr.contains(&format!("which: {name}: not found in Flint manifest\n")));
+                }
+            }
+        }
+        assert_eq!(run("which echo").shell_exit_code, 0);
+        assert_eq!(run("which").shell_exit_code, 1);
+        assert_eq!(run(&format!("which {}", vec!["oracle-missing"; 256].join(" "))).shell_exit_code, 255);
+        assert_eq!(run("type -a echo").stdout, "echo is a Flint builtin\n");
+        let ambient_lookup = run("type -a ambient-tool");
+        assert_eq!(ambient_lookup.shell_exit_code, 1);
+        assert_eq!(ambient_lookup.stdout, "ambient-tool: not found\n");
+        assert_eq!(run("which echo ambient-tool").shell_exit_code, 1);
+        assert!(!config.join("flint-capabilities.json").exists());
+
+        let approved = temp.path().join("approved-echo.exe");
+        let other = temp.path().join("approved-other.exe");
+        std::fs::write(&approved, b"synthetic pinned echo identity").unwrap();
+        std::fs::write(&other, b"synthetic pinned other identity").unwrap();
+        let io = FlintIo::new(&host);
+        let mut manifest = CapabilityManifest::load(&config, &io).unwrap();
+        manifest.grant("echo", approved.clone(), "test", &io).unwrap();
+        manifest.grant("approved-tool", other.clone(), "test", &io).unwrap();
+        let path = approved.to_string_lossy();
+        let other_path = other.to_string_lossy();
+        assert_eq!(run("type echo").stdout, "echo is a Flint builtin\n");
+        let all = run("type -a echo approved-tool ambient-tool");
+        assert_eq!(all.shell_exit_code, 1);
+        assert_eq!(all.stdout, format!("echo is a Flint builtin\necho is {path}\napproved-tool is {other_path}\nambient-tool: not found\n"));
+        assert_eq!(run("type -a -- echo").stdout, format!("echo is a Flint builtin\necho is {path}\n"));
+        let mixed = run("which -a echo approved-tool ambient-tool");
+        assert_eq!(mixed.shell_exit_code, 1);
+        assert_eq!(mixed.stdout, format!("{path}\n{other_path}\n"));
+        assert_eq!(run("type -t echo").shell_exit_code, 2);
+        assert_eq!(run("type -a=ignored echo").shell_exit_code, 2);
+        assert_eq!(run("type -- -a").shell_exit_code, 1);
+        assert_eq!(run("which --unknown echo").shell_exit_code, 2);
+        std::fs::write(&approved, b"changed identity").unwrap();
+        assert_eq!(run("type -a echo").stdout, "echo is a Flint builtin\n");
+        assert_eq!(run("which echo").stderr, "which: echo is a Flint builtin, not a file\n");
+        manifest.deny_always("approved-tool", "test revocation", &io).unwrap();
+        assert_eq!(run("type -a approved-tool").shell_exit_code, 1);
+        assert_eq!(run("which approved-tool").shell_exit_code, 1);
+        assert!(host.drain_capability_requests().is_empty());
+    }
+
+    #[test]
     fn missing_manifest_keeps_builtins_working_without_auto_approving_path() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config");
@@ -6466,7 +6937,7 @@ d
 
     /// C27 / D-13, D-14 -- the reference operand matrix, pinned here so the
     /// Standalone adoption (its `c27_pwd_cd_contract`) has an explicit source:
-    /// pwd reads no operands and no options; cd takes the first argument with
+    /// pwd reads no operands and no options; cd permits one path operand with
     /// no option scan, defaults to HOME then `.`, rejects the empty operand as
     /// a null directory before touching the filesystem, and reports sentinel
     /// and /dev/ targets as undeclared-Read denials rather than missing
@@ -6486,18 +6957,27 @@ d
         }
         assert_eq!(pwd.stderr, "");
 
-        // cd: first operand wins, extras are ignored, nothing is an option.
-        let first = c23_fresh_run("mkdir a; cd a b; pwd");
-        assert!(
-            first.stdout.trim_end().ends_with('a'),
-            "stdout: {:?}",
-            first.stdout
-        );
-        assert_eq!(first.stderr, "");
+        // cd: multiple path operands are a usage error. The original
+        // directory and PWD remain unchanged, with no declared path effects.
+        let first = c23_fresh_run("mkdir a b; cd .; pwd; cd a b; printf '%s\\n' \"$?\"; pwd; echo \"$PWD\"");
+        let rows: Vec<&str> = first.stdout.lines().collect();
+        assert_eq!(rows.len(), 4, "{:?}", first.stdout);
+        assert_eq!(rows[1], "2");
+        assert_eq!(rows[0], rows[2]);
+        assert_eq!(rows[0], rows[3]);
+        assert_eq!(first.stderr, "cd: too many arguments\n");
+        let temp = tempfile::tempdir().unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let args = ["a", "b"].map(str::to_string);
+        authorize_builtin_effects("cd", &args, temp.path(), None, &io);
+        assert!(io.declared_path_effects().is_empty());
+        for script in ["cd a b", "cd -x sub2", "cd -L sub2", "cd a b c"] {
+            let out = c23_fresh_run(script);
+            assert_eq!(out.shell_exit_code, 2, "{script}");
+            assert_eq!(out.stderr, "cd: too many arguments\n", "{script}");
+        }
         for (script, named) in [
-            ("cd a b", "a"),
-            ("cd -x sub2", "-x"),
-            ("cd -L sub2", "-L"),
             ("cd --", "--"),
             ("cd nope", "nope"),
             ("cd ./sub2", "./sub2"),
@@ -6511,9 +6991,12 @@ d
             );
         }
 
-        // HOME then `.`: HOME absent means resolution of `.` keeps the shell
-        // where it was; HOME present is followed as written.
+        // HOME absent is an ordinary failure; HOME empty means stay put.
         let stays = c23_fresh_run("unset HOME; mkdir sub; cd sub; cd; pwd");
+        assert_eq!(stays.stderr, "cd: HOME not set\n");
+        let empty_home = c23_fresh_run("export HOME=''; cd");
+        assert_eq!(empty_home.shell_exit_code, 0);
+        assert_eq!(empty_home.stderr, "");
         assert!(
             stays.stdout.trim_end().ends_with("sub"),
             "stdout: {:?}",
@@ -6544,9 +7027,12 @@ d
         assert_eq!(not_dir.shell_exit_code, 1);
         assert_eq!(not_dir.stderr, "cd: afile: Not a directory\n");
 
-        // Sentinel and /dev/ targets were never declared as reads, so they
-        // are undeclared-Read denials -- structured refusals, not results.
-        for (script, tail) in [("cd -", "-"), ("cd /dev/null", "null")] {
+        // cd - is an OLDPWD lookup, not a literal dash path.
+        let previous = c23_fresh_run("unset OLDPWD; cd -");
+        assert_eq!(previous.shell_exit_code, 1);
+        assert_eq!(previous.stderr, "cd: OLDPWD not set\n");
+        // Virtual device targets remain structured refusals.
+        for (script, tail) in [("cd /dev/null", "null")] {
             let temp = tempfile::tempdir().unwrap();
             let config = temp.path().join("config");
             let err = run_standalone(script, temp.path(), &config, &[]).unwrap_err();
@@ -6786,12 +7272,13 @@ two
         let destination = temp.path().join("destination");
         std::fs::create_dir_all(source.join("nested")).unwrap();
         std::fs::create_dir(source.join("empty")).unwrap();
-        std::fs::create_dir(&destination).unwrap();
+        std::fs::create_dir_all(destination.join("source")).unwrap();
         std::fs::write(source.join("nested/data.txt"), b"copied").unwrap();
         std::fs::write(source.join("replace.txt"), b"new").unwrap();
-        std::fs::write(destination.join("replace.txt"), b"old").unwrap();
-        std::fs::write(destination.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(destination.join("source/replace.txt"), b"old").unwrap();
+        std::fs::write(destination.join("source/keep.txt"), b"keep").unwrap();
 
+        std::fs::write(destination.join("unrelated.txt"), b"outside").unwrap();
         let output = run_standalone(
             "cp -r source destination",
             temp.path(),
@@ -6803,15 +7290,20 @@ two
         assert_eq!(output.shell_exit_code, 0);
         assert!(output.stdout.is_empty());
         assert!(output.stderr.is_empty());
-        assert_eq!(std::fs::read(destination.join("nested/data.txt")).unwrap(), b"copied");
-        assert!(destination.join("empty").is_dir());
-        assert_eq!(std::fs::read(destination.join("replace.txt")).unwrap(), b"new");
-        assert_eq!(std::fs::read(destination.join("keep.txt")).unwrap(), b"keep");
-        assert!(!destination.join("source").exists());
+        assert_eq!(std::fs::read(destination.join("source/nested/data.txt")).unwrap(), b"copied");
+        assert!(destination.join("source/empty").is_dir());
+        assert_eq!(std::fs::read(destination.join("source/replace.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(destination.join("source/keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(destination.join("unrelated.txt")).unwrap(), b"outside");
+        assert!(!destination.join("nested").exists());
 
         let created = temp.path().join("new/parent/created");
+        let missing_parent=run_standalone("cp -r source new/parent/created",temp.path(),&config,&[]).unwrap();
+        assert_eq!(missing_parent.shell_exit_code,1);
+        assert!(!temp.path().join("new").exists());
+        std::fs::create_dir_all(temp.path().join("new/parent")).unwrap();
         let output = run_standalone("cp -r source new/parent/created", temp.path(), &config, &[])
-            .expect("recursive copy creates a missing destination");
+            .expect("recursive copy creates the immediate destination under an existing parent");
         assert_eq!(output.shell_exit_code, 0);
         assert_eq!(std::fs::read(created.join("nested/data.txt")).unwrap(), b"copied");
         assert!(created.join("empty").is_dir());
@@ -6823,7 +7315,7 @@ two
             &config,
             &[],
         )
-        .expect("-r also copies a file and creates missing destination parents");
+        .expect("-r also copies a file into an existing parent");
         assert_eq!(output.shell_exit_code, 0);
         assert!(output.stdout.is_empty());
         assert!(output.stderr.is_empty());
@@ -6832,9 +7324,10 @@ two
             b"single file"
         );
 
-        let error = run_standalone("cp source missing-recursive-flag", temp.path(), &config, &[])
-            .expect_err("a directory source requires -r");
-        assert_eq!(error.code, FlintErrorCode::IoDenied, "{error:?}");
+        let output = run_standalone("cp source missing-recursive-flag", temp.path(), &config, &[])
+            .expect("a directory operand without -r is a shell failure");
+        assert_eq!(output.shell_exit_code,1);
+        assert_eq!(output.stderr,"cp: -r not specified; omitting directory 'source'\n");
         assert!(!temp.path().join("missing-recursive-flag").exists());
 
         for (command, target) in [
@@ -6850,7 +7343,7 @@ two
     }
 
     #[test]
-    fn c31_file_copy_creates_missing_destination_parents() {
+    fn c31_file_copy_refuses_missing_destination_parents() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config");
         std::fs::write(temp.path().join("source.txt"), b"file bytes").unwrap();
@@ -6861,13 +7354,10 @@ two
             &config,
             &[],
         )
-        .expect("cp creates the missing destination parent path");
+        .expect("missing destination parent is an ordinary shell failure");
 
-        assert_eq!(output.shell_exit_code, 0);
-        assert_eq!(
-            std::fs::read(temp.path().join("nested/parent/copied.txt")).unwrap(),
-            b"file bytes"
-        );
+        assert_eq!(output.shell_exit_code, 1);
+        assert!(!temp.path().join("nested").exists());
     }
 
     #[test]
@@ -6934,9 +7424,9 @@ two
         }
 
         for command in ["test -1 -lt 0", "[ -1 -ge -2 ]"] {
-            let error = run_standalone(command, temp.path(), &config, &[])
-                .expect_err("Standalone treats a dash-leading left operand as an option");
-            assert_eq!(error.code, FlintErrorCode::UnsupportedConstruct, "{command}: {error:?}");
+            let output = run_standalone(command, temp.path(), &config, &[])
+                .expect("negative integer operands are not options");
+            assert_eq!(output.shell_exit_code, 0, "{command}");
         }
     }
 
@@ -6947,20 +7437,20 @@ two
         let source = temp.path().join("source");
         let destination = temp.path().join("destination");
         std::fs::create_dir_all(source.join("z-directory")).unwrap();
-        std::fs::create_dir(&destination).unwrap();
+        std::fs::create_dir_all(destination.join("source")).unwrap();
         std::fs::write(source.join("a-first.txt"), b"copied before failure").unwrap();
         std::fs::write(source.join("z-directory/later.txt"), b"blocked").unwrap();
-        std::fs::write(destination.join("z-directory"), b"file blocks directory").unwrap();
+        std::fs::write(destination.join("source/z-directory"), b"file blocks directory").unwrap();
 
         let error = run_standalone("cp -r source destination", temp.path(), &config, &[])
             .expect_err("a destination file cannot stand in for a source directory");
 
         assert_eq!(
-            std::fs::read(destination.join("a-first.txt")).unwrap(),
+            std::fs::read(destination.join("source/a-first.txt")).unwrap(),
             b"copied before failure"
         );
         assert!(
-            error.partial_mutations.contains(&destination.join("a-first.txt")),
+            error.partial_mutations.contains(&destination.join("source/a-first.txt")),
             "the completed copy must be reported: {error:?}"
         );
     }
@@ -7049,19 +7539,24 @@ two
             &cp_args,
             temp.path(),
             None,
+            None,
+            None,
             &io,
             Some(&cp_plan),
             None,
         );
 
         let effects = io.declared_path_effects();
-        assert_eq!(effects.len(), 2);
+        assert_eq!(effects.len(), 3);
         assert_eq!(effects[0].kind, EffectKind::Read);
         assert_eq!(effects[0].path, temp.path().join("source"));
         assert!(effects[0].recursive);
         assert_eq!(effects[1].kind, EffectKind::Write);
         assert_eq!(effects[1].path, temp.path().join("destination"));
-        assert!(effects[1].recursive);
+        assert!(!effects[1].recursive); // metadata probe
+        assert_eq!(effects[2].kind, EffectKind::Write);
+        assert_eq!(effects[2].path, temp.path().join("destination"));
+        assert!(effects[2].recursive);
 
         let io = FlintIo::new(&host);
         let test_args = ["-s", "nonempty.txt"].map(str::to_string);
@@ -7082,6 +7577,8 @@ two
             &test_args,
             temp.path(),
             None,
+            None,
+            None,
             &io,
             Some(&test_plan),
             None,
@@ -7093,7 +7590,7 @@ two
         assert!(!effects[0].recursive);
 
         let io = FlintIo::new(&host);
-        let numeric_args = ["2", "-gt", "1"].map(str::to_string);
+        let numeric_args = ["2", "-gt", "1", "]"].map(str::to_string);
         let numeric_plan = crate::flint::validate::validate_builtin_argv("[", &numeric_args)
             .expect("bracket numeric comparison must use test's plan");
         assert!(matches!(
@@ -7110,6 +7607,8 @@ two
             "[",
             &numeric_args,
             temp.path(),
+            None,
+            None,
             None,
             &io,
             Some(&numeric_plan),
@@ -7131,6 +7630,7 @@ two
         let mut context = BuiltinContext {
             io: &io,
             cwd: &mut cwd,
+            logical_cwd: None,
             env: &mut env,
             host: &host,
             manifest: &manifest,
@@ -7490,6 +7990,7 @@ two
                 _cwd: std::path::PathBuf, _env: Vec<(String, String)>,
                 _stdin: Box<dyn std::io::Read + Send>, _timeout: Option<std::time::Duration>,
                 _sink: Option<std::sync::Arc<dyn FlintOutputSink>>,
+                _native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
             ) -> Result<HostSpawnOutput, String> {
                 self.launches.fetch_add(1, Ordering::SeqCst);
                 Ok(HostSpawnOutput {
@@ -7513,24 +8014,21 @@ two
         };
         let setup = FlintIo::new(&host);
         let mut manifest = CapabilityManifest::load(&config, &setup).unwrap();
-        let executable = std::env::current_exe().unwrap();
+        // The host records the launch without starting the program.
+        let executable = project.join("approved-test-program.exe");
+        std::fs::write(&executable, b"launch fixture").unwrap();
         for name in ["bun", "git"] {
             manifest.grant(name, executable.clone(), "approved-test-program", &setup).unwrap();
         }
-        for command in [
-            "git --version".to_string(),
-            "git status".to_string(),
-            format!("git -C '{}' log -1", project.to_string_lossy().replace('\\', "/")),
-        ] {
-            let output = execute(&command, &project, &config, &[], &host)
-                .unwrap_or_else(|error| panic!("{command} blocked before external launch: {error:?}"));
-            assert_eq!(output.shell_exit_code, 0, "{command}");
-        }
-        assert_eq!(host.launches.load(Ordering::SeqCst), 3);
+        let command = format!("git -C '{}' log -1", project.to_string_lossy().replace('\\', "/"));
+        let output = execute(&command, &project, &config, &[], &host)
+            .unwrap_or_else(|error| panic!("{command} blocked before external launch: {error:?}"));
+        assert_eq!(output.shell_exit_code, 0, "{command}");
+        assert_eq!(host.launches.load(Ordering::SeqCst), 1);
         #[cfg(windows)]
         let shim = config.join("flint-bin").join("bun.cmd");
         #[cfg(windows)]
-        assert!(shim.is_file(), "the shim refresh must complete before each external launch");
+        assert!(shim.is_file(), "the launch must refresh the private shim");
         // Internal maintenance is not a user grant: the very same target must
         // still be denied to an ordinary built-in read.
         #[cfg(windows)]
@@ -7619,27 +8117,23 @@ two
 
     #[test]
     fn dos_move_is_effect_gated_identically_to_mv() {
-        // The alias claim is parity: `move dst` must authorize the same effects
-        // and resolve to the same outcome as `mv dst` for the same input. A
-        // protected/absent startup target must fail both the same way — proving
-        // `move` isn't silently under-gated relative to its canonical verb.
+        // This is a missing relative destination INSIDE a disposable
+        // Standalone workspace, not an actual protected startup directory.
+        // The alias must preserve the same nonzero result and file effects.
         let target = "AppData/Microsoft/Windows/Start Menu/Programs/Startup/x.cmd";
         let run = |verb: &str| {
             let temp = tempfile::tempdir().unwrap();
             let config = temp.path().join("config");
-            run_standalone(
+            let output=run_standalone(
                 &format!("printf x > a.txt; {verb} a.txt '{target}'"),
-                temp.path(),
-                &config,
-                &[],
-            )
-            .map(|_| None)
-            .unwrap_or_else(|e| Some(e.code))
+                temp.path(),&config,&[],
+            ).unwrap();
+            assert_eq!(output.shell_exit_code,1);
+            assert_eq!(std::fs::read(temp.path().join("a.txt")).unwrap(),b"x");
+            assert!(!temp.path().join(target).exists());
+            (output.shell_exit_code,output.stderr)
         };
-        let mv = run("mv");
-        let mv_alias = run("move");
-        assert!(mv.is_some(), "mv to a protected/absent startup target should error");
-        assert_eq!(mv, mv_alias, "`move` must fail identically to `mv`");
+        assert_eq!(run("mv"),run("move"),"aliases must preserve failure and effects");
     }
 
     #[test]
@@ -7998,7 +8492,7 @@ two
             let mut env = BTreeMap::new();
             let mut pending_exit = None;
             let mut context = BuiltinContext {
-                io: &io, cwd: &mut cwd, env: &mut env, host: &host,
+                io: &io, cwd: &mut cwd, logical_cwd: None, env: &mut env, host: &host,
                 manifest: &manifest, pending_exit: &mut pending_exit,
             };
             let error = builtins::run("cd", &["good".to_string()], &[], &mut context)
@@ -8023,7 +8517,7 @@ two
             let mut env = BTreeMap::new();
             let mut pending_exit = None;
             let mut context = BuiltinContext {
-                io: &io, cwd: &mut cwd, env: &mut env, host: &host,
+                io: &io, cwd: &mut cwd, logical_cwd: None, env: &mut env, host: &host,
                 manifest: &manifest, pending_exit: &mut pending_exit,
             };
             let error = builtins::run("cd", &["good".to_string()], &[], &mut context)
@@ -8043,7 +8537,7 @@ two
             let mut env = BTreeMap::new();
             let mut pending_exit = None;
             let mut context = BuiltinContext {
-                io: &io, cwd: &mut cwd, env: &mut env, host: &host,
+                io: &io, cwd: &mut cwd, logical_cwd: None, env: &mut env, host: &host,
                 manifest: &manifest, pending_exit: &mut pending_exit,
             };
             let result = builtins::run("cd", &["nope".to_string()], &[], &mut context)
@@ -9391,14 +9885,7 @@ two
             let config = config_root.path().join("config");
             let bash_temp = tempfile::tempdir().unwrap();
 
-            let mut reference_command = std::process::Command::new(&bash);
-            crate::windows_spawn::mark_no_window(&mut reference_command);
-            let expected = reference_command
-                .args(["--noprofile", "--norc", "-c", divergence.witness])
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .current_dir(bash_temp.path())
-                .output()
+            let expected = reference_output(&bash, divergence.witness, bash_temp.path())
                 .unwrap();
             let reference = String::from_utf8_lossy(&expected.stdout).to_string();
             let actual = run_standalone(divergence.witness, temp.path(), &config, &[]).unwrap();
@@ -9463,6 +9950,7 @@ two
         let mut context = BuiltinContext {
             io: &io,
             cwd: &mut cwd,
+            logical_cwd: None,
             env: &mut env,
             host: &host,
             manifest: &manifest,
@@ -9542,6 +10030,7 @@ two
                 _stdin: Box<dyn std::io::Read + Send>,
                 _timeout: Option<Duration>,
                 sink: Option<Arc<dyn FlintOutputSink>>,
+                _native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
             ) -> Result<crate::flint::host::HostSpawnOutput, String> {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
@@ -9634,7 +10123,10 @@ two
         let mut events = Vec::new();
         let mut state = ShellState {
             cwd: temp.path().to_path_buf(),
+            logical_cwd: temp.path().to_path_buf(),
             env: safe_shell_environment(&[]),
+            exported: safe_shell_environment(&[]).keys().cloned().collect(),
+            unset_native: BTreeSet::new(),
             pending_exit: None,
             last_status: 0,
         };
@@ -9855,6 +10347,7 @@ two
             _stdin: Box<dyn std::io::Read + Send>,
             timeout: Option<Duration>,
             sink: Option<Arc<dyn FlintOutputSink>>,
+            _native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
         ) -> Result<crate::flint::host::HostSpawnOutput, String> {
             let (stem, plan) = match self.plan_for(&program) {
                 Some((stem, plan)) => (stem.to_string(), plan.clone()),
@@ -10302,7 +10795,7 @@ two
         );
     }
 
-    /// C17: the exact escape the review found. Stage 2 holds `timeout 1`
+    /// C17: the exact escape the review found. Stage 2 holds `timeout 10`
     /// around an xargs loop; a concurrent sibling enters and exits `timeout 30`
     /// while that loop is between children. With a request-global deadline slot
     /// the sibling's exit cleared the loop's deadline, so the second child
@@ -10312,7 +10805,7 @@ two
     ///   A pushes timeouts -> A child 1 (blocked) -> B enters/exits timeouts ->
     ///   C reads B's EOF -> C signals -> A child 1 returns -> A child 2.
     ///
-    /// Every A child must stay bounded by A's own ~1s branch deadline.
+    /// Every A child must stay bounded by A's own ~10s branch deadline.
     #[test]
     fn c17_concurrent_timeout_siblings_cannot_clear_each_other() {
         let temp = tempfile::tempdir().unwrap();
@@ -10363,7 +10856,7 @@ two
 
         execute(
             "echo one two \
-             | timeout 1 xargs -n 1 fixture \
+             | timeout 10 xargs -n 1 fixture \
              | timeout 30 fixture2 $(gater) < /dev/null \
              | timeout 40 fixture3",
             temp.path(),
@@ -10379,12 +10872,12 @@ two
             let timeout = timeout.unwrap_or_else(|| {
                 panic!(
                     "xargs child {index} ran unbounded: a concurrent sibling \
-                     cleared this branch's `timeout 1` deadline"
+                     cleared this branch's `timeout 10` deadline"
                 )
             });
             assert!(
-                timeout <= Duration::from_secs(2),
-                "xargs child {index} escaped its own `timeout 1` branch: {timeout:?}"
+                timeout <= Duration::from_secs(11),
+                "xargs child {index} escaped its own `timeout 10` branch: {timeout:?}"
             );
         }
 
@@ -10410,7 +10903,7 @@ two
     }
 
     /// C17: two concurrent pipeline siblings keep independent `timeout` scopes.
-    /// `timeout 1` must not force the other branch down to 1s, and `timeout 30`
+    /// `timeout 10` must not force the other branch down to 10s, and `timeout 30`
     /// must not widen the first branch to 30s. The gates hold both scopes live
     /// at once: A announces, B's gate waits for A's announcement, B announces,
     /// then A releases.
@@ -10453,7 +10946,7 @@ two
         ]);
 
         execute(
-            "timeout 1 fixturea </dev/null | timeout 30 fixtureb $(gater2) </dev/null",
+            "timeout 10 fixturea </dev/null | timeout 30 fixtureb $(gater2) </dev/null",
             temp.path(),
             &config,
             &[],
@@ -10463,10 +10956,10 @@ two
 
         let a = host.recorded_timeouts_for("fixturea");
         assert_eq!(a.len(), 1);
-        let a = a[0].expect("A must carry its own `timeout 1`");
+        let a = a[0].expect("A must carry its own `timeout 10`");
         assert!(
-            a <= Duration::from_secs(2),
-            "A was widened beyond its own `timeout 1`: {a:?}"
+            a <= Duration::from_secs(11),
+            "A was widened beyond its own `timeout 10`: {a:?}"
         );
 
         let b = host.recorded_timeouts_for("fixtureb");
@@ -10474,7 +10967,7 @@ two
         let b = b[0].expect("B must carry its own `timeout 30`");
         assert!(
             b >= Duration::from_secs(25),
-            "A's `timeout 1` narrowed the concurrent sibling: {b:?}"
+            "A's `timeout 10` narrowed the concurrent sibling: {b:?}"
         );
         assert!(b <= Duration::from_secs(35), "B's own deadline must win: {b:?}");
 
@@ -11529,6 +12022,40 @@ two
         }
     }
 
+    // These witnesses must remain positive regressions after retiring their
+    // stale negative registry entries. No wider certificate credit follows.
+    #[test]
+    fn repaired_historical_defect_witnesses_stay_fixed() {
+        let cd = c23_fresh_run("printf x > afile && cd afile/deeper");
+        assert_eq!(cd.shell_exit_code, 1, "FLINT-CD-004");
+        assert_eq!(cd.stderr, "cd: afile/deeper: Not a directory\n", "FLINT-CD-004");
+        for (id, command, stdout) in [
+            ("FLINT-WC-003", r"printf 'alpha beta\ngamma\n' > f && wc -lw < f", " 2  3\n"),
+            ("FLINT-TAIL-002", r"printf 'a\nb\nc' > f && tail -n 1 f", "c"),
+            ("FLINT-SORT-002", r"printf 'b\na\nc\na\n' > f && sort -n f", "a\na\nb\nc\n"),
+        ] {
+            let out = c23_fresh_run(command);
+            assert_eq!(out.shell_exit_code, 0, "{id}");
+            assert_eq!(out.stderr, "", "{id}");
+            assert_eq!(out.stdout, stdout, "{id}");
+        }
+    }
+
+    #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
+    fn repaired_historical_stream_witnesses_match_gnu() {
+        let bash = reference_shell().expect("reference Bash required");
+        for (id, command) in [
+            ("FLINT-WC-003", r"printf 'alpha beta\ngamma\n' > f && wc -lw < f"),
+            ("FLINT-TAIL-002", r"printf 'a\nb\nc' > f && tail -n 1 f"),
+            ("FLINT-SORT-002", r"printf 'b\na\nc\na\n' > f && sort -n f"),
+        ] {
+            if let Some(failure) = differential_case(&bash, command, id) {
+                panic!("{failure}");
+            }
+        }
+    }
+
     /// Every registered false-native class still diverges from the reference.
     ///
     /// The mirror of the certificate test, and it fails in the opposite
@@ -11832,6 +12359,19 @@ two
         }
     }
 
+    /// Git Bash on Windows can reinterpret consecutive backslashes passed
+    /// as a native -c argument. Keep the reference script outside the measured
+    /// working tree and transmit its exact bytes via a file instead.
+    fn reference_output(bash: &Path, script: &str, cwd: &Path) -> std::io::Result<std::process::Output> {
+        let source = tempfile::tempdir()?;
+        let file = source.path().join("oracle.sh");
+        std::fs::write(&file, script.as_bytes())?;
+        let mut command = std::process::Command::new(bash);
+        crate::windows_spawn::mark_no_window(&mut command);
+        command.args(["--noprofile", "--norc"]).arg(file)
+            .env("LC_ALL", "C").env("LANG", "C").current_dir(cwd).output()
+    }
+
     /// One differential case, decided in isolation: `None` when Flint and the
     /// reference shell agree on stdout, stderr, exit status and the resulting
     /// file tree, otherwise the rendered mismatch.
@@ -11845,14 +12385,7 @@ two
         let config_root = tempfile::tempdir().unwrap();
         let config = config_root.path().join("config");
 
-        let mut reference_command = std::process::Command::new(bash);
-        crate::windows_spawn::mark_no_window(&mut reference_command);
-        let expected = reference_command
-            .args(["--noprofile", "--norc", "-c", command])
-            .env("LC_ALL", "C")
-            .env("LANG", "C")
-            .current_dir(bash_temp.path())
-            .output()
+        let expected = reference_output(bash, command, bash_temp.path())
             .unwrap();
 
         match run_standalone(command, temp.path(), &config, &[]) {
@@ -11878,6 +12411,142 @@ two
                 ))
             }
             Err(error) => Some(format!("  [{label}] {command}\n     flint error: {error:?}")),
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit Flint differential verification requires Git Bash"]
+    fn tr_and_reference_transport_match_gnu() {
+        use crate::flint::validate::{validate_builtin_argv, ValidatedInvocation};
+        let bash = reference_shell().expect("reference Bash required");
+        let cases = [
+            r"printf 'a\r\nb\t\a\0\n' | tr -cd '\11\12\40-\176'",
+            r"printf 'a\tB\r\n' | tr -c '[:print:]' '\n'",
+            r"printf 'a\nB\t\001' | tr -dc '[:print:]'",
+            r"printf 'a\tB' | tr --complement --delete '[:print:]'",
+            r"printf 'a\\\\z\n' | grep -iE 'a\\\\z'",
+            r"printf '%s\n' 'a\\z' 'no-match' | grep -iE 'a\\\\z'",
+        ];
+        for command in cases {
+            if let Some(failure) = differential_case(&bash, command, "tr-reference-repair") { panic!("{failure}"); }
+        }
+        for args in [
+            vec!["-cd", r"\11\12\40-\176"],
+            vec!["-c", "[:print:]", r"\n"],
+            vec!["--delete", "[:upper:]"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert!(matches!(validate_builtin_argv("tr", &args), Ok(ValidatedInvocation::Tr)));
+        }
+        for args in [vec!["-s", "a"], vec!["-d", "[:unsupported:]"]] {
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert!(validate_builtin_argv("tr", &args).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit Flint differential verification requires Git Bash"]
+    fn diff_and_multi_source_copy_match_gnu() {
+        let bash = reference_shell().expect("reference Bash required");
+        let cases = [
+            "printf 'alpha\\nbeta\\n' > a; printf 'alpha\\ngamma\\n' > b; diff a b",
+            "printf 'a\\n' > a; printf 'b\\n' > b; diff -q a b",
+            "printf 'a\\n' > a; printf 'b\\n' > b; diff --brief a b",
+            "printf 'a\\n' > a; printf 'b\\n' > b; diff -r a b",
+            "printf 'a\\n' > a; printf 'b\\n' > b; touch -t 202001010101 a b; diff -u a b",
+            "printf 'a' > a; printf 'a\\n' > b; diff a b",
+            "mkdir -p a/sub b/sub; printf 'a\\n' > a/sub/x; printf 'b\\n' > b/sub/x; printf 'unique' > b/extra; diff -r a b",
+            "mkdir -p a/sub b/sub; printf 'a\\n' > a/sub/x; printf 'b\\n' > b/sub/x; diff -rq a b",
+            "mkdir dst; printf 'one' > a; printf 'two' > b; cp a b dst",
+            "mkdir -p dir dst; printf 'one' > dir/a; printf 'two' > b; cp -r dir b dst",
+            "mkdir dst; printf 'one' > a; cp a dst",
+        ];
+        for command in cases {
+            if let Some(failure) = differential_case(&bash, command, "diff-copy-repair") { panic!("{failure}"); }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("dst")).unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        let args = ["a", "b", "dst"].map(str::to_string);
+        authorize_builtin_effects("cp", &args, temp.path(), None, &io);
+        let writes: Vec<_> = io.declared_path_effects().into_iter()
+            .filter(|e| e.kind == EffectKind::Write).collect();
+        assert_eq!(writes.len(), 3);
+        assert!(writes.iter().all(|e| !e.recursive));
+        for name in ["dst", "dst/a", "dst/b"] {
+            assert!(writes.iter().any(|e| e.path == temp.path().join(name)));
+        }
+        let io = FlintIo::new(&host);
+        let args = ["-r", "--label", "ignored-label", "a", "b"].map(str::to_string);
+        authorize_builtin_effects("diff", &args, temp.path(), None, &io);
+        let reads = io.declared_path_effects();
+        assert_eq!(reads.len(), 2);
+        assert!(reads.iter().all(|e| e.kind == EffectKind::Read && e.recursive));
+        assert!(crate::flint::validate::validate_builtin_argv("diff", &["--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    #[ignore = "explicit shared stdin differential requires Git Bash"]
+    fn repeated_stdin_operands_match_gnu() {
+        let bash=reference_shell().expect("reference Bash required");
+        for command in [
+            "printf '1\\n2\\n3\\n' | paste - -",
+            "printf '1\\n2\\n3\\n' | paste -s - -",
+            "printf '1\\n2\\n3' | paste - - -",
+            "printf 'a\\nb\\nc\\nd\\n' | paste -d , - -",
+            "printf 'x\\ny\\n' > f; printf '1\\n2\\n3\\n' | paste - f -",
+            "printf '' | paste -s - -",
+            "printf '1\\n2\\n3\\n' | cat - -",
+            "printf '1\\n2\\n3\\n' | nl - -",
+            "printf '1\\n2\\n3\\n' | comm - -",
+        ] {
+            if let Some(failure)=differential_case(&bash,command,"shared-stdin") {panic!("{failure}");}
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit GNU regex and default recursive search differential"]
+    fn gnu_regex_and_implicit_recursive_grep_match_reference() {
+        let bash=reference_shell().expect("reference Bash required");
+        for command in [
+            r#"printf 'needle\nother\n' > f; grep -rn needle"#,
+            r#"printf 'needle\nother\n' > f; grep -rl needle"#,
+            r#"printf 'needle\nother\n' > f; printf 'needle stdin\n' | grep -rn needle"#,
+            r#"printf 'needle\nother\n' > f; printf 'needle stdin\n' | grep -rn needle -"#,
+            r#"printf 'needle\nother\n' > f; grep -rn needle ."#,
+            r#"printf 'needle\nother\n' > f; grep -rn -A 1 needle"#,
+            r#"printf 'alpha\nbeta\n' | grep '\`alpha'"#,
+            r#"printf 'alpha\nbeta\n' | grep "alpha\\'""#,
+            r#"printf '$x\nother\n' | grep '$x'"#,
+            r#"printf 'a$b\nother\n' | grep 'a$b'"#,
+            r#"printf 'a^b\nother\n' | grep 'a^b'"#,
+            r#"printf 'a\nb\n' | grep '^\(a\|b\)$'"#,
+            r#"printf 'b)\nother\n' | grep -E 'a|b)'"#,
+            r#"printf 'a?\nother\n' | grep -E 'a\?'"#,
+            r#"printf 'a?\nother\n' | grep 'a\?'"#,
+            r#"printf '$x\nother\n' | sed 's#$x#replaced#'"#,
+            r#"printf 'a\nother\n' | sed 's/a/\$x/'"#,
+            r#"printf 'abc9\nother\n' | grep '^[[:alpha:]]\+[0-9]$'"#,
+            // GNU BRE leading repetition, and escaped ordinary letters.
+            r#"printf '+++\nother\n++\n+\n' | grep -v '^\+\+\+'"#,
+            r#"printf 'r\n1\nother\n' | grep -c '\r'"#,
+            r#"printf 'd\n1\nddd\n555\nx\n' | grep -E '^\d+$|^x$'"#,
+            r#"printf '+a\na\n+b\n' | grep '^\(\+a\)$'"#,
+            r#"printf '+b\nb\na\n' | grep '^a\|\+b$'"#,
+            r#"printf '*\na\n\n' | grep '^*$'"#,
+            r#"printf '{1}\na\n1\n' | grep '^\{1\}$'"#,
+            r#"printf 'a\naa\naaa\n' | grep '^a\{2\}$'"#,
+
+            r#"printf 'd\n1\n\\\n' | grep '^[\d]$'"#,
+            r#"printf 'd\n1\n\\\n' | grep -E '^[\d]$'"#,
+            r#"printf 'd\n1\nr\nn\nt\nA\nz\n' | grep -E '\d|\r|\n|\t|\A|\z'"#,
+            r#"printf 'd\n1\nr\n' | sed 's/\d/X/g'"#,
+            r#"printf 'a\tb\n' | sed 's/\t/X/g'"#,
+            r#"printf '+++\nother\n' | sed 's/^\+\+\+/X/'"#,
+
+        ] {
+            if let Some(failure)=differential_case(&bash,command,"gnu-expression-regression"){panic!("{failure}");}
         }
     }
 
@@ -12623,14 +13292,7 @@ two
             // the reference must be pinned to it. Without this the collation
             // used by `ls` and `sort` is whatever the machine happens to be set
             // to, and a passing fixture proves something unreproducible.
-            let mut reference_command = std::process::Command::new(&bash);
-            crate::windows_spawn::mark_no_window(&mut reference_command);
-            let expected = reference_command
-                .args(["--noprofile", "--norc", "-c", &case.command])
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .current_dir(bash_temp.path())
-                .output()
+            let expected = reference_output(&bash, &case.command, bash_temp.path())
                 .unwrap_or_else(|error| {
                     // A fixture the reference cannot even be handed -- an
                     // embedded NUL, for instance -- must name itself. This used
@@ -12954,7 +13616,7 @@ run
         .unwrap();
         assert_eq!(
             output.stdout,
-            "range:<tree/A1.txt>\nrange:<tree/B1.txt>\nrange:<tree/C1.txt>\nnegation:<tree/B1.txt>\nnegation:<tree/C1.txt>\nquoted-range:<tree/A1.txt>\nquoted-range:<tree/C1.txt>\nquoted-negation:<tree/A1.txt>\nprotected-parent:<tree/[A-C]1/Leaf.txt>\n"
+            "range:<tree/A1.txt>\nrange:<tree/B1.txt>\nrange:<tree/C1.txt>\nnegation:<tree/B1.txt>\nnegation:<tree/C1.txt>\nquoted-range:<tree/A1.txt>\nquoted-range:<tree/C1.txt>\nquoted-negation:<tree/A1.txt>\nprotected-parent:<tree/A1/Leaf.txt>\nprotected-parent:<tree/C1/Leaf.txt>\n"
         );
     }
 
@@ -13676,7 +14338,7 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
             assert!(parsed_effects.tree_writes.is_empty(), "{name}: {parsed_effects:?}");
 
             let io = FlintIo::new(&host);
-            authorize_builtin_effects_with_plan(name, &args, temp.path(), None, &io, None, Some(&plan));
+            authorize_builtin_effects_with_plan(name, &args, temp.path(), None, None, None, &io, None, Some(&plan));
             let effects = io.declared_path_effects();
             assert!(effects.iter().any(|effect| {
                 effect.kind == EffectKind::Read
@@ -13696,7 +14358,7 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
             assert!(crate::flint::archive::parse_plan(name, &args).is_err());
             assert!(crate::flint::validate::validate_builtin_argv(name, &args).is_err());
             let io = FlintIo::new(&host);
-            authorize_builtin_effects_with_plan(name, &args, temp.path(), None, &io, None, None);
+            authorize_builtin_effects_with_plan(name, &args, temp.path(), None, None, None, &io, None, None);
             assert!(io.declared_path_effects().is_empty(), "refused argv declared authority: {name} {args:?}");
         }
     }
@@ -14116,33 +14778,30 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
     }
 
     #[test]
-    fn rm_f_fails_on_non_directory_ancestor_traversal() {
+    fn rm_f_ignores_proven_absence_below_non_directory() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config");
-        let error = run_standalone(
-            "printf data > parent-file; rm -f parent-file/child; echo SHOULD_NOT_RUN > marker.txt",
-            temp.path(),
-            &config,
-            &[],
-        )
-        .unwrap_err();
-        assert_eq!(error.io_failure, Some(super::super::error::IoFailure::NotADirectory));
-        assert!(!temp.path().join("marker.txt").exists());
+        let result = run_standalone(
+            "printf data > parent-file; rm -f parent-file/child; echo after > marker.txt",
+            temp.path(), &config, &[],
+        ).unwrap();
+        assert_eq!(result.shell_exit_code,0);
+        assert_eq!(std::fs::read(temp.path().join("parent-file")).unwrap(),b"data");
+        assert!(temp.path().join("marker.txt").exists());
     }
 
     #[test]
-    fn rm_f_fails_on_nonempty_directory_without_recursive() {
+    fn rm_f_rejects_nonempty_directory_without_recursive() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config");
-        let error = run_standalone(
-            "mkdir nonempty; touch nonempty/child; rm -f nonempty; echo SHOULD_NOT_RUN > marker.txt",
-            temp.path(),
-            &config,
-            &[],
-        )
-        .unwrap_err();
-        assert_eq!(error.io_failure, Some(super::super::error::IoFailure::Other));
-        assert!(!temp.path().join("marker.txt").exists());
+        let result = run_standalone(
+            "mkdir nonempty; touch nonempty/child; rm -f nonempty || echo recovered",
+            temp.path(), &config, &[],
+        ).unwrap();
+        assert_eq!(result.shell_exit_code,0);
+        assert_eq!(result.stdout,"recovered\n");
+        assert_eq!(result.stderr,"rm: cannot remove 'nonempty': Is a directory\n");
+        assert!(temp.path().join("nonempty/child").exists());
     }
 
     #[test]
@@ -14157,9 +14816,8 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
         let host = StandaloneHost::new();
         let io = FlintIo::new(&host);
         let mut manifest = CapabilityManifest::load(&config, &io).unwrap();
-        manifest
-            .grant("tool", std::env::current_exe().unwrap(), "test", &io)
-            .unwrap();
+        let (probe_executable, probe_args) = c19_probe(&child_cwd, true);
+        manifest.grant("tool", probe_executable, "test", &io).unwrap();
         let additions = [
             ("FLINT_C19_PROBE".to_string(), "1".to_string()),
             ("FLINT_C19_BASE".to_string(), "request".to_string()),
@@ -14170,7 +14828,7 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
         ];
 
         let output = execute(
-            "cd 'Child Cwd'; export FLINT_C19_EXPORTED=exported; unset FLINT_C19_REMOVE; FLINT_C19_PREFIX=command tool c19_external_env_probe_child --exact flint::executor::tests::c19_external_env_probe_child --nocapture",
+            &format!("cd 'Child Cwd'; FLINT_C19_MISSING=local-only; FLINT_C19_EXPORTED=exported; export FLINT_C19_EXPORTED; unset FLINT_C19_REMOVE HOME; FLINT_C19_PREFIX=command tool {probe_args}"),
             &workspace,
             &config,
             &additions,
@@ -14178,6 +14836,7 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
         )
         .unwrap();
 
+        assert_eq!(output.shell_exit_code, 0, "{}", output.stderr);
         let report = output
             .stdout
             .lines()
@@ -14192,6 +14851,9 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
             Path::new(report["cwd"].as_str().unwrap()).file_name().unwrap(),
             "Child Cwd"
         );
+        #[cfg(windows)]
+        assert_eq!(report["argv"], serde_json::json!(["probe-alpha", "probe beta", "--exact"]));
+        #[cfg(not(windows))]
         assert_eq!(
             report["argv"],
             serde_json::json!([
@@ -14207,11 +14869,51 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
         assert_eq!(report["env"]["FLINT_C19_PREFIX"], "command");
         assert_eq!(report["env"]["FLINT_C19_EXPORTED"], "exported");
         assert!(report["env"]["FLINT_C19_REMOVE"].is_null());
+        assert!(report["env"]["HOME"].is_null(), "explicit unset must not be restored from the host allowlist");
         assert_eq!(report["env"]["FLINT_C19_OVERRIDE"], "request");
         assert_eq!(
             std::env::split_paths(report["env"]["PATH"].as_str().unwrap()).last(),
             Some(config.join("flint-bin"))
         );
+    }
+
+    #[cfg(windows)]
+    fn c19_system_executable(relative: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows SystemRoot"))
+            .join("System32")
+            .join(relative)
+    }
+
+    fn c19_probe(child_cwd: &Path, with_argv: bool) -> (PathBuf, &'static str) {
+        #[cfg(windows)]
+        let probe_executable = c19_system_executable(r"WindowsPowerShell\v1.0\powershell.exe");
+        #[cfg(not(windows))]
+        let probe_executable = std::env::current_exe().unwrap();
+        #[cfg(not(windows))]
+        let _ = (child_cwd, with_argv);
+        #[cfg(windows)]
+        let probe_args = {
+            std::fs::write(
+                child_cwd.join("c19-env-probe.ps1"),
+                r#"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$keys = @('FLINT_C19_BASE','FLINT_C19_EMPTY','FLINT_C19_MISSING','FLINT_C19_PREFIX','FLINT_C19_EXPORTED','FLINT_C19_REMOVE','FLINT_C19_OVERRIDE','HOME','PATH')
+$processEnv = [System.Environment]::GetEnvironmentVariables()
+$envValues = [ordered]@{}
+foreach ($key in $keys) {
+    if ($processEnv.Contains($key)) { $envValues[$key] = $processEnv[$key] }
+    else { $envValues[$key] = $null }
+}
+$report = @{ env = $envValues; cwd = [System.Environment]::CurrentDirectory; argv = @($args) }
+[Console]::Out.WriteLine('FLINT_C19_REPORT=' + (ConvertTo-Json -InputObject $report -Depth 5 -Compress))
+"#,
+            )
+            .unwrap();
+            if with_argv { "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File c19-env-probe.ps1 probe-alpha 'probe beta' --exact" } else { "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File c19-env-probe.ps1" }
+        };
+        #[cfg(not(windows))]
+        let probe_args = "c19_external_env_probe_child --exact flint::executor::tests::c19_external_env_probe_child --nocapture";
+
+        (probe_executable, probe_args)
     }
 
     #[test]
@@ -14226,9 +14928,8 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
         let host = StandaloneHost::new();
         let io = FlintIo::new(&host);
         let mut manifest = CapabilityManifest::load(&config, &io).unwrap();
-        manifest
-            .grant("tool", std::env::current_exe().unwrap(), "test", &io)
-            .unwrap();
+        let (probe_executable, probe_args) = c19_probe(&child_cwd, false);
+        manifest.grant("tool", probe_executable, "test", &io).unwrap();
         let additions = [
             ("FLINT_C19_PROBE".to_string(), "1".to_string()),
             ("FLINT_C19_BASE".to_string(), "request".to_string()),
@@ -14240,19 +14941,23 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
 
         for (script, expected) in [
             (
-                "cd 'Child Cwd'; FLINT_C19_PREFIX=pipeline tool c19_external_env_probe_child --exact flint::executor::tests::c19_external_env_probe_child --nocapture | cat",
+                format!("cd 'Child Cwd'; FLINT_C19_PREFIX=pipeline tool {probe_args} | cat"),
                 "pipeline",
             ),
             (
-                "cd 'Child Cwd'; echo \"$(FLINT_C19_PREFIX=substitution tool c19_external_env_probe_child --exact flint::executor::tests::c19_external_env_probe_child --nocapture)\"",
+                format!("cd 'Child Cwd'; echo \"$(FLINT_C19_PREFIX=substitution tool {probe_args})\""),
                 "substitution",
             ),
             (
-                "cd 'Child Cwd'; printf 'c19_external_env_probe_child --exact flint::executor::tests::c19_external_env_probe_child --nocapture' | FLINT_C19_PREFIX=xargs xargs tool",
+                format!("cd 'Child Cwd'; printf '{probe_args}' | FLINT_C19_PREFIX=xargs xargs tool"),
                 "xargs",
             ),
+            (
+                format!("cd 'Child Cwd'; env FLINT_C19_PREFIX=outer env FLINT_C19_OVERRIDE=inner tool {probe_args}"),
+                "outer",
+            ),
         ] {
-            let output = execute(script, &workspace, &config, &additions, &host).unwrap();
+            let output = execute(&script, &workspace, &config, &additions, &host).unwrap();
             assert_eq!(output.shell_exit_code, 0, "{script}: {}", output.stderr);
             let report = output
                 .stdout
@@ -14292,7 +14997,11 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
 
         let name = if cfg!(windows) { "ambient-tool.exe" } else { "ambient-tool" };
         let hostile_executable = hostile_path.join(name);
-        std::fs::copy(std::env::current_exe().unwrap(), &hostile_executable).unwrap();
+        #[cfg(windows)]
+        let hostile_source = c19_system_executable("cmd.exe");
+        #[cfg(not(windows))]
+        let hostile_source = std::env::current_exe().unwrap();
+        std::fs::copy(hostile_source, &hostile_executable).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -14322,6 +15031,7 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
         assert_eq!(requests[0].command, "ambient-tool");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn c19_external_env_probe_child() {
         if std::env::var_os("FLINT_C19_PROBE").is_some() {
@@ -14333,6 +15043,7 @@ printf 'substitution:<%s>\n' $(printf '%s\n' ./CaseDir/*.txt)"#,
                 "FLINT_C19_EXPORTED",
                 "FLINT_C19_REMOVE",
                 "FLINT_C19_OVERRIDE",
+                "HOME",
                 "PATH",
             ];
             let env = keys

@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 import {
   blankProgramChoices,
@@ -86,34 +85,4 @@ describe("Approved Program List first run", () => {
     expect(choices.python.executable).toBeNull();
   });
 
-  test("the two-step first run uses branded assets, keeps names in settings, and confirms before completion", () => {
-    const source = readFileSync(new URL("./FirstRunFlow.tsx", import.meta.url), "utf8");
-
-    expect(source).not.toMatch(/nomic/i);
-    expect(source).not.toContain("searchExplorer");
-    expect(source).not.toContain("Embedding Model");
-    expect(source).toContain("Approved Program List");
-    expect(source).toContain('src="/code-dweller-cave-icon.png"');
-    expect(source).toContain('src="/code-dweller-wordmark.png"');
-    expect(source).toContain('className="first-run-cave-scene"');
-    expect(source).not.toContain("Welcome to Code Dweller</h1>");
-    expect(source).not.toContain("Step 1 of 2");
-    expect(source).not.toContain("Step 2 of 2");
-    expect(source).toContain("Continue to Program Access");
-    expect(source).toContain("Find programs automatically");
-    expect(source).toContain("Choose programs manually");
-    expect(source).toContain("Use these programs");
-    expect(source).toContain("data-first-run-program-browse");
-    expect(source).toContain("data-first-run-program-candidate");
-    expect(source).toContain("data-first-run-program-scan-status");
-    expect(source).not.toContain("data-first-run-agent-name-input");
-    expect(source).not.toContain("data-first-run-user-name-input");
-    expect(source).toContain("removed, moved, or changed");
-    expect(source).toContain('invoke<string | string[] | null>("plugin:dialog|open"');
-
-    const initializeAt = source.indexOf("await flintCapabilityInitialize(skip ? [] : buildProgramApprovals(choices))");
-    const completeAt = source.indexOf("await completeFirstRun()");
-    expect(initializeAt).toBeGreaterThan(-1);
-    expect(completeAt).toBeGreaterThan(initializeAt);
-  });
 });

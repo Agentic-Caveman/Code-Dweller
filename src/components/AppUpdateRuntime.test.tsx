@@ -6,16 +6,17 @@ const mocks = vi.hoisted(() => ({
   check: vi.fn(),
   getVersion: vi.fn(async () => "0.1.0"),
   relaunch: vi.fn(async () => undefined),
+  invoke: vi.fn(),
   checkRuntime: vi.fn(),
   openRuntime: vi.fn(),
 }));
 vi.mock("../ipc/deps", () => ({ checkDependencyUpdate: mocks.checkRuntime }));
-vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true }));
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: mocks.getVersion }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: mocks.check }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: mocks.relaunch }));
 
-import { AppUpdateRuntime, APP_UPDATE_CHECK_INTERVAL_MS } from "./AppUpdateRuntime";
+import { AppUpdateRuntime, AppUpdateSettingsCard, APP_UPDATE_CHECK_INTERVAL_MS } from "./AppUpdateRuntime";
 import { useAppUpdateStore } from "../stores/appUpdateStore";
 
 let renderer: TestRenderer.ReactTestRenderer | undefined;
@@ -38,9 +39,10 @@ beforeEach(() => {
   mocks.check.mockReset().mockResolvedValue(null);
   mocks.checkRuntime.mockReset().mockResolvedValue({ status: "not-installed" });
   mocks.openRuntime.mockClear();
-  mocks.getVersion.mockClear();
+  mocks.getVersion.mockReset().mockResolvedValue("0.1.0");
+  mocks.invoke.mockReset().mockResolvedValue("packaged");
   useAppUpdateStore.setState({
-    phase: "idle", currentVersion: null, availableVersion: null,
+    phase: "idle", updateMode: null, currentVersion: null, availableVersion: null,
     notes: null, error: null, downloaded: 0, total: null,
     dismissedVersion: null, lastCheckAt: null,
   });
@@ -56,9 +58,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function mount() {
+async function mount(includeSettings = false) {
   await act(async () => {
-    renderer = TestRenderer.create(<StrictMode><AppUpdateRuntime onOpenRuntime={mocks.openRuntime} /></StrictMode>);
+    renderer = TestRenderer.create(<StrictMode><AppUpdateRuntime onOpenRuntime={mocks.openRuntime} />{includeSettings && <AppUpdateSettingsCard />}</StrictMode>);
   });
 }
 
@@ -69,6 +71,26 @@ async function wake(event: "focus" | "visibilitychange") {
 }
 
 describe("automatic app update checks", () => {
+  it("shows manual source release notices in both surfaces and still checks the separate runtime", async () => {
+    mocks.invoke.mockResolvedValue("source");
+    const update = { version: "0.2.0", body: "Fixes", close: vi.fn(), downloadAndInstall: vi.fn() };
+    mocks.check.mockResolvedValue(update);
+    mocks.checkRuntime.mockResolvedValue({ status: "update-available", installedVersion: "old", availableVersion: "new", resolvedLane: "cuda" });
+    await mount(true);
+    expect(renderer?.root.findAllByProps({ "data-app-update-manual": true })).toHaveLength(1);
+    expect(renderer?.root.findAllByProps({ "data-app-update-settings-manual": true })).toHaveLength(1);
+    expect(renderer?.root.findAllByProps({ "data-app-update-install": true })).toHaveLength(0);
+    expect(renderer?.root.findAllByProps({ "data-app-update-settings-install": true })).toHaveLength(0);
+    expect(mocks.checkRuntime).toHaveBeenCalledWith("llama-runtime");
+    expect(renderer?.root.findAllByProps({ "data-runtime-update-recommendation": true })).toHaveLength(1);
+    mocks.getVersion.mockResolvedValue("0.2.0");
+    mocks.check.mockResolvedValue(null);
+    await act(async () => { await useAppUpdateStore.getState().checkForUpdates(); });
+    expect(renderer?.root.findAllByProps({ "data-app-update-notice": true })).toHaveLength(0);
+    expect(renderer?.root.findAllByProps({ "data-app-update-settings-manual": true })).toHaveLength(0);
+    expect(update.downloadAndInstall).not.toHaveBeenCalled();
+  });
+
   it("retries an offline startup check when the interval expires without spamming retries", async () => {
     mocks.check.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(null);
     await mount();

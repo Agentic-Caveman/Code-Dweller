@@ -7,21 +7,69 @@ on:
 permissions:
   contents: read
 jobs:
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: plan
+        name: Check whether Windows verification is needed
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          # Run Windows verification for changes to the skip logic itself.
+          git diff --quiet --no-ext-diff --no-renames "$PR_BASE_SHA" HEAD -- \
+            .github/workflows/public-verification.yml .github/scripts/public-verification-changes.sh || exit 0
+          git show "$PR_BASE_SHA:.github/scripts/public-verification-changes.sh" | bash
   verify:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip != 'true') }}
     runs-on: windows-2025
     timeout-minutes: 90
     env:
+      BUN_VERSION: '1.4.0'
       CODE_DWELLER_INTERNAL_FLINT_ORACLE: '0'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.0'
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Cache Bun downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bun-install-cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock', 'patches/**') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-${{ env.BUN_VERSION }}-
       - name: Install native Rust toolchain
         run: rustup toolchain install 1.98.0-x86_64-pc-windows-msvc --profile minimal
       - name: Select native Rust toolchain
         run: rustup default 1.98.0-x86_64-pc-windows-msvc
-      - name: Run public verification
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run public verification for PR ${{ github.event.pull_request.number || 'none' }} at ${{ github.sha }}
+        env:
+          BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-install-cache
         run: bun run verify:public

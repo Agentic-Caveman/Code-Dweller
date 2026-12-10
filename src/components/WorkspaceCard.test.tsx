@@ -161,6 +161,8 @@ function backgroundJob(status: string, overrides: Record<string, unknown> = {}) 
     requestId: `${status}-request`,
     status,
     command: status === "completed" ? "bun run build" : "bun run test",
+    activityTitle: status === "completed" ? "Building application" : "Running tests",
+    agentIntent: "Verify the current workspace",
     workspace: "E:/work/project",
     startedAt: "2026-10-02T15:00:00.000Z",
     finishedAt: status === "completed" ? "2026-10-02T15:00:12.000Z" : null,
@@ -272,17 +274,41 @@ describe("WorkspaceCard", () => {
     expect(renderer.root.findByProps({ "data-background-job-select": "running-handle" })).toBeTruthy();
     expect(text(renderer)).toContain("running");
     expect(text(renderer)).toContain("1m 5s");
-    expect(text(renderer)).not.toContain("bun run build");
+    expect(text(renderer)).not.toContain("Building application");
     expect(renderer.root.findByProps({ "data-background-history-toggle": "true" }).props["aria-expanded"]).toBe(false);
 
     click(renderer, { "data-background-history-toggle": "true" });
-    expect(text(renderer)).toContain("bun run build");
+    expect(text(renderer)).toContain("Building application");
     expect(text(renderer)).toContain("12s");
     expect(renderer.root.findByProps({ "data-background-job-select": "completed-handle" })).toBeTruthy();
     await clickAsync(renderer, { "data-background-job-select": "completed-handle" });
     expect(renderer.root.findByProps({ "data-background-output-toggle": "completed-handle" }).props["aria-expanded"]).toBe(false);
     expect(backgroundJobs.detail).not.toHaveBeenCalled();
     expect(backgroundJobs.read).not.toHaveBeenCalled();
+  });
+
+  test("keeps a long retained command out of labels and exposes every character on demand", async () => {
+    const sessionId = "workspace-card-command";
+    const store = createChatHistoryStore();
+    store.setState({ sessionId, workspaceRoot: "E:/work/project" });
+    const command = `python -u -c '${"x".repeat(8192)}'\n# final line`;
+    const copy = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText: copy } });
+    backgroundJobs.list.mockResolvedValue({
+      jobs: [backgroundJob("running", { sessionId, command, activityTitle: "Disk scan", agentIntent: "Find large directories" })],
+      hasHistory: false, hasEverBackgrounded: true,
+    });
+    const renderer = await mount(cardProps(model(), { backgroundTasksOpen: true }), store);
+    expect(text(renderer)).toContain("Disk scan");
+    expect(text(renderer)).toContain("Find large directories");
+    expect(renderer.root.findAllByProps({ title: command })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ "data-background-command-text": "running-handle" })).toHaveLength(0);
+    await clickAsync(renderer, { "data-background-command-toggle": "running-handle" });
+    expect(renderer.root.findByProps({ "data-background-command-text": "running-handle" }).props.children).toBe(command);
+    await clickAsync(renderer, { "data-background-command-copy": "running-handle" });
+    expect(copy).toHaveBeenCalledExactlyOnceWith(command);
+    await clickAsync(renderer, { "data-background-command-toggle": "running-handle" });
+    expect(renderer.root.findAllByProps({ "data-background-command-text": "running-handle" })).toHaveLength(0);
   });
 
   test("loads full retained output only when requested and pages it by stream cursors", async () => {
@@ -436,8 +462,8 @@ describe("WorkspaceCard", () => {
   test("ignores a late cancel result after the Workspace session changes", async () => {
     const firstStore = createChatHistoryStore();
     firstStore.setState({ sessionId: "workspace-card-cancel-first", workspaceRoot: "E:/work/first" });
-    const firstJob = backgroundJob("running", { sessionId: "workspace-card-cancel-first", command: "first command" });
-    const secondJob = backgroundJob("running", { sessionId: "workspace-card-cancel-second", command: "second command" });
+    const firstJob = backgroundJob("running", { sessionId: "workspace-card-cancel-first", command: "first command", activityTitle: "First task" });
+    const secondJob = backgroundJob("running", { sessionId: "workspace-card-cancel-second", command: "second command", activityTitle: "Second task" });
     backgroundJobs.list
       .mockResolvedValueOnce({ jobs: [firstJob], hasHistory: false, hasEverBackgrounded: true })
       .mockResolvedValueOnce({ jobs: [secondJob], hasHistory: false, hasEverBackgrounded: true });
@@ -465,8 +491,8 @@ describe("WorkspaceCard", () => {
       await pendingCancel;
     });
 
-    expect(text(renderer)).toContain("second command");
-    expect(text(renderer)).not.toContain("first command");
+    expect(text(renderer)).toContain("Second task");
+    expect(text(renderer)).not.toContain("First task");
     expect(text(renderer)).not.toContain("Cancellation requested");
   });
 

@@ -66,7 +66,9 @@ fn reusable_display_path(raw: &str) -> String {
 
 fn join_display_path(parent: &str, entry: &str) -> String {
     let parent = reusable_display_path(parent);
-    if parent.ends_with(['/', '\\']) {
+    if parent.is_empty() {
+        entry.to_string()
+    } else if parent.ends_with(['/', '\\']) {
         format!("{parent}{entry}")
     } else {
         format!("{parent}/{entry}")
@@ -127,6 +129,7 @@ impl ContextSpec {
 pub(crate) struct ContextLine {
     pub(crate) line: usize,
     pub(crate) text: String,
+    pub(crate) raw: Option<Vec<u8>>,
     /// Matching lines and context lines carry different separators in the
     /// reference's prefixed output (`3:match` vs `4-context`), so the
     /// distinction has to survive to the formatter.
@@ -138,6 +141,7 @@ pub(crate) struct SearchHit {
     pub(crate) display: String,
     pub(crate) line: usize,
     pub(crate) text: String,
+    pub(crate) raw: Option<Vec<u8>>,
     /// Populated only when the caller asks for context lines.
     pub(crate) before: Vec<String>,
     pub(crate) after: Vec<String>,
@@ -249,6 +253,8 @@ pub(crate) enum FileOutcome {
         /// Every line the caller's context request selects, in file order,
         /// each appearing once. Empty unless a context was asked for.
         context: Vec<ContextLine>,
+        /// A selected record after the default binary-mode transition.
+        binary_match: bool,
     },
     /// The data contains a NUL byte.
     ///
@@ -267,37 +273,13 @@ pub(crate) enum FileOutcome {
 /// rather than a default: the native search tool wants the cheap skip, `grep`
 /// without `-a` must answer whether the binary MATCHES, and `grep -a` must not
 /// look for NUL bytes at all.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BinaryPolicy {
-    /// Probe the head of the file and stop there. Cheapest, and the pattern
-    /// never runs, so `Binary { count: 0 }` means "not scanned", not "no match".
+pub(super) enum BinaryPolicy<'a> {
+    /// Native search's inexpensive head probe, independent of grep.
     Skip,
-    /// Detect, then keep scanning so the count is real.
-    ///
-    /// The reference prints `Binary file NAME matches` only when a line
-    /// actually matched, and answers `-c` with the true count, so it scans the
-    /// file too. `exact_count` says whether the whole file must be read: with
-    /// `-c` it must, otherwise the scan stops at the first match, which bounds
-    /// the usual case to the distance to that match.
-    ///
-    /// DISCLOSED DIVERGENCE. This mode's rule is "the file contains a NUL".
-    /// The reference's is "a NUL appeared in the data it had buffered when it
-    /// decided", and bisecting that boundary on the reference build puts it
-    /// between 20KB and 80KB -- its initial read buffer:
-    ///
-    ///   NUL offset       3KB     20KB    80KB    140KB
-    ///   reference        binary  binary  prints  prints
-    ///   this rule        binary  binary  binary  binary
-    ///   the 1024 probe   prints  prints  prints  prints
-    ///
-    /// The head probe diverged on ordinary small files; this diverges only
-    /// above the buffer, on a file whose ONLY NUL sits past it. Neither rule
-    /// reproduces the reference exactly -- a fixed window diverges on the
-    /// mirror case, where the NUL is past the buffer and the match after it --
-    /// and matching it means replicating one build's buffer sizing. `-a`
-    /// bypasses the whole question, which is where the observed demand is.
-    Report { exact_count: bool },
-    /// `-a` / `--text`. No detection at all: every line is a line.
+    /// Default grep detects NULs at a read-window boundary. Already selected
+    /// text remains visible; only subsequent selected records are binary.
+    Report { exact_count: bool, input_size: Option<u64>, stdin: bool, sizing: &'a mut GrepReadSizing },
+    /// -a / --text: do not classify NUL-bearing input as binary.
     AsText,
 }
 
@@ -329,6 +311,143 @@ fn read_bounded_search_line<R: std::io::BufRead>(
     Ok(read)
 }
 
+/// Read-window sizing for the grep invocation, retained across operands.
+/// Native GNU grep grows the input buffer when unfinished records or leading
+/// context must survive a refill, and reuses that allocation for later files.
+/// The physical record limit is independent of this sizing policy.
+pub(super) struct GrepReadSizing {
+    page: usize,
+    capacity: usize,
+    alignment: usize,
+}
+
+impl GrepReadSizing {
+    pub(super) fn new() -> Self {
+        // The pinned Windows GNU grep 3.0 runs under MSYS with a 64 KiB page.
+        #[cfg(windows)]
+        let page = 64 * 1024;
+        #[cfg(unix)]
+        let page = {
+            let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if size > 0 { size as usize } else { 4096 }
+        };
+        #[cfg(not(any(windows, unix)))]
+        let page = 4096;
+        Self { page, capacity: 32768usize.div_ceil(page) * page, alignment: page }
+    }
+
+    fn read_size(&mut self, save: usize, remaining: Option<u64>, stdin: bool) -> usize {
+        let needed = save.saturating_add(self.page);
+        if self.capacity < needed && self.capacity < MAX_SEARCH_LINE_BYTES {
+            let mut capacity = self.capacity;
+            while capacity < needed && capacity < MAX_SEARCH_LINE_BYTES {
+                capacity = capacity.saturating_mul(2).min(MAX_SEARCH_LINE_BYTES);
+            }
+            if let Some(remaining) = remaining {
+                let useful = save.saturating_add(usize::try_from(remaining).unwrap_or(usize::MAX));
+                if useful >= needed && useful < capacity { capacity = useful; }
+            }
+            self.capacity = capacity;
+            // The first full 128 KiB growth in the measured MSYS grep 3.0
+            // profile has this available alignment slack. It is a logical
+            // read-window profile, not an assumption about Rust heap addresses.
+            // Other growth sizes use page-aligned logical windows.
+            self.alignment = if cfg!(windows) && capacity == 2 * self.page {
+                if stdin { 44928 } else { 44912 }
+            } else { self.page };
+        }
+        let available = (self.capacity + self.page - self.alignment) / self.page;
+        let saved_pages = save.saturating_add(self.page - self.alignment) / self.page;
+        available.saturating_sub(saved_pages).max(1) * self.page
+    }
+}
+
+struct GrepWindow<'a> {
+    sizing: &'a mut GrepReadSizing,
+    input_size: Option<u64>,
+    stdin: bool,
+    offset: u64,
+    physical_tail: usize,
+    eof: bool,
+}
+
+impl GrepWindow<'_> {
+    fn line_limit() -> FileOutcome {
+        FileOutcome::Interrupted(FlintError::runtime(
+            super::error::FlintErrorCode::ExecutionFailed,
+            "search input has a line exceeding 16 MiB; extract the archive or search smaller source files",
+        ))
+    }
+
+    // NUL separators must never bypass the pre-existing physical LF record
+    // ceiling. Track bytes from the actual authorized stream, not transformed
+    // logical records, including records split across refill boundaries.
+    fn observe(&mut self, bytes: &[u8]) -> Result<(), FileOutcome> {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            self.physical_tail = self.physical_tail.saturating_add(part.len());
+            if self.physical_tail > MAX_SEARCH_LINE_BYTES { return Err(Self::line_limit()); }
+            if part.last() == Some(&b'\n') { self.physical_tail = 0; }
+        }
+        Ok(())
+    }
+
+    fn fill(
+        &mut self, reader: &mut impl std::io::Read, buffer: &mut Vec<u8>,
+        leading: usize, io: &FlintIo<'_>, interruptible: bool,
+    ) -> Result<(), FileOutcome> {
+        if self.eof { return Ok(()); }
+        let save = buffer.len().saturating_add(leading);
+        let remaining = self.input_size.map(|size| size.saturating_sub(self.offset));
+        let requested = self.sizing.read_size(save, remaining, self.stdin);
+        // At most the existing physical line bound plus its overflow probe.
+        // Never allocate an unbounded GNU-sized window for long records.
+        let requested = requested.min(MAX_SEARCH_LINE_BYTES + 1 - buffer.len());
+        if requested == 0 { return Err(Self::line_limit()); }
+        let start = buffer.len();
+        buffer.try_reserve_exact(requested).map_err(|error| FileOutcome::Interrupted(
+            FlintError::runtime(super::error::FlintErrorCode::ExecutionFailed,
+                format!("search input buffer allocation failed: {error}"))))?;
+        buffer.resize(start + requested, 0);
+        let mut filled = 0;
+        while filled < requested {
+            if interruptible {
+                io.assert_within_deadline_public().map_err(FileOutcome::Interrupted)?;
+            }
+            let n = match reader.read(&mut buffer[start+filled..start+requested]) {
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(FileOutcome::Unreadable(error.to_string())),
+            };
+            if n == 0 { self.eof = true; break; }
+            self.observe(&buffer[start+filled..start+filled+n])?;
+            filled += n;
+            self.offset = self.offset.saturating_add(n as u64);
+        }
+        buffer.truncate(start + filled);
+        Ok(())
+    }
+
+    // A selected NUL-delimited record may end before its physical LF line.
+    // Validate the remainder before an early binary exit, just as the original
+    // bounded line reader did, without retaining that remainder in memory.
+    fn finish_physical_line(
+        &mut self, reader: &mut impl std::io::BufRead,
+        io: &FlintIo<'_>, interruptible: bool,
+    ) -> Result<(), FileOutcome> {
+        while !self.eof && self.physical_tail != 0 {
+            if interruptible {
+                io.assert_within_deadline_public().map_err(FileOutcome::Interrupted)?;
+            }
+            let bytes = reader.fill_buf().map_err(|error| FileOutcome::Unreadable(error.to_string()))?;
+            if bytes.is_empty() { self.eof = true; break; }
+            let len = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |at| at+1);
+            self.observe(&bytes[..len])?;
+            reader.consume(len);
+        }
+        Ok(())
+    }
+}
+
 /// Walk `absolute` depth-first in sorted order, collecting files. `display` is
 /// the reusable, non-verbatim caller-facing prefix; it is never used for I/O.
 pub(crate) fn collect_targets(
@@ -336,38 +455,51 @@ pub(crate) fn collect_targets(
     absolute: &Path,
     display: &str,
     excluded: &[String],
+    follow_links: bool,
     out: &mut Vec<SearchTarget>,
+    diagnostics: &mut Vec<String>,
 ) -> Result<(), FlintError> {
-    let absolute = filesystem_path(absolute);
-    let display = reusable_display_path(display);
-    let mut entries = io
-        .read_dir(&absolute)?
-        .into_iter()
-        // A link the broker will not follow is not a search target and is not a
-        // subtree to walk: resolving it is the whole of what it offers, and
-        // that is exactly what is refused. Skipping it here keeps the walk off
-        // a `metadata` call that can only be denied.
-        .filter(|entry| entry.followable())
-        .map(|entry| entry.file_name().to_string_lossy().to_string())
-        .collect::<Vec<_>>();
-    entries.sort();
-    for entry in entries {
-        let child = absolute.join(&entry);
-        let child_display = join_display_path(&display, &entry);
-        let metadata = match io.metadata(&child) {
-            Ok(metadata) => metadata,
-            Err(error) if error.read_authority_unavailable => return Err(error),
-            Err(_) => continue,
-        };
-        if metadata.is_dir() {
-            if !excluded.iter().any(|name| *name == entry) {
-                collect_targets(io, &child, &child_display, excluded, out)?;
-            }
-            continue;
+    fn walk(
+        io: &FlintIo<'_>, absolute: &Path, display: &str, excluded: &[String],
+        follow_links: bool, out: &mut Vec<SearchTarget>, diagnostics: &mut Vec<String>,
+        ancestors: &mut Vec<PathBuf>,
+    ) -> Result<(), FlintError> {
+        io.assert_within_deadline_public()?;
+        let absolute = filesystem_path(absolute);
+        let display = reusable_display_path(display);
+        let identity = io.canonicalize(&absolute)?;
+        if ancestors.contains(&identity) {
+            diagnostics.push(format!("grep: {display}: warning: recursive directory loop"));
+            return Ok(());
         }
-        out.push(SearchTarget { path: child, display: child_display });
+        ancestors.push(identity);
+        let mut entries = io.read_dir(&absolute)?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            io.assert_within_deadline_public()?;
+            if !entry.followable() || (entry.is_reparse() && !follow_links) { continue; }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child = absolute.join(&name);
+            let child_display = join_display_path(&display, &name);
+            if entry.is_dir() && excluded.iter().any(|p| super::io::glob_segment_matches_with(p, &name, true)) { continue; }
+            let metadata = match io.metadata(&child) {
+                Ok(metadata) => metadata,
+                Err(error) if error.code == super::error::FlintErrorCode::IoDenied => return Err(error),
+                Err(error) => {
+                    diagnostics.push(super::builtins::grep_operand_diagnostic(&child_display, error)?);
+                    continue;
+                }
+            };
+            if metadata.is_dir() {
+                if !excluded.iter().any(|p| super::io::glob_segment_matches_with(p, &name, true)) {
+                    walk(io, &child, &child_display, excluded, follow_links, out, diagnostics, ancestors)?;
+                }
+            } else { out.push(SearchTarget { path: child, display: child_display }); }
+        }
+        ancestors.pop();
+        Ok(())
     }
-    Ok(())
+    walk(io, absolute, display, excluded, follow_links, out, diagnostics, &mut Vec::new())
 }
 
 /// Native search discovers the next candidate only when the scanner needs it.
@@ -477,13 +609,15 @@ enum CandidateFailure {
     Skip(String),
 }
 
-fn prepare_search_file(io: &FlintIo<'_>, target: &SearchTarget, parent: &SearchParent) -> Result<(File, u64), CandidateFailure> {
+fn prepare_search_file(io: &FlintIo<'_>, target: &SearchTarget, parent: &SearchParent) -> Result<(super::io::CommandReadFile, u64), CandidateFailure> {
     let file = io.open_search_file(&target.path, parent.as_ref().map(|(handle, name)| (handle.as_ref(), name.as_os_str())))
         .map_err(|error| if error.read_authority_unavailable { CandidateFailure::Fatal(error) } else { CandidateFailure::Skip(error.message) })?;
-    match file.metadata() {
-        Ok(meta) if meta.is_file() => Ok((file, meta.len())),
-        Ok(_) => Err(CandidateFailure::Skip("Search target is no longer a regular file".to_string())),
-        Err(error) => Err(CandidateFailure::Skip(error.to_string())),
+    let meta = file.metadata();
+    if meta.is_file() {
+        let len = meta.len();
+        Ok((file, len))
+    } else {
+        Err(CandidateFailure::Skip("Search target is no longer a regular file".to_string()))
     }
 }
 
@@ -492,13 +626,13 @@ fn prepare_search_file(io: &FlintIo<'_>, target: &SearchTarget, parent: &SearchP
 // consumed in traversal order, regardless of worker completion order.
 struct ScanJob {
     target: SearchTarget,
-    file: Arc<File>,
+    file: Arc<super::io::CommandReadFile>,
     reply: std::sync::mpsc::SyncSender<Option<FileOutcome>>,
 }
 
 enum PendingScanInput {
     Ready(SearchInput),
-    Worker { size: u64, parent: SearchParent, file: Arc<File>, reply: std::sync::mpsc::Receiver<Option<FileOutcome>> },
+    Worker { size: u64, parent: SearchParent, file: Arc<super::io::CommandReadFile>, reply: std::sync::mpsc::Receiver<Option<FileOutcome>> },
 }
 
 struct PendingScan {
@@ -597,9 +731,8 @@ impl OrderedScanPool {
                     // reservation when an accelerator fails. A retry must
                     // not accidentally scan a replacement of a different size.
                     None => {
-                        use std::io::{Seek, SeekFrom};
-                        let mut reader = file.as_ref();
-                        if reader.seek(SeekFrom::Start(0)).is_ok() {
+                        let reader = file.as_ref();
+                        if reader.rewind().is_ok() {
                             SearchInput::Scanned(size, match_open_file(walk.io, &pending.target, reader, pattern, false, Some(caps.max_matches.saturating_add(1)), 0, 0, 0, ContextSpec::NONE, BinaryPolicy::Skip))
                         } else {
                             SearchInput::Unopened(parent)
@@ -620,27 +753,7 @@ impl OrderedScanPool {
 /// Match one file, streaming. A bounded caller stops accumulating hit bodies
 /// but still finishes classifying the file. `skip_selected_hits` discards that
 /// many matching bodies while preserving the full match count.
-pub(crate) fn match_file(
-    io: &FlintIo<'_>,
-    target: &SearchTarget,
-    pattern: &regex::Regex,
-    invert: bool,
-    max_hits: Option<usize>,
-    context_lines: usize,
-    start_after_line: usize,
-    skip_selected_hits: usize,
-    spec: ContextSpec,
-    binary: BinaryPolicy,
-) -> FileOutcome {
-    let file = match io.open_read(&target.path) {
-        Ok(file) => file,
-        Err(error) if error.read_authority_unavailable => return FileOutcome::Interrupted(error),
-        Err(error) => return FileOutcome::Unreadable(error.message),
-    };
-    match_open_file(io, target, file, pattern, invert, max_hits, context_lines, start_after_line, skip_selected_hits, spec, binary)
-}
-
-fn match_open_file(
+pub(super) fn match_open_file(
     io: &FlintIo<'_>,
     target: &SearchTarget,
     file: impl std::io::Read,
@@ -651,13 +764,14 @@ fn match_open_file(
     start_after_line: usize,
     skip_selected_hits: usize,
     spec: ContextSpec,
-    binary: BinaryPolicy,
+    binary: BinaryPolicy<'_>,
 ) -> FileOutcome {
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::new(file);
     // Probe the same authorized handle and leave the buffer unconsumed, so
     // classification and matching cannot refer to different file instances.
-    if binary == BinaryPolicy::Skip {
+    let native_skip = matches!(&binary, BinaryPolicy::Skip);
+    if native_skip {
         match reader.fill_buf() {
             Ok(head) if head[..head.len().min(1024)].contains(&0) => return FileOutcome::Binary { count: 0 },
             Ok(_) => {},
@@ -677,151 +791,191 @@ fn match_open_file(
     // `emitted_through` is what makes each line appear once: a line is only
     // ever pushed if it is past the last one already pushed.
     let mut context_out: Vec<ContextLine> = Vec::new();
-    let mut before_window: std::collections::VecDeque<(usize, String)> =
+    let mut before_window: std::collections::VecDeque<(usize, String, Option<Vec<u8>>, usize)> =
         std::collections::VecDeque::new();
     let mut emitted_through = 0usize;
     let mut after_remaining = 0usize;
-    let detect_binary = matches!(binary, BinaryPolicy::Report { .. });
-    let exact_count = matches!(binary, BinaryPolicy::Report { exact_count: true });
+    let (mut grep_window, exact_count) = match binary {
+        BinaryPolicy::Report { exact_count, input_size, stdin, sizing } =>
+            (Some(GrepWindow { sizing, input_size, stdin, offset: 0, physical_tail: 0, eof: false }), exact_count),
+        _ => (None, false),
+    };
     let mut is_binary = false;
+    let mut binary_match = false;
+    let mut consumed = 0usize;
     let interruptible = io.has_active_interrupt_checks();
-    loop {
+    'scan: loop {
         if interruptible {
             if let Err(error) = io.assert_within_deadline_public() {
                 return FileOutcome::Interrupted(error);
             }
         }
-        buffer.clear();
-        match read_bounded_search_line(&mut reader, &mut buffer) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                return FileOutcome::Interrupted(FlintError::runtime(
-                    super::error::FlintErrorCode::ExecutionFailed,
-                    error.to_string(),
-                ));
+        let scan_len = if let Some(window) = grep_window.as_mut() {
+            if consumed > 0 { buffer.drain(..consumed); }
+            let leading = if spec.wanted() && !is_binary {
+                before_window.iter().filter(|(number, _, _, _)| *number > emitted_through)
+                    .fold(0usize, |sum, (_, _, _, bytes)| sum.saturating_add(*bytes))
+            } else { 0 };
+            if let Err(outcome) = window.fill(&mut reader, &mut buffer, leading, io, interruptible) {
+                return outcome;
             }
-            Err(error) => return FileOutcome::Unreadable(error.to_string()),
-        }
+            if buffer.is_empty() { break; }
+            if !is_binary && buffer.contains(&0) {
+                is_binary = true;
+                before_window.clear();
+                awaiting.clear();
+            }
+            // The whole available window determines its classification, but
+            // only complete records are selected until the actual end of input.
+            let end = if window.eof { buffer.len() } else {
+                buffer.iter().rposition(|b| *b == b'\n' || (is_binary && *b == 0))
+                    .map_or(0, |at| at+1)
+            };
+            consumed = end;
+            end
+        } else {
+            buffer.clear();
+            match read_bounded_search_line(&mut reader, &mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    return FileOutcome::Interrupted(FlintError::runtime(
+                        super::error::FlintErrorCode::ExecutionFailed, error.to_string()));
+                }
+                Err(error) => return FileOutcome::Unreadable(error.to_string()),
+            }
+            buffer.len()
+        };
         if interruptible {
             if let Err(error) = io.assert_within_deadline_public() {
                 return FileOutcome::Interrupted(error);
             }
         }
-        while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
-            buffer.pop();
-        }
-        // Tested on the BYTES, before the lossy decode: a NUL is a byte
-        // fact, and once this is a `String` every undecodable byte looks alike.
-        if !is_binary && detect_binary && buffer.contains(&0) {
-            is_binary = true;
-            // Nothing collected so far may be emitted. The reference prints
-            // ONE message for the file, not the lines it had already read when
-            // it still thought the file was text.
-            hits.clear();
-            match_lines.clear();
-            context_out.clear();
-            awaiting.clear();
-        }
-        // Most lines are valid UTF-8 and do not match. Borrow them for the
-        // regex; allocate only for retained evidence, context or lossy text.
-        let line = String::from_utf8_lossy(&buffer);
-        index += 1;
-        // Feed any hit still collecting trailing context.
-        awaiting.retain(|hit_index| {
-            let hit = &mut hits[*hit_index];
-            if hit.after.len() < context_lines {
-                hit.after.push(line.to_string());
+        if scan_len == 0 { continue; }
+        let last_lf = buffer.iter().rposition(|b| *b == b'\n').map_or(0, |at| at+1);
+        let mut record_end = 0usize;
+        // GNU flushes pending trailing context after a binary refill only if
+        // that refill has no selected record. Keep these additions provisional.
+        let context_checkpoint = context_out.len();
+        for mut record in buffer[..scan_len].split_inclusive(|b| *b == b'\n' || (is_binary && *b == 0)) {
+            let record_bytes = record.len();
+            record_end += record_bytes;
+            while matches!(record.last(), Some(b'\n') | Some(b'\r'))
+                || (is_binary && record.last() == Some(&0)) {
+                record = &record[..record.len()-1];
             }
-            hit.after.len() < context_lines
-        });
-        let selected = index > start_after_line && (pattern.is_match(&line) != invert);
-        if interruptible {
-            if let Err(error) = io.assert_within_deadline_public() {
-                return FileOutcome::Interrupted(error);
+            // Most lines are valid UTF-8 and do not match. Borrow them for the
+            // regex; allocate only for retained evidence, context or lossy text.
+            let line = String::from_utf8_lossy(record);
+            let raw = if !native_skip && matches!(line, std::borrow::Cow::Owned(_)) {
+                Some(record.to_vec())
+            } else { None };
+            index += 1;
+            // Feed any hit still collecting trailing context.
+            awaiting.retain(|hit_index| {
+                let hit = &mut hits[*hit_index];
+                if hit.after.len() < context_lines {
+                    hit.after.push(line.to_string());
+                }
+                hit.after.len() < context_lines
+            });
+            let selected = index > start_after_line && (pattern.is_match(&line) != invert);
+            if interruptible {
+                if let Err(error) = io.assert_within_deadline_public() {
+                    return FileOutcome::Interrupted(error);
+                }
             }
-        }
-        if spec.wanted() {
+            if spec.wanted() && !is_binary {
+                if selected {
+                    // Flush the before-window first, skipping anything already
+                    // emitted -- that skip is the overlap rule.
+                    for (number, text, raw, _) in before_window.iter() {
+                        if *number > emitted_through {
+                            context_out.push(ContextLine {
+                                line: *number,
+                                text: text.clone(),
+                                raw: raw.clone(),
+                                is_match: false,
+                            });
+                            emitted_through = *number;
+                        }
+                    }
+                    context_out.push(ContextLine {
+                        line: index,
+                        text: line.to_string(),
+                        raw: raw.clone(),
+                        is_match: true,
+                    });
+                    emitted_through = index;
+                    after_remaining = spec.after;
+                } else if after_remaining > 0 {
+                    context_out.push(ContextLine {
+                        line: index,
+                        text: line.to_string(),
+                        raw: raw.clone(),
+                        is_match: false,
+                    });
+                    emitted_through = index;
+                    after_remaining -= 1;
+                }
+                before_window.push_back((index, line.to_string(), raw.clone(), record_bytes));
+                while before_window.len() > spec.before {
+                    before_window.pop_front();
+                }
+            }
+            if is_binary {
+                if selected {
+                    count += 1;
+                    binary_match = true;
+                    context_out.truncate(context_checkpoint);
+                    after_remaining = 0;
+                    if !exact_count {
+                        if record_end > last_lf {
+                            if let Some(window) = grep_window.as_mut() {
+                                if let Err(outcome) = window.finish_physical_line(&mut reader, io, interruptible) {
+                                    return outcome;
+                                }
+                            }
+                        }
+                        break 'scan;
+                    }
+                } else if spec.wanted() && after_remaining > 0 {
+                    context_out.push(ContextLine { line: index, text: line.to_string(), raw, is_match: false });
+                    after_remaining -= 1;
+                }
+                continue;
+            }
             if selected {
-                // Flush the before-window first, skipping anything already
-                // emitted -- that skip is the overlap rule.
-                for (number, text) in before_window.iter() {
-                    if *number > emitted_through {
-                        context_out.push(ContextLine {
-                            line: *number,
-                            text: text.clone(),
-                            is_match: false,
-                        });
-                        emitted_through = *number;
+                let selected_ordinal = count;
+                count += 1;
+                if match_lines.len() < MAX_REPORTED_MATCH_LINES {
+                    match_lines.push(index);
+                }
+                if selected_ordinal >= skip_selected_hits
+                    && max_hits.is_none_or(|limit| hits.len() < limit)
+                {
+                    hits.push(SearchHit {
+                        display: target.display.clone(),
+                        line: index,
+                        text: line.to_string(),
+                        raw,
+                        before: window.iter().cloned().collect(),
+                        after: Vec::new(),
+                    });
+                    if context_lines > 0 {
+                        awaiting.push(hits.len() - 1);
                     }
                 }
-                context_out.push(ContextLine {
-                    line: index,
-                    text: line.to_string(),
-                    is_match: true,
-                });
-                emitted_through = index;
-                after_remaining = spec.after;
-            } else if after_remaining > 0 {
-                context_out.push(ContextLine {
-                    line: index,
-                    text: line.to_string(),
-                    is_match: false,
-                });
-                emitted_through = index;
-                after_remaining -= 1;
             }
-            before_window.push_back((index, line.to_string()));
-            while before_window.len() > spec.before {
-                before_window.pop_front();
-            }
-        }
-        if selected && is_binary {
-            // A binary file's ANSWER is a count, never a line: the reference
-            // prints one message and `-c` prints a number, so nothing here
-            // needs the text and none of it is kept.
-            count += 1;
-            if !exact_count {
-                // Only `-c` needs the rest of the file. Everything else --
-                // the message, `-l`, the exit status -- is settled by the
-                // first match, so a 110MB executable is read up to it and no
-                // further.
-                break;
-            }
-            continue;
-        }
-        if selected {
-            let selected_ordinal = count;
-            count += 1;
-            if match_lines.len() < MAX_REPORTED_MATCH_LINES {
-                match_lines.push(index);
-            }
-            if selected_ordinal >= skip_selected_hits
-                && max_hits.is_none_or(|limit| hits.len() < limit)
-            {
-                hits.push(SearchHit {
-                    display: target.display.clone(),
-                    line: index,
-                    text: line.to_string(),
-                    before: window.iter().cloned().collect(),
-                    after: Vec::new(),
-                });
-                if context_lines > 0 {
-                    awaiting.push(hits.len() - 1);
+            if context_lines > 0 {
+                window.push_back(line.into_owned());
+                while window.len() > context_lines {
+                    window.pop_front();
                 }
             }
         }
-        if context_lines > 0 {
-            window.push_back(line.into_owned());
-            while window.len() > context_lines {
-                window.pop_front();
-            }
-        }
     }
-    if is_binary {
-        return FileOutcome::Binary { count };
-    }
-    FileOutcome::Text { hits, count, match_lines, context: context_out }
+    FileOutcome::Text { hits, count, match_lines, context: context_out, binary_match }
 }
 
 /// What the caller wants back. Most searches that hit the cap did not want
@@ -1035,7 +1189,7 @@ fn search_tree_with_parallelism(
             },
         };
         match outcome {
-            FileOutcome::Text { hits, count, match_lines, context: _ } => {
+            FileOutcome::Text { hits, count, match_lines, context: _, binary_match: _ } => {
                 // Paths mode returns one hit per file, so without this the only
                 // position a caller learns is where the scan happened to stop
                 // first. These cost nothing — the loop tested every line anyway.
@@ -1369,7 +1523,7 @@ pub(crate) fn read_line_range_from_reader<R: std::io::BufRead>(
 pub(crate) fn open_read(host: &dyn super::host::FlintHost, path: &Path) -> Result<std::fs::File, FlintError> {
     let io = FlintIo::with_execution_budget(host, None, None);
     io.authorize_path(super::io::EffectKind::Read, path);
-    io.open_read(path)
+    io.open_physical_read(path)
 }
 
 pub(crate) fn open_read_tree(host: &dyn super::host::FlintHost, path: &Path) -> Result<super::io::FlintBoundReadTree, FlintError> {

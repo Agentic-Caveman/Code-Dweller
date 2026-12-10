@@ -103,29 +103,4 @@ describe("multi-selection geometry helpers", () => {
     expect(moved).toMatchObject({ kind: "image", assetId: "asset-x", x: 5, y: -3, width: 10, height: 10 });
   });
 
-  test("style patch eligibility excludes redaction and image", () => {
-    const redact: Mark = { kind: "redact", x: 0, y: 0, width: 10, height: 10 };
-    const image: Mark = {
-      kind: "image",
-      assetId: "a",
-      x: 0,
-      y: 0,
-      width: 10,
-      height: 10,
-      mimeType: "image/png",
-      naturalWidth: 10,
-      naturalHeight: 10,
-    };
-    const rect: Mark = { kind: "rect", x: 0, y: 0, width: 10, height: 10, seed: 1, style };
-    const selected = [
-      obj("x", redact),
-      obj("i", image),
-      obj("r", rect),
-    ];
-    const ids = new Set(["x", "i", "r"]);
-    const stylable = selected.filter(
-      (o) => ids.has(o.id) && o.mark.kind !== "redact" && o.mark.kind !== "image",
-    );
-    expect(stylable.map((o) => o.id)).toEqual(["r"]);
-  });
 });

@@ -1,16 +1,7 @@
 import { LoaderCircle } from "lucide-react";
 import type { PlacementEvidence } from "../../ipc/placementOptimization";
 
-/** Never mistake a previous load's persisted receipt for the current load. */
-export function currentPlacementEvidence(
-  evidence: PlacementEvidence,
-  modelId: string,
-  previousAttemptId: string | null,
-): PlacementEvidence | null {
-  const attempt = evidence.attempt;
-  return attempt && attempt.modelId === modelId && attempt.id !== previousAttemptId
-    ? evidence : null;
-}
+export { currentPlacementEvidence } from "../../ipc/placementOptimization";
 
 const phaseLabels: Record<string, string> = {
   checking: "Checking configuration…",

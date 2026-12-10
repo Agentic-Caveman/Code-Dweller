@@ -57,8 +57,10 @@ if (!args.includes("--ipc")) {
     CODE_DWELLER_APP_DATA_ROOT: fixture, TEMP: temp, TMP: temp };
   const provision = "sandbox_account::tests::public_verification_provision_isolated_sandbox";
   const cleanup = "sandbox_account::tests::public_verification_cleanup_isolated_sandbox";
+  // Keep Cargo's target set stable so the filtered phases reuse the same test binaries.
+  const nativeTests = ["test", "--locked", "--all-targets"];
   const lifecycle = (test) => {
-    const output = run("cargo", ["test", "--locked", "--lib", "--", "--ignored", "--exact", test, "--nocapture"],
+    const output = run("cargo", [...nativeTests, "--", "--ignored", "--exact", test, "--nocapture"],
       { cwd: tauri, extraEnv, capture: true });
     assert(/test result: ok\. 1 passed; 0 failed;/.test(output), "Sandbox lifecycle operation did not execute");
   };
@@ -73,8 +75,10 @@ if (!args.includes("--ipc")) {
   console.log("Disposable public verification root:", fixture);
   lifecycle(provision);
   try {
-    run("cargo", ["test", "--locked", "--all-targets"], { cwd: tauri, extraEnv });
-    const differential = run("cargo", ["test", "--locked", "--lib", "public_flint_differential_fixtures", "--", "--ignored", "--nocapture"], { cwd: tauri, extraEnv, capture: true });
+    run("cargo", nativeTests, { cwd: tauri, extraEnv });
+    // Windows file symlinks need privilege; this mandatory witness must actually run.
+    lifecycle("plugin_packages::tests::rejects_package_file_symlink_escape");
+    const differential = run("cargo", [...nativeTests, "--", "--ignored", "--exact", "flint::executor::tests::public_flint_differential_fixtures", "--nocapture"], { cwd: tauri, extraEnv, capture: true });
     const fixtures = JSON.parse(readFileSync(join(tauri, "flint-public-fixtures", "differential-v1.json"), "utf8"));
     assert(differential.includes(`public Flint differential fixtures: ${fixtures.length}/${fixtures.length} passed`), "No complete public differential result");
     assert(/test result: ok\. 1 passed; 0 failed;/.test(differential), "Public differential test did not execute exactly once");

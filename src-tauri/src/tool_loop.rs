@@ -1882,7 +1882,7 @@ pub(crate) fn commit_bound_file_bytes(
     target: &mut crate::flint::io::FlintBoundFile,
     bytes: Vec<u8>,
 ) -> Result<FileWriteCommitResult, ToolLoopError> {
-    commit_bound_file_bytes_inner(transaction_store, target, bytes, false)
+    commit_bound_file_bytes_inner(transaction_store, target, bytes, false, None)
 }
 
 #[cfg(test)]
@@ -1891,7 +1891,18 @@ pub(crate) fn commit_bound_file_bytes_fail_before_promotion(
     target: &mut crate::flint::io::FlintBoundFile,
     bytes: Vec<u8>,
 ) -> Result<FileWriteCommitResult, ToolLoopError> {
-    commit_bound_file_bytes_inner(transaction_store, target, bytes, true)
+    commit_bound_file_bytes_inner(transaction_store, target, bytes, true, None)
+}
+
+pub(crate) fn commit_bound_timestamp_create(
+    transaction_store: &Path,
+    target: &mut crate::flint::io::FlintBoundFile,
+    stamp: std::time::SystemTime,
+) -> Result<FileWriteCommitResult, ToolLoopError> {
+    if target.existed() {
+        return Err(ToolLoopError::new("write_conflict", Some(target.bound_path()), false));
+    }
+    commit_bound_file_bytes_inner(transaction_store, target, Vec::new(), false, Some(stamp))
 }
 
 fn commit_bound_file_bytes_inner(
@@ -1899,9 +1910,19 @@ fn commit_bound_file_bytes_inner(
     target: &mut crate::flint::io::FlintBoundFile,
     bytes: Vec<u8>,
     fail_before_promotion: bool,
+    timestamp: Option<std::time::SystemTime>,
 ) -> Result<FileWriteCommitResult, ToolLoopError> {
     let target_path = target.bound_path().to_path_buf();
+    #[cfg(windows)]
+    if target.is_native_placeholder() {
+        if fail_before_promotion {
+            return Err(ToolLoopError::new("transaction_prepare_failed", Some(&target_path), true)
+                .detail("rawError", "injected failure before native staged promotion"));
+        }
+        return commit_native_placeholder_bytes(target, bytes);
+    }
     let existed = target.existed();
+    let exclusive_create = timestamp.is_some();
     let metadata = if existed {
         Some(target.metadata().map_err(|error| {
             ToolLoopError::new("read_failed", Some(&target_path), true)
@@ -1979,6 +2000,15 @@ fn commit_bound_file_bytes_inner(
         }
     }
 
+    if let Some(stamp) = timestamp {
+        if let Err(error) = staged.set_times_synced(stamp) {
+            let _ = staged.discard();
+            let _ = fs::remove_dir_all(&directory);
+            return Err(ToolLoopError::new("transaction_prepare_failed", Some(&target_path), true)
+                .detail("rawError", error.to_string()));
+        }
+    }
+
     let mut journal = PatchTransactionJournal {
         schema_version: PATCH_TRANSACTION_SCHEMA_VERSION,
         transaction_id: transaction_id.clone(),
@@ -2036,8 +2066,21 @@ fn commit_bound_file_bytes_inner(
         .detail("transactionRolledBack", true));
     }
 
-    if let Err(error) = target.promote_staged(&mut staged) {
+    let promoted = if exclusive_create { target.promote_staged_no_replace(&mut staged) } else { target.promote_staged(&mut staged) };
+    if let Err(error) = promoted {
         let _ = staged.discard();
+        if exclusive_create {
+            // Timestamp creation never owns a racing file on a failed
+            // no-replace promotion. Recovery must not claim the live name.
+            journal.state = "rolledBackVerified".to_string();
+            journal.updated_at = Utc::now();
+            if persist_transaction_journal(&directory, &journal).is_ok() {
+                let _ = fs::remove_dir_all(&directory);
+            }
+            return Err(ToolLoopError::new("write_conflict", Some(&target_path), true)
+                .detail("rawError", error.to_string())
+                .detail("transactionId", transaction_id));
+        }
         // A failed promotion can have passed the kernel commit boundary.
         // Never assert a verified rollback until the original target has
         // actually been checked against the journal's before-image.
@@ -2046,11 +2089,17 @@ fn commit_bound_file_bytes_inner(
 
     let committed_version = match target.version_identity() {
         Ok(identity) => identity,
+        Err(error) if exclusive_create => return Err(ToolLoopError::new("transaction_finalize_failed", Some(&target_path), false)
+            .detail("rawError", error.to_string()).detail("transactionId", transaction_id)
+            .detail("transactionCommitted", true).detail("recoveryArtifacts", directory.to_string_lossy())),
         Err(error) => return Err(rollback_transaction(&directory, &mut journal,
             &format!("capture bound file version after promotion: {error}"))),
     };
     let updated_metadata = match target.metadata() {
         Ok(metadata) => metadata,
+        Err(error) if exclusive_create => return Err(ToolLoopError::new("transaction_finalize_failed", Some(&target_path), false)
+            .detail("rawError", error.to_string()).detail("transactionId", transaction_id)
+            .detail("transactionCommitted", true).detail("recoveryArtifacts", directory.to_string_lossy())),
         Err(error) => return Err(rollback_transaction(&directory, &mut journal,
             &format!("inspect bound file after promotion: {error}"))),
     };
@@ -2063,6 +2112,13 @@ fn commit_bound_file_bytes_inner(
     journal.state = "committed".to_string();
     journal.updated_at = Utc::now();
     if let Err(error) = persist_transaction_journal(&directory, &journal) {
+        if exclusive_create {
+            // The fully staged object was already promoted. Never let a
+            // failed final journal write trigger a blind path-based rollback
+            // over a third party's later replacement.
+            return Err(error.detail("transactionCommitted", true)
+                .detail("recoveryArtifacts", directory.to_string_lossy()));
+        }
         return Err(rollback_transaction(&directory, &mut journal, &error.to_string()));
     }
     let _ = fs::remove_dir_all(&directory);
@@ -2071,6 +2127,256 @@ fn commit_bound_file_bytes_inner(
         before,
         after,
     })
+}
+
+
+// Early native outputs are created with kernel deletion-on-close still armed.
+// The durable record owns exactly one file and its parent, not a general
+// path-based deletion capability. A live lease excludes startup recovery.
+#[cfg(windows)]
+const NATIVE_PLACEHOLDER_PREFIX: &str = "native-placeholder-";
+
+#[cfg(windows)]
+#[derive(Serialize, Deserialize)]
+struct NativePlaceholderRecord {
+    schema: u32,
+    id: String,
+    target: crate::flint::io::NativeRecoveryEntry,
+}
+
+#[cfg(windows)]
+pub(crate) struct NativePlaceholderLease {
+    directory: PathBuf,
+    record: NativePlaceholderRecord,
+    guard: Mutex<Option<fs::File>>,
+}
+
+#[cfg(windows)]
+impl NativePlaceholderLease {
+    pub(crate) fn begin(store: &Path, target: crate::flint::io::NativeRecoveryEntry) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let id = Uuid::new_v4().to_string();
+        let directory = store.join(format!("{NATIVE_PLACEHOLDER_PREFIX}{id}"));
+        let record = NativePlaceholderRecord { schema: 1, id, target };
+        fs::create_dir_all(store)?;
+        fs::create_dir(&directory)?;
+        let result = (|| {
+            let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true)
+                .share_mode(0).open(directory.join("native-placeholder.json"))?;
+            file.write_all(&serde_json::to_vec_pretty(&record).map_err(io::Error::other)?)?;
+            file.sync_all()?;
+            Ok::<_, io::Error>(file)
+        })();
+        match result {
+            Ok(file) => Ok(Self { directory, record, guard: Mutex::new(Some(file)) }),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&directory);
+                Err(error)
+            }
+        }
+    }
+
+    fn stage_name(&self) -> String {
+        format!(".codedweller-{}.native-stage", self.record.id)
+    }
+
+    fn publication_path(&self) -> PathBuf { self.directory.join("native-publication.json") }
+
+    fn prepare_publication(&self, stage: &crate::flint::io::NativeRecoveryEntry) -> Result<(), ToolLoopError> {
+        validate_native_stage(&self.record, stage).map_err(|e| ToolLoopError::new(
+            "transaction_prepare_failed", Some(&stage.path), true).detail("rawError", e.to_string()))?;
+        if self.guard.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+            return Err(ToolLoopError::new("transaction_prepare_failed", Some(&self.directory), false)
+                .detail("rawError", "native placeholder journal already finalized"));
+        }
+        // Write atomically inside the journal directory. The stage remains
+        // kernel-owned until this record is synced and installed.
+        let bytes = serde_json::to_vec_pretty(stage).map_err(|e|
+            ToolLoopError::new("transaction_journal_failed", Some(&self.directory), true).detail("rawError", e.to_string()))?;
+        atomic_write(&self.publication_path(), &bytes)
+    }
+
+    pub(crate) fn finish_cleanup(&self) -> io::Result<()> {
+        match fs::symlink_metadata(self.publication_path()) {
+            // A recorded stage may still exist. Recovery must independently
+            // establish ownership; never discard evidence merely on abort.
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.finish(),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn finish(&self) -> io::Result<()> {
+        let mut guard = self.guard.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_some() {
+            mark_native_finalized(&self.directory)?;
+            guard.take();
+        }
+        discard_finalized_native_journal(&self.directory)
+    }
+}
+
+#[cfg(windows)]
+fn validate_native_stage(record: &NativePlaceholderRecord, stage: &crate::flint::io::NativeRecoveryEntry) -> io::Result<()> {
+    let expected = record.target.path.with_file_name(format!(".codedweller-{}.native-stage", record.id));
+    if stage.path != expected || stage.parent != record.target.parent ||
+        stage.version.object == record.target.version.object {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "native publication record has inconsistent object identities"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn commit_native_placeholder_bytes(
+    target: &mut crate::flint::io::FlintBoundFile, bytes: Vec<u8>,
+) -> Result<FileWriteCommitResult, ToolLoopError> {
+    let path = target.bound_path().to_path_buf();
+    let err = |error: io::Error| ToolLoopError::new("transaction_prepare_failed", Some(&path), true)
+        .detail("rawError", error.to_string());
+    let lease = target.native_placeholder_lease().ok_or_else(|| err(io::Error::other("native placeholder journal absent")))?;
+    let mut staged = target.create_native_publication_stage(std::ffi::OsStr::new(&lease.stage_name())).map_err(err)?;
+    staged.write_all_synced(&bytes).map_err(err)?;
+    let stage = staged.native_recovery_entry().map_err(err)?;
+    // Do not expose an unjournaled staging file if the process dies.
+    lease.prepare_publication(&stage)?;
+    staged.release_native_stage().map_err(err)?;
+    if !stage.version.eq(&staged.native_recovery_entry().map_err(err)?.version) {
+        return Err(err(io::Error::other("native publication stage version changed on release")));
+    }
+    if let Err(error) = target.promote_staged(&mut staged) {
+        // On failure the stage is still owned by its bound handle. Remove
+        // only that object; retain the record if compensation is uncertain.
+        if staged.discard().is_ok() {
+            let _ = fs::remove_file(lease.publication_path());
+        }
+        return Err(ToolLoopError::new("write_conflict", Some(&path), true)
+            .detail("rawError", error.to_string()).detail("nativePlaceholderCleanupRequired", true));
+    }
+    let committed_error = |error: io::Error| ToolLoopError::new("transaction_finalize_failed", Some(&path), false)
+        .detail("rawError", error.to_string()).detail("transactionCommitted", true)
+        .detail("recoveryArtifacts", lease.directory.to_string_lossy());
+    let after = bound_file_base_identity(&target.metadata().map_err(committed_error)?, &bytes);
+    lease.finish().map_err(committed_error)?;
+    Ok(FileWriteCommitResult { transaction_id: lease.record.id.clone(), before: None, after })
+}
+
+#[cfg(windows)]
+fn mark_native_finalized(directory: &Path) -> io::Result<()> {
+    atomic_write(&directory.join("native-finalized"), b"complete").map_err(|e| io::Error::other(e.to_string()))
+}
+
+#[cfg(windows)]
+fn discard_finalized_native_journal(directory: &Path) -> io::Result<()> {
+    let marker = directory.join("native-finalized");
+    // Keep the terminal marker until every other artifact is gone. A
+    // crash during retirement cannot revert a committed record to cleanup.
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path != marker {
+            match fs::remove_file(&path) {
+                Ok(()) => {},
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    match fs::remove_file(marker) {
+        Ok(()) => {},
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e),
+    }
+    match fs::remove_dir(directory) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn recover_native_placeholder(directory: &Path) -> io::Result<()> {
+    use std::io::Read as _;
+    use std::os::windows::fs::OpenOptionsExt;
+    let journal_path = directory.join("native-placeholder.json");
+    let mut journal_file = match fs::OpenOptions::new().read(true).share_mode(0).open(&journal_path) {
+        Ok(file) => file,
+        // Another live instance owns this lease. Never touch its file or
+        // report a crash incident for an active transaction.
+        Err(e) if e.raw_os_error() == Some(32) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if fs::read(directory.join("native-finalized")).ok().as_deref() == Some(b"complete") {
+                return discard_finalized_native_journal(directory);
+            }
+            // An empty directory can remain after the last cleanup step or
+            // a crash before the initial record. No live name is authorized.
+            return fs::remove_dir(directory);
+        }
+        Err(e) => return Err(e),
+    };
+    if fs::read(directory.join("native-finalized")).ok().as_deref() == Some(b"complete") {
+        drop(journal_file);
+        return discard_finalized_native_journal(directory);
+    }
+    fn read_record<T: serde::de::DeserializeOwned>(file: &mut fs::File) -> io::Result<T> {
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 * 1024 { return Err(io::Error::other("oversized native recovery record")); }
+        serde_json::from_slice(&bytes).map_err(io::Error::other)
+    }
+    let record: NativePlaceholderRecord = read_record(&mut journal_file)?;
+    let canonical = Uuid::parse_str(&record.id).map_err(io::Error::other)?.to_string();
+    if record.schema != 1 || record.id != canonical ||
+        directory.file_name().and_then(|n| n.to_str()) != Some(&format!("{NATIVE_PLACEHOLDER_PREFIX}{canonical}")) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native placeholder recovery journal"));
+    }
+    let stage = match fs::File::open(directory.join("native-publication.json")) {
+        Ok(mut f) => {
+            let entry: crate::flint::io::NativeRecoveryEntry = read_record(&mut f)?;
+            validate_native_stage(&record, &entry)?;
+            Some(entry)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    // Bind both names relative to the exact original parent. Hold the
+    // no-write/no-delete guards until compensation completes.
+    let mut live = record.target.bind_guard()?;
+    let mut staged = match stage.as_ref() {
+        Some(stage) => stage.bind_guard()?,
+        None => None,
+    };
+    if let Some(target) = live.as_ref() {
+        if let Some(stage) = stage.as_ref() {
+            if stage.has_object(target)? {
+                // Publication passed the rename boundary. Preserve output
+                // even if it was subsequently modified by a third party.
+                if staged.is_some() { return Err(io::Error::other("native published output has unexpected surviving stage name")); }
+                drop(live);
+                mark_native_finalized(directory)?;
+                drop(journal_file);
+                return discard_finalized_native_journal(directory);
+            }
+        }
+        if !record.target.matches(target)? {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "native placeholder changed; live file preserved"));
+        }
+    }
+    if let Some(target) = staged.as_mut() {
+        if !stage.as_ref().unwrap().matches(target)? {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "native publication stage changed; live file preserved"));
+        }
+    }
+    if let Some(target) = staged.as_mut() { target.remove_transaction_entry()?; }
+    if let Some(target) = live.as_mut() { target.remove_transaction_entry()?; }
+    drop(staged);
+    drop(live);
+    mark_native_finalized(directory)?;
+    drop(journal_file);
+    discard_finalized_native_journal(directory)
 }
 
 fn bound_file_base_identity(metadata: &fs::Metadata, bytes: &[u8]) -> FileBaseIdentity {
@@ -2216,6 +2522,629 @@ pub(crate) fn commit_bound_file_remove(
     Ok(())
 }
 
+use crate::flint::io::{FlintBoundFile as RenameBoundFile, RenameEntryWitness, RenameObjectWitness};
+
+// A redirected rename spans two entries. Unlike a regular replacement
+// journal, it retains the original source object under a unique sibling
+// name, so a crash during source removal cannot be mistaken for an
+// unrelated deletion. The destination is still atomically replaced.
+const REDIRECT_RENAME_JOURNAL: &str = "redirected-rename.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RedirectedRenameJournal {
+    schema: u32,
+    transaction_id: String,
+    phase: String,
+    source: RenameEntryWitness,
+    destination: RenameEntryWitness,
+    tombstone: RenameEntryWitness,
+    stage: RenameEntryWitness,
+    rollback_stage: Option<RenameEntryWitness>,
+}
+
+impl RedirectedRenameJournal {
+    fn persist(&self, directory: &Path) -> Result<(), ToolLoopError> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|error|
+            ToolLoopError::new("transaction_journal_failed", Some(directory), true)
+                .detail("rawError", error.to_string()))?;
+        atomic_write(&directory.join(REDIRECT_RENAME_JOURNAL), &bytes)
+    }
+
+    fn validate(&self, directory: &Path) -> io::Result<()> {
+        let id = Uuid::parse_str(&self.transaction_id).map_err(io::Error::other)?;
+        if self.schema != 1 || id.to_string() != self.transaction_id ||
+            directory.file_name().and_then(|n| n.to_str()) != Some(self.transaction_id.as_str()) ||
+            !matches!(self.phase.as_str(), "prepared" | "sourceStarted" | "sourceMoved" |
+                "destinationStarted" | "committed" | "rollingBack" | "rolledBackVerified") {
+            return Err(io::Error::other("invalid redirected rename journal"));
+        }
+        let same_entry = |a: &RenameEntryWitness, b: &RenameEntryWitness| a.path == b.path && a.parent == b.parent;
+        let sibling = |entry: &RenameEntryWitness, suffix: &str| {
+            entry.sibling(std::ffi::OsStr::new(&format!(".codedweller-{id}.{suffix}")))
+        };
+        let expected_tombstone = sibling(&self.source, "rename-source")?;
+        let expected_stage = sibling(&self.destination, "rename-stage")?;
+        let expected_rollback = sibling(&self.destination, "rename-restore")?;
+        let source_id = crate::flint::host::normalize_standalone(&self.source.path.to_string_lossy());
+        let destination_id = crate::flint::host::normalize_standalone(&self.destination.path.to_string_lossy());
+        if source_id == destination_id ||
+            !same_entry(&self.tombstone, &expected_tombstone) ||
+            self.tombstone.object != self.source.object ||
+            !same_entry(&self.stage, &expected_stage) ||
+            self.stage.object.is_none() ||
+            self.rollback_stage.as_ref().is_some_and(|r| !same_entry(r, &expected_rollback) || r.object.is_none()) ||
+            self.source.parent.rsplit_once(':').map(|v| v.0) != self.destination.parent.rsplit_once(':').map(|v| v.0) {
+            return Err(io::Error::other("redirected rename journal entry identities are inconsistent"));
+        }
+        Ok(())
+    }
+}
+
+fn rename_bound_snapshot(entry: &RenameEntryWitness) -> io::Result<(RenameBoundFile, Option<RenameObjectWitness>)> {
+    let mut bound = entry.bind()?;
+    let (snapshot, _) = bound.rename_snapshot()?;
+    Ok((bound, snapshot.object))
+}
+
+fn rename_object_matches(expected: &Option<RenameObjectWitness>, actual: &Option<RenameObjectWitness>, moved: bool) -> bool {
+    match (expected, actual) {
+        (None, None) => true,
+        (Some(expected), Some(actual)) => if moved { expected.same_moved(actual) } else { expected == actual },
+        _ => false,
+    }
+}
+
+fn checked_rename_entry(entry: &RenameEntryWitness, moved: bool) -> io::Result<RenameBoundFile> {
+    let (bound, actual) = rename_bound_snapshot(entry)?;
+    if !rename_object_matches(&entry.object, &actual, moved) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
+            "transaction entry changed: {}", entry.path.display())));
+    }
+    Ok(bound)
+}
+
+fn discard_rename_artifact(entry: &RenameEntryWitness) -> io::Result<()> {
+    let (mut bound, actual) = rename_bound_snapshot(entry)?;
+    if actual.is_none() { return Ok(()); }
+    if !rename_object_matches(&entry.object, &actual, true) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "transaction artifact ownership changed"));
+    }
+    bound.remove_transaction_entry()
+}
+
+// Before restoring either user name, establish both entries' ownership,
+// validate all surviving transaction artifacts, and check the backup.
+// The no-replace source restore cannot overwrite a newly installed name.
+fn recover_redirected_rename(directory: &Path, journal: &mut RedirectedRenameJournal) -> Result<(), ToolLoopError> {
+    let err = |error: io::Error| ToolLoopError::new("partial_rollback", Some(directory), false)
+        .detail("rawError", error.to_string())
+        .detail("transactionRolledBack", false);
+    journal.validate(directory).map_err(err)?;
+    if journal.phase == "committed" || journal.phase == "rolledBackVerified" {
+        // A committed transaction must not touch subsequently changed user
+        // names. Only the exact transaction-owned artifacts may be discarded.
+        discard_rename_artifact(&journal.tombstone).map_err(err)?;
+        discard_rename_artifact(&journal.stage).map_err(err)?;
+        if let Some(restore) = &journal.rollback_stage {
+            discard_rename_artifact(restore).map_err(err)?;
+        }
+        fs::remove_dir_all(directory).map_err(err)?;
+        return Ok(());
+    }
+
+    let (_, source_now) = rename_bound_snapshot(&journal.source).map_err(err)?;
+    let (mut tomb, tomb_now) = rename_bound_snapshot(&journal.tombstone).map_err(err)?;
+    let (mut destination, dest_now) = rename_bound_snapshot(&journal.destination).map_err(err)?;
+    let (_, stage_now) = rename_bound_snapshot(&journal.stage).map_err(err)?;
+    let source_original = rename_object_matches(&journal.source.object, &source_now, true) && tomb_now.is_none();
+    let source_moved = journal.source.object.is_some() && source_now.is_none() &&
+        rename_object_matches(&journal.source.object, &tomb_now, true);
+    let destination_original = rename_object_matches(&journal.destination.object, &dest_now, false);
+    let destination_replaced = rename_object_matches(&journal.stage.object, &dest_now, true);
+    let destination_restored = journal.rollback_stage.as_ref().is_some_and(|restore|
+        rename_object_matches(&restore.object, &dest_now, true));
+    let stage_valid = stage_now.is_none() || rename_object_matches(&journal.stage.object, &stage_now, true);
+    let restore_valid = if let Some(restore) = &journal.rollback_stage {
+        let (_, actual) = rename_bound_snapshot(restore).map_err(err)?;
+        actual.is_none() || rename_object_matches(&restore.object, &actual, true)
+    } else { true };
+    if (!source_original && !source_moved) ||
+        (!destination_original && !destination_replaced && !destination_restored) ||
+        !stage_valid || !restore_valid {
+        return Err(err(io::Error::new(io::ErrorKind::PermissionDenied,
+            "redirected rename recovery cannot prove both entry identities; live names preserved")));
+    }
+    let backup = if destination_replaced {
+        match &journal.destination.object {
+            Some(original) => {
+                let bytes = fs::read(directory.join("destination.backup")).map_err(err)?;
+                if bytes.len() as u64 != original.version.byte_length || sha256_bytes(&bytes) != original.sha256 {
+                    return Err(err(io::Error::other("redirected rename destination backup failed integrity check")));
+                }
+                Some(bytes)
+            }
+            None => None,
+        }
+    } else { None };
+
+    journal.phase = "rollingBack".to_string();
+    journal.persist(directory)?;
+    if destination_replaced {
+        // Recheck the exact promoted destination after recording intent.
+        let mut expected = journal.destination.clone();
+        expected.object = journal.stage.object.clone();
+        destination = checked_rename_entry(&expected, true).map_err(err)?;
+        if let Some(bytes) = backup {
+            let mut staged = if let Some(restore) = &journal.rollback_stage {
+                checked_rename_entry(restore, true).map_err(err)?.into_transaction_stage().map_err(err)?
+            } else {
+                let name = format!(".codedweller-{}.rename-restore", journal.transaction_id);
+                let mut staged = destination.create_staged_sibling(std::ffi::OsStr::new(&name)).map_err(err)?;
+                let prep = (|| -> io::Result<RenameEntryWitness> {
+                    staged.write_all_synced(&bytes)?;
+                    let mut permissions = destination.metadata()?.permissions();
+                    let original = journal.destination.object.as_ref().expect("backup has original");
+                    permissions.set_readonly(original.readonly);
+                    #[cfg(unix)]
+                    if let Some(mode) = original.unix_mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        permissions.set_mode(mode);
+                    }
+                    staged.set_permissions(permissions)?;
+                    staged.rename_snapshot()
+                })();
+                let restore = match prep {
+                    Ok(restore) => restore,
+                    Err(error) => { let _ = staged.discard(); return Err(err(error)); }
+                };
+                journal.rollback_stage = Some(restore);
+                if let Err(error) = journal.persist(directory) {
+                    let _ = staged.discard();
+                    journal.rollback_stage = None;
+                    return Err(error);
+                }
+                staged
+            };
+            destination = checked_rename_entry(&expected, true).map_err(err)?;
+            destination.promote_staged(&mut staged).map_err(err)?;
+        } else {
+            destination.remove_transaction_entry().map_err(err)?;
+        }
+    }
+    // Windows POSIX disposition removes the directory entry when the
+    // deleting handle closes. Do not verify a pending-delete name while
+    // retaining that very handle, even if the unlink call succeeded.
+    drop(destination);
+    if source_moved {
+        // No path can acquire the source object's authority merely by
+        // reusing the source spelling while this transaction is interrupted.
+        let mut absent = journal.source.clone();
+        absent.object = None;
+        let _ = checked_rename_entry(&absent, false).map_err(err)?;
+        tomb = checked_rename_entry(&journal.tombstone, true).map_err(err)?;
+        let name = journal.source.path.file_name().ok_or_else(|| err(io::Error::other("source name missing")))?;
+        tomb.move_to_sibling_no_replace(name).map_err(err)?;
+    }
+    drop(tomb);
+    // Both expected user entries must actually be restored.
+    let (_, source_after) = rename_bound_snapshot(&journal.source).map_err(err)?;
+    let (_, dest_after) = rename_bound_snapshot(&journal.destination).map_err(err)?;
+    if !rename_object_matches(&journal.source.object, &source_after, true) ||
+        !(rename_object_matches(&journal.destination.object, &dest_after, false) ||
+            journal.rollback_stage.as_ref().is_some_and(|r| rename_object_matches(&r.object, &dest_after, true))) {
+        return Err(err(io::Error::other("redirected rename rollback verification failed")));
+    }
+    discard_rename_artifact(&journal.stage).map_err(err)?;
+    if let Some(restore) = &journal.rollback_stage { discard_rename_artifact(restore).map_err(err)?; }
+    journal.phase = "rolledBackVerified".to_string();
+    journal.persist(directory)?;
+    fs::remove_dir_all(directory).map_err(|error|
+        ToolLoopError::new("transaction_cleanup_failed", Some(directory), true)
+            .detail("rawError", error.to_string()).detail("transactionRolledBack", true))?;
+    Ok(())
+}
+
+pub(crate) fn commit_bound_redirected_rename(
+    store: &Path, source: &mut RenameBoundFile, destination: &mut RenameBoundFile, truncate: bool,
+) -> Result<(), ToolLoopError> {
+    commit_bound_redirected_rename_inner(store, source, destination, truncate, None)
+}
+
+#[cfg(test)]
+pub(crate) fn interrupt_bound_redirected_rename_for_test(
+    store: &Path, source: &mut RenameBoundFile, destination: &mut RenameBoundFile, after: &str,
+) -> Result<(), ToolLoopError> {
+    assert!(matches!(after, "source" | "destination"));
+    commit_bound_redirected_rename_inner(store, source, destination, true, Some(after))
+}
+
+fn commit_bound_redirected_rename_inner(
+    store: &Path, source: &mut RenameBoundFile, destination: &mut RenameBoundFile,
+    truncate: bool, interrupt_after: Option<&str>,
+) -> Result<(), ToolLoopError> {
+    let err = |error: io::Error| ToolLoopError::new("transaction_prepare_failed", None, true)
+        .detail("rawError", error.to_string());
+    let (source_before, source_bytes) = source.rename_snapshot().map_err(err)?;
+    let (destination_before, destination_bytes) = destination.rename_snapshot().map_err(err)?;
+    if source_before.object.as_ref().is_some_and(|o| o.readonly) ||
+        destination_before.object.as_ref().is_some_and(|o| o.readonly) {
+        return Err(err(io::Error::new(io::ErrorKind::PermissionDenied, "redirected rename cannot replace a read-only entry")));
+    }
+    let bytes = if truncate { Vec::new() } else { source_bytes.unwrap_or_default() };
+    let id = Uuid::new_v4().to_string();
+    let directory = store.join(&id);
+    fs::create_dir_all(store).map_err(err)?;
+    fs::create_dir(&directory).map_err(err)?;
+    let stage_name = format!(".codedweller-{id}.rename-stage");
+    let tomb_name = format!(".codedweller-{id}.rename-source");
+    let mut tombstone = source_before.sibling(std::ffi::OsStr::new(&tomb_name)).map_err(err)?;
+    let mut staged = match destination.create_staged_sibling(std::ffi::OsStr::new(&stage_name)) {
+        Ok(staged) => staged,
+        Err(error) => { let _ = fs::remove_dir_all(&directory); return Err(err(error)); }
+    };
+    let prepared = (|| -> Result<RedirectedRenameJournal, ToolLoopError> {
+        let _ = checked_rename_entry(&tombstone, false).map_err(err)?;
+        tombstone.object = source_before.object.clone();
+        if let Some(bytes) = destination_bytes.as_ref() {
+            write_new_synced(&directory.join("destination.backup"), bytes)?;
+        }
+        staged.write_all_synced(&bytes).map_err(err)?;
+        if source.existed() {
+            staged.set_permissions(source.metadata().map_err(err)?.permissions()).map_err(err)?;
+        }
+        let stage = staged.rename_snapshot().map_err(err)?;
+        let journal = RedirectedRenameJournal {
+            schema: 1, transaction_id: id.clone(), phase: "prepared".to_string(),
+            source: source_before, destination: destination_before, tombstone, stage, rollback_stage: None,
+        };
+        journal.validate(&directory).map_err(err)?;
+        journal.persist(&directory)?;
+        Ok(journal)
+    })();
+    let mut journal = match prepared {
+        Ok(journal) => journal,
+        Err(error) => { let _ = staged.discard(); let _ = fs::remove_dir_all(&directory); return Err(error); }
+    };
+    let result = (|| -> Result<(), ToolLoopError> {
+        // The complete two-entry journal is durable before either user name
+        // changes. Rebind each exact parent and object, not the caller path.
+        let mut actual_source = checked_rename_entry(&journal.source, false).map_err(err)?;
+        let _ = checked_rename_entry(&journal.destination, false).map_err(err)?;
+        let mut absent_tomb = journal.tombstone.clone();
+        absent_tomb.object = None;
+        let _ = checked_rename_entry(&absent_tomb, false).map_err(err)?;
+        journal.phase = "sourceStarted".to_string();
+        journal.persist(&directory)?;
+        if actual_source.existed() {
+            actual_source.move_to_sibling_no_replace(std::ffi::OsStr::new(&tomb_name)).map_err(err)?;
+        }
+        journal.phase = "sourceMoved".to_string();
+        journal.persist(&directory)?;
+        if interrupt_after == Some("source") {
+            return Err(ToolLoopError::new("test_interrupted_redirected_rename", Some(&directory), true));
+        }
+        let mut absent = journal.source.clone();
+        absent.object = None;
+        let _ = checked_rename_entry(&absent, false).map_err(err)?;
+        let _ = checked_rename_entry(&journal.tombstone, true).map_err(err)?;
+        let mut actual_dest = checked_rename_entry(&journal.destination, false).map_err(err)?;
+        let _ = checked_rename_entry(&journal.stage, false).map_err(err)?;
+        journal.phase = "destinationStarted".to_string();
+        journal.persist(&directory)?;
+        if actual_dest.existed() {
+            actual_dest.promote_staged(&mut staged).map_err(err)?;
+        } else {
+            actual_dest.promote_staged_no_replace(&mut staged).map_err(err)?;
+        }
+        *destination = actual_dest;
+        if interrupt_after == Some("destination") {
+            return Err(ToolLoopError::new("test_interrupted_redirected_rename", Some(&directory), true));
+        }
+        let mut expected = journal.destination.clone();
+        expected.object = journal.stage.object.clone();
+        let _ = checked_rename_entry(&expected, true).map_err(err)?;
+        journal.phase = "committed".to_string();
+        if let Err(error) = journal.persist(&directory) {
+            journal.phase = "destinationStarted".to_string();
+            return Err(error);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if interrupt_after.is_some() && error.code == "test_interrupted_redirected_rename" {
+            // Test the actual startup recovery with a durable incomplete
+            // transaction, not a simulated rollback or a mock filesystem.
+            return Err(error);
+        }
+        return match recover_redirected_rename(&directory, &mut journal) {
+            Ok(()) => Err(ToolLoopError::new("write_conflict", None, true)
+                .detail("rawError", error.to_string()).detail("transactionRolledBack", true)),
+            Err(recovery) => {
+                let rolled_back = recovery.details.get("transactionRolledBack").and_then(Value::as_bool) == Some(true);
+                Err(recovery.detail("originalFailure", error.to_string())
+                    .detail("transactionRolledBack", rolled_back)
+                    .detail("recoveryArtifacts", directory.to_string_lossy()))
+            },
+        };
+    }
+    recover_redirected_rename(&directory, &mut journal).map_err(|error|
+        error.detail("transactionCommitted", true).detail("recoveryArtifacts", directory.to_string_lossy()))
+}
+
+
+const LINKED_REDIRECTION_JOURNAL: &str = "linked-redirection.json";
+
+/// One replacement object, multiple independently admitted directory
+/// entries. Two transaction-owned anchor names retain both objects until
+/// the commit decision is durable. Recovery restores the original object,
+/// not separate copies of the original bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkedRedirectionJournal {
+    schema: u32,
+    transaction_id: String,
+    phase: String,
+    entries: Vec<RenameEntryWitness>,
+    original_anchor: RenameEntryWitness,
+    replacement_anchor: RenameEntryWitness,
+    security_fingerprint: String,
+}
+
+impl LinkedRedirectionJournal {
+    fn persist(&self, directory: &Path) -> Result<(), ToolLoopError> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e|
+            ToolLoopError::new("transaction_journal_failed", Some(directory), true).detail("rawError", e.to_string()))?;
+        atomic_write(&directory.join(LINKED_REDIRECTION_JOURNAL), &bytes)
+    }
+
+    fn validate(&self, directory: &Path) -> io::Result<()> {
+        let id = Uuid::parse_str(&self.transaction_id).map_err(io::Error::other)?;
+        if self.schema != 1 || id.to_string() != self.transaction_id ||
+            directory.file_name().and_then(|n| n.to_str()) != Some(self.transaction_id.as_str()) ||
+            !matches!(self.phase.as_str(), "prepared" | "committing" | "committed" | "rollingBack" | "rolledBackVerified") ||
+            self.entries.len() < 2 || self.security_fingerprint.len() != 64 ||
+            !self.security_fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::other("invalid linked redirection journal"));
+        }
+        let first = &self.entries[0];
+        let original = self.original_anchor.object.as_ref().ok_or_else(|| io::Error::other("original object proof missing"))?;
+        let replacement = self.replacement_anchor.object.as_ref().ok_or_else(|| io::Error::other("replacement object proof missing"))?;
+        let original_name = first.sibling(std::ffi::OsStr::new(&format!(".codedweller-{id}.link-original")))?;
+        let replacement_name = first.sibling(std::ffi::OsStr::new(&format!(".codedweller-{id}.link-replacement")))?;
+        if original.version.file_id == replacement.version.file_id ||
+            original_name.path != self.original_anchor.path || original_name.parent != self.original_anchor.parent ||
+            replacement_name.path != self.replacement_anchor.path || replacement_name.parent != self.replacement_anchor.parent ||
+            self.entries.iter().any(|entry| entry.object.as_ref() != Some(original)) {
+            return Err(io::Error::other("inconsistent linked redirection journal object identities"));
+        }
+        let mut names = self.entries.iter().chain([&self.original_anchor, &self.replacement_anchor])
+            .map(|entry| crate::flint::host::normalize_standalone(&entry.path.to_string_lossy())).collect::<Vec<_>>();
+        names.sort();
+        if names.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(io::Error::other("duplicate linked redirection journal entry"));
+        }
+        Ok(())
+    }
+}
+
+fn linked_snapshot(entry: &RenameEntryWitness) -> io::Result<(RenameBoundFile, Option<RenameObjectWitness>)> {
+    let mut bound = entry.bind()?;
+    let actual = bound.linked_snapshot()?.object;
+    Ok((bound, actual))
+}
+
+fn discard_link_anchor(entry: &RenameEntryWitness) -> io::Result<()> {
+    let (mut bound, actual) = linked_snapshot(entry)?;
+    if actual.is_none() { return Ok(()); }
+    if !rename_object_matches(&entry.object, &actual, true) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "linked transaction anchor ownership changed"));
+    }
+    bound.remove_transaction_entry()
+}
+
+struct LinkedPublicationState {
+    original: RenameBoundFile,
+    replacement: RenameBoundFile,
+    names: Vec<(RenameBoundFile, bool)>,
+}
+
+fn inspect_linked_publication(journal: &LinkedRedirectionJournal) -> io::Result<LinkedPublicationState> {
+    let (original, original_now) = linked_snapshot(&journal.original_anchor)?;
+    let (replacement, replacement_now) = linked_snapshot(&journal.replacement_anchor)?;
+    let conflict = || io::Error::new(io::ErrorKind::PermissionDenied,
+        "linked transaction cannot prove the complete original and replacement alias sets");
+    if original_now.is_some() && !rename_object_matches(&journal.original_anchor.object, &original_now, true) ||
+        !rename_object_matches(&journal.replacement_anchor.object, &replacement_now, true) {
+        return Err(conflict());
+    }
+    let mut names = Vec::with_capacity(journal.entries.len());
+    for entry in &journal.entries {
+        let (bound, actual) = linked_snapshot(entry)?;
+        let is_replacement = rename_object_matches(&journal.replacement_anchor.object, &actual, true);
+        if !is_replacement && !rename_object_matches(&journal.original_anchor.object, &actual, true) {
+            return Err(conflict());
+        }
+        names.push((bound, is_replacement));
+    }
+    let changed = names.iter().filter(|(_, changed)| *changed).count();
+    let old_count = (names.len() - changed) as u64 + u64::from(original_now.is_some());
+    let new_count = changed as u64 + 1;
+    if changed > 0 && original_now.is_none() ||
+        replacement.hard_link_count()? != new_count ||
+        if original_now.is_some() { original.hard_link_count()? != old_count }
+        else { names[0].0.hard_link_count()? != old_count } {
+        return Err(conflict());
+    }
+    let old = if original_now.is_some() { &original } else { &names[0].0 };
+    if old.linked_security_fingerprint()? != journal.security_fingerprint ||
+        replacement.linked_security_fingerprint()? != journal.security_fingerprint {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+            "linked transaction object security descriptor changed"));
+    }
+    // The verified, unique bound names plus anchor names must account
+    // for every link to either file. A new unadmitted alias is a conflict,
+    // including a link outside the workspace.
+    Ok(LinkedPublicationState { original, replacement, names })
+}
+
+fn recover_linked_redirection(directory: &Path, journal: &mut LinkedRedirectionJournal) -> Result<(), ToolLoopError> {
+    let err = |error: io::Error| ToolLoopError::new("partial_rollback", Some(directory), false)
+        .detail("rawError", error.to_string()).detail("transactionRolledBack", false);
+    journal.validate(directory).map_err(err)?;
+    if !matches!(journal.phase.as_str(), "committed" | "rolledBackVerified") {
+        let state = inspect_linked_publication(journal).map_err(err)?;
+        drop(state);
+        journal.phase = "rollingBack".to_string();
+        journal.persist(directory)?;
+        for index in (0..journal.entries.len()).rev() {
+            // Recheck every name before each restoration. No restoration is
+            // attempted if either set contains an external object or alias.
+            let mut state = inspect_linked_publication(journal).map_err(err)?;
+            if state.names[index].1 {
+                state.names[index].0.rebind_hard_link(&state.original, true).map_err(err)?;
+            }
+        }
+        let state = inspect_linked_publication(journal).map_err(err)?;
+        if state.names.iter().any(|(_, changed)| *changed) {
+            return Err(err(io::Error::other("linked transaction rollback did not restore every name")));
+        }
+        drop(state);
+        journal.phase = "rolledBackVerified".to_string();
+        journal.persist(directory)?;
+    }
+    // Terminal recovery never touches user names, even if another command
+    // has changed them since the commit or verified rollback.
+    discard_link_anchor(&journal.original_anchor).map_err(err)?;
+    discard_link_anchor(&journal.replacement_anchor).map_err(err)?;
+    fs::remove_dir_all(directory).map_err(err)?;
+    Ok(())
+}
+
+pub(crate) fn commit_bound_linked_redirection(
+    store: &Path, targets: &mut [RenameBoundFile], bytes: Vec<u8>,
+) -> Result<(), ToolLoopError> {
+    commit_bound_linked_redirection_inner(store, targets, bytes, None)
+}
+
+#[cfg(test)]
+pub(crate) fn interrupt_bound_linked_redirection_for_test(
+    store: &Path, targets: &mut [RenameBoundFile], bytes: Vec<u8>, after: usize,
+) -> Result<(), ToolLoopError> {
+    commit_bound_linked_redirection_inner(store, targets, bytes, Some(after))
+}
+
+fn commit_bound_linked_redirection_inner(
+    store: &Path, targets: &mut [RenameBoundFile], bytes: Vec<u8>, interrupt_after: Option<usize>,
+) -> Result<(), ToolLoopError> {
+    let err = |error: io::Error| ToolLoopError::new("transaction_prepare_failed", None, true).detail("rawError", error.to_string());
+    if targets.len() < 2 {
+        return Err(err(io::Error::other("linked publication needs a complete alias set")));
+    }
+    let target_count = targets.len();
+    let mut entries = Vec::with_capacity(target_count);
+    for target in targets.iter_mut() {
+        let proof = target.linked_snapshot().map_err(err)?;
+        if target.hard_link_count().map_err(err)? != target_count as u64 ||
+            proof.object.as_ref().is_none_or(|object| object.readonly) ||
+            entries.first().is_some_and(|first: &RenameEntryWitness| first.object != proof.object) {
+            return Err(err(io::Error::new(io::ErrorKind::PermissionDenied, "linked publication target set changed or is read-only")));
+        }
+        entries.push(proof);
+    }
+    // Require an authoritative, complete enumeration again before staging.
+    let normal = |path: &Path| crate::flint::host::normalize_standalone(&path.to_string_lossy());
+    let mut actual = targets[0].linked_names().map_err(err)?.iter().map(|p| normal(p)).collect::<Vec<_>>();
+    actual.sort();
+    let mut expected = entries.iter().map(|e| normal(&e.path)).collect::<Vec<_>>();
+    expected.sort();
+    if actual != expected || expected.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(err(io::Error::other("linked publication membership changed before staging")));
+    }
+
+    let security_fingerprint = targets[0].linked_security_fingerprint().map_err(err)?;
+    let id = Uuid::new_v4().to_string();
+    let directory = store.join(&id);
+    fs::create_dir_all(store).map_err(err)?;
+    fs::create_dir(&directory).map_err(err)?;
+    let first = entries[0].clone();
+    let original_name = format!(".codedweller-{id}.link-original");
+    let replacement_name = format!(".codedweller-{id}.link-replacement");
+    let original_anchor = first.sibling(std::ffi::OsStr::new(&original_name)).map_err(err)?;
+    let mut staged = match targets[0].create_staged_sibling(std::ffi::OsStr::new(&replacement_name)) {
+        Ok(stage) => stage,
+        Err(error) => { let _ = fs::remove_dir_all(&directory); return Err(err(error)); }
+    };
+    let prepared = (|| -> Result<LinkedRedirectionJournal, ToolLoopError> {
+        let (_, old) = linked_snapshot(&original_anchor).map_err(err)?;
+        if old.is_some() { return Err(err(io::Error::other("linked transaction anchor already exists"))); }
+        if staged.linked_security_fingerprint().map_err(err)? != security_fingerprint {
+            return Err(err(io::Error::new(io::ErrorKind::PermissionDenied,
+                "linked replacement would change the original security descriptor")));
+        }
+        staged.write_all_synced(&bytes).map_err(err)?;
+        staged.set_permissions(targets[0].metadata().map_err(err)?.permissions()).map_err(err)?;
+        let replacement_anchor = staged.rename_snapshot().map_err(err)?;
+        let mut original_anchor = original_anchor;
+        original_anchor.object = first.object.clone();
+        let journal = LinkedRedirectionJournal {
+            schema: 1, transaction_id: id, phase: "prepared".to_string(),
+            entries, original_anchor, replacement_anchor, security_fingerprint,
+        };
+        journal.validate(&directory).map_err(err)?;
+        journal.persist(&directory)?;
+        Ok(journal)
+    })();
+    let mut journal = match prepared {
+        Ok(journal) => journal,
+        Err(error) => { let _ = staged.discard(); let _ = fs::remove_dir_all(&directory); return Err(error); }
+    };
+    // Keep the staged link itself as an anchor, rather than consuming it
+    // during the first promotion.
+    drop(staged);
+    let result = (|| -> Result<(), ToolLoopError> {
+        let state = inspect_linked_publication(&journal).map_err(err)?;
+        let mut anchor = state.original;
+        anchor.rebind_hard_link(&state.names[0].0, false).map_err(err)?;
+        drop(anchor);
+        journal.phase = "committing".to_string();
+        journal.persist(&directory)?;
+        for index in 0..targets.len() {
+            let mut state = inspect_linked_publication(&journal).map_err(err)?;
+            if state.names[index].1 {
+                return Err(err(io::Error::other("unexpected promoted alias")));
+            }
+            state.names[index].0.rebind_hard_link(&state.replacement, true).map_err(err)?;
+            if interrupt_after == Some(index + 1) {
+                return Err(ToolLoopError::new("test_interrupted_linked_redirection", Some(&directory), true));
+            }
+        }
+        let state = inspect_linked_publication(&journal).map_err(err)?;
+        if state.names.iter().any(|(_, changed)| !*changed) {
+            return Err(err(io::Error::other("linked publication did not replace every alias")));
+        }
+        for (target, (bound, _)) in targets.iter_mut().zip(state.names) { *target = bound; }
+        journal.phase = "committed".to_string();
+        if let Err(error) = journal.persist(&directory) {
+            journal.phase = "committing".to_string();
+            return Err(error);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if interrupt_after.is_some() && error.code == "test_interrupted_linked_redirection" { return Err(error); }
+        return match recover_linked_redirection(&directory, &mut journal) {
+            Ok(()) => Err(ToolLoopError::new("write_conflict", None, true)
+                .detail("rawError", error.to_string()).detail("transactionRolledBack", true)),
+            Err(recovery) => Err(recovery.detail("originalFailure", error.to_string())
+                .detail("transactionRolledBack", false).detail("recoveryArtifacts", directory.to_string_lossy())),
+        };
+    }
+    recover_linked_redirection(&directory, &mut journal).map_err(|error|
+        error.detail("transactionCommitted", true).detail("recoveryArtifacts", directory.to_string_lossy()))
+}
+
+
 pub(crate) fn recover_incomplete_transactions(
     paths: &crate::paths::CodeDwellerPaths,
 ) -> Result<(), ToolLoopError> {
@@ -2230,6 +3159,74 @@ pub(crate) fn recover_incomplete_transactions(
     for entry in directories.flatten() {
         let directory = entry.path();
         if !directory.is_dir() { continue; }
+        #[cfg(windows)]
+        if directory.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(NATIVE_PLACEHOLDER_PREFIX)) {
+            if let Err(error) = recover_native_placeholder(&directory) {
+                // Keep the original evidence on conflict or a transient
+                // sharing violation. No filename-only compensation.
+                let mut incident = TransactionRecoveryIncident {
+                    transaction_id: directory.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    status: "recoveryDeferred".to_string(),
+                    reason: error.to_string(),
+                    evidence_path: directory.to_string_lossy().into_owned(),
+                    target_paths: Vec::new(),
+                    log_event_id: None,
+                };
+                record_transaction_incident_in_runtime_logs(&mut incident);
+                let _ = fs::write(directory.join("incident.json"), serde_json::to_vec_pretty(&incident).unwrap_or_default());
+            }
+            continue;
+        }
+        let linked = directory.join(LINKED_REDIRECTION_JOURNAL);
+        if linked.exists() {
+            let mut journal = match fs::read(&linked).ok()
+                .and_then(|bytes| serde_json::from_slice::<LinkedRedirectionJournal>(&bytes).ok()) {
+                Some(journal) => journal,
+                None => {
+                    quarantine_transaction(&directory, None, "quarantined", "Invalid linked redirection journal");
+                    continue;
+                }
+            };
+            if let Err(error) = recover_linked_redirection(&directory, &mut journal) {
+                let mut incident = TransactionRecoveryIncident {
+                    transaction_id: journal.transaction_id.clone(),
+                    status: "recoveryDeferred".to_string(),
+                    reason: error.to_string(),
+                    evidence_path: directory.to_string_lossy().into_owned(),
+                    target_paths: journal.entries.iter().map(|e| e.path.to_string_lossy().into_owned()).collect(),
+                    log_event_id: None,
+                };
+                record_transaction_incident_in_runtime_logs(&mut incident);
+                let _ = fs::write(directory.join("incident.json"), serde_json::to_vec_pretty(&incident).unwrap_or_default());
+            }
+            continue;
+        }
+        let redirected = directory.join(REDIRECT_RENAME_JOURNAL);
+        if redirected.exists() {
+            let mut journal = match fs::read(&redirected).ok()
+                .and_then(|bytes| serde_json::from_slice::<RedirectedRenameJournal>(&bytes).ok()) {
+                Some(journal) => journal,
+                None => {
+                    quarantine_transaction(&directory, None, "quarantined", "Invalid redirected rename journal");
+                    continue;
+                }
+            };
+            if let Err(error) = recover_redirected_rename(&directory, &mut journal) {
+                let incident = TransactionRecoveryIncident {
+                    transaction_id: journal.transaction_id.clone(),
+                    status: "recoveryDeferred".to_string(),
+                    reason: error.to_string(),
+                    evidence_path: directory.to_string_lossy().into_owned(),
+                    target_paths: vec![journal.source.path.to_string_lossy().into_owned(),
+                        journal.destination.path.to_string_lossy().into_owned()],
+                    log_event_id: None,
+                };
+                let mut incident = incident;
+                record_transaction_incident_in_runtime_logs(&mut incident);
+                let _ = fs::write(directory.join("incident.json"), serde_json::to_vec_pretty(&incident).unwrap_or_default());
+            }
+            continue;
+        }
         let journal_path = transaction_journal_path(&directory);
         let mut journal = match fs::read(&journal_path)
             .ok()
@@ -11591,8 +12588,10 @@ gamma
             assert!(output.status.success(), "git {args:?} failed");
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "t@e.test"]);
-        git(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "x\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);
@@ -11723,8 +12722,10 @@ gamma
             assert!(output.status.success(), "git {args:?} failed");
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "t@e.test"]);
-        git(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "x\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);
