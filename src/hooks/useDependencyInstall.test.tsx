@@ -115,6 +115,6 @@ test("uninstall calls the shared backend and refreshes state", async () => {
 
 test("runtime license agreement is explicitly conveyed to the native installer", async () => {
   await mount("llama-runtime");
-  await act(async () => { await current.install(true); });
-  expect(mocks.install).toHaveBeenCalledExactlyOnceWith("llama-runtime", true);
+  await act(async () => { await current.install("a".repeat(64)); });
+  expect(mocks.install).toHaveBeenCalledExactlyOnceWith("llama-runtime", "a".repeat(64));
 });

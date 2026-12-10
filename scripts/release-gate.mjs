@@ -37,6 +37,7 @@ const MSYS_SMOKE = join(ROOT, "scripts", "windows-release-msys-smoke.mjs");
 const MSYS_SHIM_BUILD = join(ROOT, "scripts", "build-msys-shim.mjs");
 const CURATED_GGUF_VERIFY = join(ROOT, "scripts", "verify-curated-gguf.mjs");
 const PUBLISHED_LLAMA_VERIFY = join(ROOT, "scripts", "verify-published-llama-runtime.mjs");
+const RUNTIME_DOWNLOAD_GATE_VERIFY = join(ROOT, "scripts", "runtime-download-gate", "verify-live.mjs");
 const CURATED_INFERENCE_CERTIFY = join(ROOT, "scripts", "certify-curated-inference.mjs");
 const REPORT = join(BUNDLE_DIR, "release-gate.json");
 const args = new Set(process.argv.slice(2).filter((arg) => arg !== "--"));
@@ -50,7 +51,7 @@ if (unknown.length) {
 const phases = [
   ["preflight", "native Windows x64, clean Git revision, Bun/Rust prerequisites, release UI harness"],
   ["gguf", "Hugging Face live verification: 20 curated Explorer picks each have complete GGUF weight files"],
-  ["llama", "match all five published runtime manifests against the verified release lock"],
+  ["llama", "match all five published runtime manifests and enforce exact download terms on actual CDN"],
   ["inference", "OPTIONAL full 20-model execution certification on a provisioned test host (not a release requirement)"],
   ["frontend", "bun run test (all bun:test and Vitest files)"],
   ["rust", "build pinned x64 MSYS shim and debug app runner; cargo test --locked --all-targets; mandatory privileged file symlink witness"],
@@ -205,6 +206,7 @@ async function preflight() {
   assert(existsSync(join(ROOT, "src-tauri/msys-shim/section-probe/build.ts")), "mandatory MSYS section ACL probe builder missing");
   assert(existsSync(join(ROOT, "src-tauri/msys-shim/section-probe/section_probe.cpp")), "mandatory MSYS section ACL probe source missing");
   assert(existsSync(CURATED_GGUF_VERIFY), `mandatory curated GGUF check missing: ${CURATED_GGUF_VERIFY}`);
+  assert(existsSync(RUNTIME_DOWNLOAD_GATE_VERIFY), "mandatory live runtime download gate verification missing");
   assert(existsSync(PUBLISHED_LLAMA_VERIFY), `mandatory published llama.cpp check missing: ${PUBLISHED_LLAMA_VERIFY}`);
   assert(existsSync(CURATED_INFERENCE_CERTIFY), `real 20-model GGUF inference certification harness missing: ${CURATED_INFERENCE_CERTIFY}`);
   assert(existsSync(join(ROOT, "scripts", "run-tests.mjs")), "complete frontend test runner is missing");
@@ -374,6 +376,7 @@ async function main() {
   // backend. A tested CUDA-only candidate does not cover CPU/Vulkan/ROCm/SYCL.
   await run("verify published llama.cpp runtimes", "bun",
     [PUBLISHED_LLAMA_VERIFY], { timeoutMs: 150_000 });
+  await run("live runtime vendor download gate", "bun", [RUNTIME_DOWNLOAD_GATE_VERIFY], { timeoutMs: 240_000 });
   const curatedInference = await certifyCuratedInference();
 
   // Once a real release run starts, a previous green report cannot survive

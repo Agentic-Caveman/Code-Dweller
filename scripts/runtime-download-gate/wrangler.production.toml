@@ -1,0 +1,11 @@
+name = "codedweller-runtime-terms"
+main = "entry.mjs"
+compatibility_date = "2026-12-10"
+workers_dev = false
+preview_urls = false
+[[routes]]
+pattern = "dl.agenticcaveman.com/llama/*"
+zone_name = "agenticcaveman.com"
+[[r2_buckets]]
+binding = "RUNTIME_BUCKET"
+bucket_name = "codedweller-downloads"

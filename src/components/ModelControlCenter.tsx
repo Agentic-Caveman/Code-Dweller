@@ -59,7 +59,7 @@ import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel, inf
 import type { FrontierPrice } from "../ipc/frontier";
 import { connectTavily, disconnectTavily, getTavilyState, type TavilyIntegrationState } from "../ipc/tavily";
 import { connectBrave, disconnectBrave, getBraveState, type WebSearchIntegrationState } from "../ipc/webSearch";
-import { dependencyAttributions, type DepAttribution } from "../ipc/deps";
+import { dependencyAttributions, runtimeDownloadTerms, type RuntimeDownloadTerms, type DepAttribution } from "../ipc/deps";
 import { useDependencyInstall, formatDepProgress } from "../hooks/useDependencyInstall";
 import { ProviderLogo } from "./model/ProviderLogo";
 import clineLogo from "../assets/cline.svg";
@@ -4011,7 +4011,19 @@ function DependencyInstallCard({
   const dep = useDependencyInstall(componentId);
   const requiresVendorTerms = componentId === "llama-runtime";
   const [acceptedVendorTerms, setAcceptedVendorTerms] = useState(false);
-  const installBlocked = dep.installing || (requiresVendorTerms && (!acceptedVendorTerms || attributions.length === 0));
+  const [reviewedTerms, setReviewedTerms] = useState<RuntimeDownloadTerms | null>(null);
+  const [termsError, setTermsError] = useState("");
+  const [termsLoading, setTermsLoading] = useState(false);
+  const reviewTerms = async () => {
+    setAcceptedVendorTerms(false);
+    setReviewedTerms(null);
+    setTermsError("");
+    setTermsLoading(true);
+    try { setReviewedTerms(await runtimeDownloadTerms()); }
+    catch (error) { setTermsError(String(error)); }
+    finally { setTermsLoading(false); }
+  };
+  const installBlocked = dep.installing || (requiresVendorTerms && (!acceptedVendorTerms || !reviewedTerms || termsLoading));
   const stateKnown = dep.installed !== null && !dep.stateLoading;
   const tone: Tone = dep.installed === true ? "green" : "muted";
   // Ask whether a newer build is published once the card is actually on screen.
@@ -4025,8 +4037,9 @@ function DependencyInstallCard({
   const handleInstall = () => {
     if (installBlocked) return;
     if (requiresVendorTerms) {
+      if (!reviewedTerms) return;
       setAcceptedVendorTerms(false);
-      void dep.install(true).catch(() => undefined);
+      void dep.install(reviewedTerms.acceptanceSha256).catch(() => undefined);
     } else {
       void dep.install().catch(() => undefined);
     }
@@ -4097,17 +4110,26 @@ function DependencyInstallCard({
           )}
           {attributions.map((entry) => <AttributionLine key={entry.name} attribution={entry} />)}
           {requiresVendorTerms && (
-            <div className="mt-2 flex flex-wrap gap-2 text-meta text-[var(--mode-accent)]">
-              <button type="button" className="underline" onClick={() => void openUrl("https://www.intel.com/content/www/us/en/content-details/777700/intel-end-user-license-agreement-for-developer-tools-august-2024.html").catch(() => undefined)}>Intel Developer Tools EULA</button>
-              <button type="button" className="underline" onClick={() => void openUrl("https://www.intel.com/content/www/us/en/content-details/749362/intel-simplified-software-license-version-october-2022.html").catch(() => undefined)}>Intel Simplified Software License</button>
+            <div className="mt-3 text-meta text-[var(--text-secondary)]" data-runtime-download-terms="true">
+              <SmallButton tone="muted" disabled={dep.installing || termsLoading} onClick={() => void reviewTerms()}>
+                {termsLoading ? "Loading terms..." : reviewedTerms ? "Refresh download terms" : "Review download terms"}
+              </SmallButton>
+              {termsError && <p role="alert" className="mt-2 text-[var(--status-red)]">{termsError}</p>}
+              {reviewedTerms && <>
+                <p className="mono mt-2">{reviewedTerms.lane} / {reviewedTerms.version}</p>
+                <p className="mt-2 whitespace-pre-wrap">{reviewedTerms.agreement}</p>
+                <div className="mt-2 flex flex-wrap gap-2 text-[var(--mode-accent)]">
+                  {reviewedTerms.noticeLinks.map((notice) => (
+                    <button key={notice.url} type="button" className="underline" onClick={() => void openUrl(notice.url).catch(() => undefined)}>{notice.name}</button>
+                  ))}
+                </div>
+                <label className="mt-3 flex items-start gap-2">
+                  <input type="checkbox" checked={acceptedVendorTerms} disabled={dep.installing || termsLoading}
+                    data-runtime-vendor-terms-acceptance="true" onChange={(event) => setAcceptedVendorTerms(event.target.checked)} />
+                  <span>I have reviewed and accept this exact runtime download agreement for the separately licensed vendor libraries.</span>
+                </label>
+              </>}
             </div>
-          )}
-          {requiresVendorTerms && (
-            <label className="mt-3 flex items-start gap-2 text-meta text-[var(--text-secondary)]">
-              <input type="checkbox" checked={acceptedVendorTerms} disabled={dep.installing || attributions.length === 0}
-                data-runtime-vendor-terms-acceptance="true" onChange={(event) => setAcceptedVendorTerms(event.target.checked)} />
-              <span>I agree to the applicable vendor terms linked above for the separately licensed runtime libraries, including preservation of notices, redistribution restrictions, applicable proprietary-library reverse-engineering restrictions, and vendor limitations of liability. This agreement does not limit my rights under the AGPL or MIT licenses.</span>
-            </label>
           )}
         </div>
         <div className="flex max-w-full shrink-0 flex-wrap gap-1">

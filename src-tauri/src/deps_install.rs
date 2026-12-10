@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
@@ -869,12 +869,166 @@ fn resolve_manifest_source(
     Some((lane, url))
 }
 
+
+const RUNTIME_DOWNLOAD_ORIGIN: &str = "https://dl.agenticcaveman.com";
+const RUNTIME_TERMS_HEADER: &str = "X-Code-Dweller-Runtime-Terms-Accepted";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeNoticeLink {
+    name: String,
+    url: String,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeTermsDocument {
+    schema: u32,
+    agreement_version: String,
+    lane: String,
+    version: String,
+    manifest_sha256: String,
+    agreement: String,
+    notice_links: Vec<RuntimeNoticeLink>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeDownloadTerms {
+    #[serde(flatten)]
+    document: RuntimeTermsDocument,
+    acceptance_sha256: String,
+}
+
+fn runtime_terms_error(message: impl Into<String>) -> CommandError {
+    CommandError::ModelControlFailed(message.into())
+}
+
+fn valid_runtime_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn runtime_version_prefix(lane: &str, version: &str) -> CommandResult<String> {
+    if !matches!(lane, "cuda" | "cpu" | "vulkan" | "sycl" | "rocm")
+        || !version.strip_prefix(&format!("{lane}-")).is_some_and(|suffix| {
+            suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+        return Err(runtime_terms_error("Runtime version does not have an approved immutable identity"));
+    }
+    Ok(format!("{RUNTIME_DOWNLOAD_ORIGIN}/llama/{lane}/{version}/"))
+}
+
+// Validate every transfer before the current installed runtime is removed.
+// In particular, an acceptance digest must never be sent to another host,
+// to a redirect destination, or to an unreviewed version.
+fn validate_runtime_transfer_urls(manifest: &Manifest, lane: &str) -> CommandResult<HashMap<String, String>> {
+    let prefix = runtime_version_prefix(lane, &manifest.version)?;
+    let lane_prefix = format!("llama/{lane}/");
+    let mut urls = HashMap::new();
+    let mut destinations = std::collections::HashSet::new();
+    for file in &manifest.files {
+        let dest = file.dest.as_deref().ok_or_else(|| runtime_terms_error("Runtime file missing destination"))?;
+        let rel = if dest == "LICENSE.llama.cpp.txt" { dest } else {
+            dest.strip_prefix(&lane_prefix).ok_or_else(|| runtime_terms_error("Runtime file belongs to another lane"))?
+        };
+        if rel.split('/').any(|part| part.is_empty() || part == "." || part == ".." ||
+            !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)))
+            || !destinations.insert(dest.to_ascii_lowercase()) || !valid_runtime_digest(&file.sha256)
+            || file.archive.is_some() {
+            return Err(runtime_terms_error("Invalid runtime file path, hash, or archive"));
+        }
+        let mut add = |url: &str, expected: String, digest: &str| -> CommandResult<()> {
+            if url != expected || !valid_runtime_digest(digest) || urls.insert(url.to_string(), digest.to_string()).is_some() {
+                return Err(runtime_terms_error("Runtime download is not an exact immutable object in the reviewed manifest"));
+            }
+            Ok(())
+        };
+        match (&file.url, &file.parts) {
+            (Some(url), None) => add(url, format!("{prefix}{rel}"), &file.sha256)?,
+            (None, Some(parts)) if parts.len() >= 2 => {
+                for (i, part) in parts.iter().enumerate() {
+                    add(&part.url, format!("{prefix}parts/{rel}.part{i}"), &part.sha256)?;
+                }
+            }
+            _ => return Err(runtime_terms_error("Invalid runtime download entry")),
+        }
+    }
+    if urls.is_empty() { return Err(runtime_terms_error("Empty runtime manifest")); }
+    Ok(urls)
+}
+
+fn runtime_http_client() -> CommandResult<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .user_agent(DOWNLOAD_USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60 * 60))
+        .build().map_err(|error| runtime_terms_error(format!("Runtime HTTP client: {error}")))
+}
+
+fn runtime_http_bytes(client: &reqwest::blocking::Client, url: &str, max_bytes: u64) -> CommandResult<Vec<u8>> {
+    let response = client.get(url).timeout(Duration::from_secs(30)).send()
+        .map_err(|error| runtime_terms_error(format!("Runtime agreement lookup failed: {error}")))?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(runtime_terms_error(format!("Runtime agreement lookup returned HTTP {}. No runtime files were changed.", response.status())));
+    }
+    let mut bytes = Vec::new();
+    response.take(max_bytes + 1).read_to_end(&mut bytes).map_err(io_error)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(runtime_terms_error("Runtime agreement metadata is too large"));
+    }
+    Ok(bytes)
+}
+
+fn resolve_runtime_terms(
+    client: &reqwest::blocking::Client, lane: &str, manifest_url: &str,
+) -> CommandResult<(Manifest, RuntimeDownloadTerms)> {
+    let manifest_bytes = runtime_http_bytes(client, manifest_url, 16 * 1024 * 1024)?;
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|error| runtime_terms_error(format!("Invalid runtime manifest: {error}")))?;
+    let urls = validate_runtime_transfer_urls(&manifest, lane)?;
+    let prefix = runtime_version_prefix(lane, &manifest.version)?;
+    let bytes = runtime_http_bytes(client, &format!("{prefix}terms.json"), 1024 * 1024)?;
+    let document: RuntimeTermsDocument = serde_json::from_slice(&bytes)
+        .map_err(|error| runtime_terms_error(format!("Invalid runtime download agreement: {error}")))?;
+    if document.schema != 1 || document.agreement_version.is_empty()
+        || document.lane != lane || document.version != manifest.version
+        || document.manifest_sha256 != hex_lower(&Sha256::digest(&manifest_bytes))
+        || document.agreement.trim().is_empty() || document.notice_links.is_empty()
+        || document.notice_links.iter().any(|link| {
+            !(link.name.starts_with("LICENSE") || link.name.starts_with("NOTICE-") || link.name == "THIRD-PARTY-RUNTIME-NOTICES.txt")
+                || link.url != format!("{prefix}{}", link.name)
+                || urls.get(&link.url) != Some(&link.sha256)
+        }) {
+        return Err(runtime_terms_error("Download agreement does not match the exact runtime manifest. Review the published runtime again."));
+    }
+    Ok((manifest, RuntimeDownloadTerms { document, acceptance_sha256: hex_lower(&Sha256::digest(&bytes)) }))
+}
+
+#[tauri::command]
+pub async fn runtime_download_terms(app: AppHandle, paths: State<'_, CodeDwellerPaths>) -> CommandResult<RuntimeDownloadTerms> {
+    let (lane, url) = resolve_manifest_source(&app, paths.inner(), ManifestComponent::LlamaRuntime)
+        .ok_or_else(|| runtime_terms_error("Could not determine runtime lane"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = runtime_http_client()?;
+        resolve_runtime_terms(&client, &lane, &url).map(|(_, terms)| terms)
+    }).await.map_err(|error| runtime_terms_error(format!("Runtime agreement task: {error}")))?
+}
+
+fn check_reviewed_runtime_terms(accepted: &str, terms: &RuntimeDownloadTerms) -> CommandResult<()> {
+    if !valid_runtime_digest(accepted) || accepted != terms.acceptance_sha256 {
+        return Err(runtime_terms_error("Runtime download agreement changed. Review the exact current agreement before installing; the previous runtime was not changed."));
+    }
+    Ok(())
+}
+
 pub fn install_manifest_component(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     component: ManifestComponent,
+    accepted_sha256: &str,
 ) -> CommandResult<()> {
-    let result = install_manifest_inner(app, paths, component);
+    let result = install_manifest_inner(app, paths, component, accepted_sha256);
     if let Err(error) = &result {
         let mut progress = DepInstallProgress::new(component.id(), "failed");
         progress.message = Some(format!("{error:?}"));
@@ -887,6 +1041,7 @@ fn install_manifest_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     component: ManifestComponent,
+    accepted_sha256: &str,
 ) -> CommandResult<()> {
     let id = component.id();
     emit_progress(app, &DepInstallProgress::new(id, "resolving"));
@@ -898,29 +1053,10 @@ fn install_manifest_inner(
             "could not determine a runtime lane for {id}; nothing to install"
         ))
     })?;
+    let client = runtime_http_client()?;
+    let (manifest, terms) = resolve_runtime_terms(&client, &lane, &manifest_url)?;
+    check_reviewed_runtime_terms(accepted_sha256, &terms)?;
     let lane = Some(lane);
-
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(DOWNLOAD_USER_AGENT)
-        .timeout(Duration::from_secs(60 * 60))
-        .build()
-        .map_err(|error| CommandError::ModelControlFailed(format!("deps http client: {error}")))?;
-
-    let manifest: Manifest = client
-        .get(&manifest_url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| {
-            CommandError::ModelControlFailed(format!(
-                "could not fetch install manifest for {id}: {error}"
-            ))
-        })?
-        .json()
-        .map_err(|error| {
-            CommandError::ModelControlFailed(format!(
-                "install manifest for {id} was invalid: {error}"
-            ))
-        })?;
 
     // Fresh install into a clean dir so a re-install/upgrade never leaves stale
     // files behind. The marker is written last, so an interrupted install reads
@@ -940,9 +1076,9 @@ fn install_manifest_inner(
         let partial = dir.join(format!(".{}.partial", label.replace(['/', '\\'], "_")));
         let sha = match (&file.parts, &file.url) {
             (Some(parts), _) if !parts.is_empty() => {
-                download_parts_and_hash(app, &client, id, parts, &partial, &label)?
+                download_parts_and_hash(app, &client, id, parts, &partial, &label, accepted_sha256)?
             }
-            (_, Some(url)) => download_and_hash(app, &client, id, url, &partial, &label)?,
+            (_, Some(url)) => download_and_hash(app, &client, id, url, &partial, &label, accepted_sha256)?,
             _ => {
                 return Err(CommandError::ModelControlFailed(format!(
                     "manifest entry {label} has neither a url nor parts"
@@ -1017,15 +1153,20 @@ fn download_and_hash(
     url: &str,
     destination: &Path,
     label: &str,
+    accepted_sha256: &str,
 ) -> CommandResult<String> {
     let mut response = client
         .get(url)
+        .header(RUNTIME_TERMS_HEADER, accepted_sha256)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
         .map_err(|error| {
             CommandError::ModelControlFailed(format!("download failed for {label}: {error}"))
         })?;
 
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(runtime_terms_error(format!("Unexpected runtime download status {}", response.status())));
+    }
     let mut file = fs::File::create(destination).map_err(io_error)?;
     let mut hasher = Sha256::new();
     let mut progress = DepInstallProgress::new(component_id, "downloading");
@@ -1061,6 +1202,7 @@ fn download_parts_and_hash(
     parts: &[ManifestPart],
     destination: &Path,
     label: &str,
+    accepted_sha256: &str,
 ) -> CommandResult<String> {
     let mut file = fs::File::create(destination).map_err(io_error)?;
     let mut whole = Sha256::new();
@@ -1072,6 +1214,7 @@ fn download_parts_and_hash(
     for (index, part) in parts.iter().enumerate() {
         let mut response = client
             .get(&part.url)
+            .header(RUNTIME_TERMS_HEADER, accepted_sha256)
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|error| {
@@ -1079,6 +1222,9 @@ fn download_parts_and_hash(
                     "download failed for {label} part {index}: {error}"
                 ))
             })?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(runtime_terms_error(format!("Unexpected runtime download status {}", response.status())));
+        }
         let mut part_hasher = Sha256::new();
         loop {
             let read = std::io::Read::read(&mut response, &mut buffer).map_err(io_error)?;
@@ -1744,8 +1890,8 @@ pub(crate) fn install_voice_component(
     result
 }
 
-fn require_runtime_vendor_terms(component: ManagedDependency, accepted: Option<bool>) -> CommandResult<()> {
-    if component == ManagedDependency::LlamaRuntime && accepted != Some(true) {
+fn require_runtime_vendor_terms(component: ManagedDependency, accepted: Option<&str>) -> CommandResult<()> {
+    if component == ManagedDependency::LlamaRuntime && !accepted.is_some_and(valid_runtime_digest) {
         return Err(CommandError::ModelControlFailed(
             "Review and accept the applicable third-party runtime license terms before installation. Code Dweller's AGPL rights are unchanged.".into(),
         ));
@@ -1760,10 +1906,10 @@ pub fn install_dependency(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     id: String,
-    runtime_vendor_terms_accepted: Option<bool>,
+    runtime_vendor_terms_accepted_sha256: Option<String>,
 ) -> CommandResult<()> {
     let component = registered_dependency(&id)?;
-    require_runtime_vendor_terms(component, runtime_vendor_terms_accepted)?;
+    require_runtime_vendor_terms(component, runtime_vendor_terms_accepted_sha256.as_deref())?;
     if component.install_mode() == "reviewed" {
         return Err(CommandError::ModelControlFailed(
             "Flint LSP installation requires the existing operator-reviewed plan/apply flow".into(),
@@ -1773,7 +1919,7 @@ pub fn install_dependency(
     tauri::async_runtime::spawn_blocking(move || {
         let _ = match component {
             ManagedDependency::LlamaRuntime => {
-                install_manifest_component(&app, &paths, ManifestComponent::LlamaRuntime)
+                install_manifest_component(&app, &paths, ManifestComponent::LlamaRuntime, runtime_vendor_terms_accepted_sha256.as_deref().unwrap_or_default())
             }
             ManagedDependency::MessagingBridge => crate::messaging::install_bridge(&app, &paths),
             ManagedDependency::Parakeet | ManagedDependency::Kokoro | ManagedDependency::OmniVoice => {
@@ -2164,13 +2310,37 @@ mod tests {
 
     #[test]
     fn runtime_install_requires_explicit_vendor_terms_acceptance() {
-        for accepted in [None, Some(false)] {
+        for accepted in [None, Some("false"), Some("a")] {
             assert!(require_runtime_vendor_terms(ManagedDependency::LlamaRuntime, accepted).is_err());
             assert!(require_runtime_vendor_terms(ManagedDependency::MessagingBridge, accepted).is_ok());
             assert!(require_runtime_vendor_terms(ManagedDependency::Parakeet, accepted).is_ok());
             assert!(require_runtime_vendor_terms(ManagedDependency::LspRust, accepted).is_ok());
         }
-        assert!(require_runtime_vendor_terms(ManagedDependency::LlamaRuntime, Some(true)).is_ok());
+        assert!(require_runtime_vendor_terms(ManagedDependency::LlamaRuntime, Some(&"a".repeat(64))).is_ok());
+    }
+
+    #[test]
+    fn runtime_transfer_scope_and_terms_are_exact() {
+        let hash = "a".repeat(64);
+        let version = "cuda-0123456789ab";
+        let make = |url: &str| Manifest {
+            version: version.into(), upstream_tag: Some("v1.1.1".into()),
+            files: vec![ManifestFile { url: Some(url.into()), sha256: hash.clone(),
+                dest: Some("llama/cuda/cudart64_13.dll".into()), archive: None, parts: None }],
+        };
+        let url = format!("{RUNTIME_DOWNLOAD_ORIGIN}/llama/cuda/{version}/cudart64_13.dll");
+        assert!(validate_runtime_transfer_urls(&make(&url), "cuda").is_ok());
+        for bad in [url.replace("dl.agenticcaveman.com", "example.com"),
+            format!("{url}?accepted=true"), url.replace(version, "cuda-aaaaaaaaaaaa"),
+            url.replace("/cuda/", "/sycl/"), url.replace("https:", "http:")] {
+            assert!(validate_runtime_transfer_urls(&make(&bad), "cuda").is_err());
+        }
+        let terms = RuntimeDownloadTerms { document: RuntimeTermsDocument {
+            schema: 1, agreement_version: "test".into(), lane: "cuda".into(), version: version.into(),
+            manifest_sha256: hash.clone(), agreement: "fixture".into(), notice_links: vec![],
+        }, acceptance_sha256: hash.clone() };
+        assert!(check_reviewed_runtime_terms(&hash, &terms).is_ok());
+        assert!(check_reviewed_runtime_terms(&"b".repeat(64), &terms).is_err());
     }
 
     #[test]

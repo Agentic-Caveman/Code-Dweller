@@ -1,0 +1,17 @@
+# Optional runtime distribution gate
+
+The public R2 bucket serves both application updates and llama.cpp runtime artifacts. Only the `dl.agenticcaveman.com/llama/*` Worker route is in scope. No account, client secret, device fingerprint, or AGPL license change is required. The header is an explicit versioned agreement declaration, not authentication or proof of identity. Do not represent this as DRM or an assurance of vendor legal approval.
+
+Generate the catalog from the reviewed **exact five-lane release lock and staged manifest bytes** using:
+
+```
+bun scripts/runtime-download-gate/policy.mjs <lock> <package-dir> <deployment-dir>
+```
+
+Copy `worker.mjs`, `entry.mjs`, and both checked-in Wrangler configuration templates into the deployment directory. Run Wrangler with `--config wrangler.staging.toml` for staging only; the R2 binding is read-only in the handler. Deploy to a staging Worker with no production route; verify anonymous HEAD/GET/range denial, exact accepted digest, wrong version/digest denial, manifest and notices public, and unrelated updater endpoints unaffected. Production cutover requires explicit authorization for the temporary inability of old clients to perform new optional runtime installs. Do not upload new proprietary objects to the public bucket before the production route is attached and fail-closed behavior verified. Use `wrangler.production.toml` only during that authorized cutover, verify the route has request-limit fail-open disabled, and verify existing updater URLs still work. Keep `r2.dev` disabled and audit all custom domains and routes. Do not configure an exception route. Verify denial on actual legacy raw DLL URLs and split parts after activation, not only the new package.
+
+The app obtains the terms for the selected live manifest, displays the exact text and original notices before acceptance, and rechecks the manifest/terms digest before removing an existing install. Each download sends the accepted digest to the pinned origin only. Unknown legacy vendor objects fail closed; old app versions cannot newly install/reinstall them once the route is attached. Existing local runtimes and application updates are unaffected. Legacy open-source files remain separately available where identified. If the release gate must pass before the updated installer can be published, an authorized temporary interruption of old-client runtime installation is unavoidable; existing local runtimes continue to work. Do not treat a staging pass as permission to break live installs. No old objects need to be deleted.
+
+Direct clients must review the publicly available exact `terms.json` and affirmatively send its SHA-256 in `X-Code-Dweller-Runtime-Terms-Accepted` only as part of installing the Code Dweller runtime. A raw link, query parameter, or user-agent is not acceptance. An open-source client cannot prove its identity; the agreement and application-specific distribution scope are contractual, not a technical claim that unauthorized clients are impossible.
+
+At each vendor-version or manifest change, review the agreement text and notices against the actual distribution grants, update the exact manifest SHA-256 entries in reviewed-manifests.json, and regenerate the catalog. Keep already approved artifact entries if they remain authorized and supported. Never reuse a digest for changed terms or manifests. Public release verification must check the live Worker behavior independently of the local manifest gate.

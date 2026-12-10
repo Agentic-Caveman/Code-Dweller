@@ -76,12 +76,16 @@ The selected backend may include these separately licensed components:
 | Microsoft Visual C++ runtime and OpenMP (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `vcomp140.dll`) | Microsoft Corporation; [Visual C++ Runtime terms](https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/) and [Visual Studio redistribution conditions](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution). Only unmodified permitted redistributables are eligible. |
 | LLVM OpenMP (`libomp.dll` or other applicable LLVM OpenMP runtime) | LLVM contributors; [LLVM license](https://llvm.org/docs/DeveloperPolicy.html#new-llvm-project-license-framework). The applicable license and exceptions are included with the runtime when distributed. |
 
-Before installing, reinstalling or upgrading the managed runtime, the application
-requires agreement to the applicable linked vendor terms for the separately
-licensed binaries. Preserve their original notices and comply with their
-redistribution restrictions; those requirements are confined to the third-party
-binaries and do not alter AGPL or MIT rights. Any redistribution of vendor
-binaries requires its own applicable grant and downstream terms.
+Before installing, reinstalling or upgrading the managed runtime, review the
+exact artifact-specific download agreement and original notices. The managed
+installer must transmit affirmative acceptance of that agreement's SHA-256 for
+the reviewed immutable manifest. The runtime download gateway requires the same
+declaration for proprietary vendor binaries, not for public notices, the
+application, source code or independently licensed open-source files. No
+account, identity check or new first-party license restriction applies.
+Preserve vendor notices and comply with the applicable redistribution grants
+and protective downstream terms; those conditions apply only to the separately
+licensed vendor materials.
 Each new published runtime must carry its exact upstream MIT license, applicable
 vendor license texts, copyright and third-party notices, and a component-specific
 notice inventory. The installer verifies these files with the binary hashes.

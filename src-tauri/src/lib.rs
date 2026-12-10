@@ -581,6 +581,7 @@ pub fn run() {
             tts::tts_install_engine,
             deps_install::dependency_state,
             deps_install::check_dependency_update,
+            deps_install::runtime_download_terms,
             deps_install::install_dependency,
             deps_install::uninstall_dependency,
             deps_install::dependency_attributions,
