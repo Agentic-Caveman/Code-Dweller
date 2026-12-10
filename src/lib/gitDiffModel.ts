@@ -155,10 +155,40 @@ export function buildGitDiffRows(lines: GitDiffLine[]): GitDiffRow[] {
  */
 export function parseGitDiffLines(diff: string): GitDiffLine[] {
   if (!diff.trim()) return [];
+  let oldRemaining = 0;
+  let newRemaining = 0;
   return diff
     .replace(/\r?\n$/, "")
     .split(/\r?\n/)
-    .map((text) => ({ type: classifyDiffLine(text), text }));
+    .map((text) => {
+      const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(text);
+      if (hunk) {
+        oldRemaining = Number(hunk[1] ?? 1);
+        newRemaining = Number(hunk[2] ?? 1);
+        return { type: "hunk", text };
+      }
+      // Within a hunk, "--- " or "+++ " may be real source code, not
+      // file headers. Honor the declared ranges before testing metadata.
+      if (oldRemaining > 0 || newRemaining > 0) {
+        if (text.startsWith("-") && oldRemaining > 0) {
+          oldRemaining--;
+          return { type: "rem", text };
+        }
+        if (text.startsWith("+") && newRemaining > 0) {
+          newRemaining--;
+          return { type: "add", text };
+        }
+        if (text.startsWith(" ") && oldRemaining > 0 && newRemaining > 0) {
+          oldRemaining--;
+          newRemaining--;
+          return { type: "ctx", text };
+        }
+        if (!text.startsWith("\\ No newline")) {
+          oldRemaining = newRemaining = 0;
+        }
+      }
+      return { type: classifyDiffLine(text), text };
+    });
 }
 
 /**
@@ -222,8 +252,8 @@ export function parseGitDiffFiles(diff: string): GitDiffFile[] {
     const hunks = lines.filter((line) => line.type !== "meta");
     const header = lines.find((line) => line.text.startsWith("diff --git "))?.text;
     let [oldPath, newPath] = header ? diffHeaderPaths(header) : [null, null];
-    const oldHeader = lines.find((line) => line.text.startsWith("--- "));
-    const newHeader = lines.find((line) => line.text.startsWith("+++ "));
+    const oldHeader = metadata.find((line) => line.text.startsWith("--- "));
+    const newHeader = metadata.find((line) => line.text.startsWith("+++ "));
     if (oldHeader) oldPath = decodeGitPath(oldHeader.text.slice(4));
     if (newHeader) newPath = decodeGitPath(newHeader.text.slice(4));
     const renameFrom = lines.find((line) => line.text.startsWith("rename from "));

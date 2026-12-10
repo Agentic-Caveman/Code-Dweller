@@ -11,7 +11,7 @@ mock.module("@tauri-apps/api/event", () => ({
   once: async () => () => undefined,
 }));
 
-const { IntegrationSectionContent, PlacementRecoveryDialog, requestMccLoadCancellation } = await import("./ModelControlCenter");
+const { IntegrationSectionContent, PlacementRecoveryDialog, RecommendedMinimumControl, requestMccLoadCancellation } = await import("./ModelControlCenter");
 const { Dropdown } = await import("./ui/Dropdown");
 const { useExtensionsStore } = await import("../stores/extensionsStore");
 
@@ -107,6 +107,7 @@ test("placement recovery keeps RAM opt-in, exposes mmap, and applies edits only 
         modelName: "Inkling",
         profile: { gpuLayersMode: "adaptive", kvMode: "reserved", parallel: 4,
           contextPerSlot: 65536, ctxSize: 262144, cacheTypeK: "f16", cacheTypeV: "f16", adaptiveRamOffload: false, adaptiveRamMode: "aggressive" },
+        failureStatus: "no_feasible_placement",
         nearMiss: { split: [15,10], deficitBytes: 1200*1048576,
           availableBytes: 24000*1048576, weightBound: true,
           devices: [{ device: 0, requiredBytes: 16200*1048576, availableBytes: 15000*1048576, deficitBytes: 1200*1048576 }] },
@@ -161,6 +162,7 @@ test("actual allocation recovery identifies constrained PCI devices and preserve
         modelName: "Qwen MTP",
         profile: { gpuLayersMode: "adaptive", kvMode: "unified", ctxSize: 8192,
           cacheTypeK: "q8_0", cacheTypeV: "q8_0", adaptiveRamOffload: false, mmap: true },
+        failureStatus: "no_feasible_placement",
         nearMiss: { split: [64,2], deficitBytes: Math.floor(118.435*1048576),
           availableBytes: (15037+1062)*1048576, weightBound: false, actualAllocationBound: true,
           devices: [{ device: 0, pci: [0,1,0,0], requiredBytes: 10000*1048576,
@@ -199,4 +201,60 @@ test("actual allocation recovery identifies constrained PCI devices and preserve
     if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument);
     else Reflect.deleteProperty(globalThis, "document");
   }
+});
+
+
+test("unresolved calibration offers recovery without inventing a VRAM deficit", async () => {
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", { configurable: true, value: {
+    addEventListener() {}, removeEventListener() {},
+  }});
+  const updates: unknown[] = [];
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(PlacementRecoveryDialog, {
+        modelName: "Qwen4 MTP",
+        profile: { gpuLayersMode: "adaptive", kvMode: "unified", ctxSize: 59904,
+          cacheTypeK: "q8_0", cacheTypeV: "q8_0", adaptiveRamOffload: false, mmap: false },
+        failureStatus: "calibration_failed",
+        failureDetail: "Full-GPU feasibility is unresolved; insufficient capacity is not proven",
+        nearMiss: null,
+        onClose: () => undefined,
+        onApply: async patch => { updates.push(patch); },
+      }));
+    });
+    const root = renderer!.root;
+    const rendered = JSON.stringify(renderer!.toJSON());
+    expect(rendered).toContain("insufficient capacity is not proven");
+    expect(rendered).toContain("A VRAM shortfall has not been quantified");
+    expect(rendered).not.toContain("short of available VRAM");
+    expect(root.findAllByProps({ "data-placement-recovery-devices": true })).toHaveLength(0);
+    expect(root.findByProps({ "aria-label": "Offload to RAM" }).props.checked).toBe(false);
+    const confirm = () => root.findAllByType("button").find(node => node.props.children === "Recalibrate")!;
+    expect(confirm().props.disabled).toBe(true);
+    await act(async () => {
+      root.findAllByType(Dropdown)[0].props.onChange("q5_1");
+      root.findByProps({ "aria-label": "Context window slider" }).props.onChange({currentTarget:{value:"32768"}});
+    });
+    expect(updates).toEqual([]);
+    await act(async () => confirm().props.onClick());
+    expect(updates).toEqual([{cacheTypeK:"q5_1",cacheTypeV:"q8_0",ctxSize:32768,contextMode:"custom",adaptiveRamOffload:false,adaptiveRamMode:"off",mmap:false}]);
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+});
+
+test("Recommended minimum is optional and never rounds down an explicit token floor", async () => {
+  const changes: (number | null)[] = [];
+  let rendered: TestRenderer.ReactTestRenderer;
+  await act(async () => { rendered = TestRenderer.create(createElement(RecommendedMinimumControl, { value: null, perSlot: false, onChange: value => changes.push(value) })); });
+  const input = rendered!.root.findByProps({ "data-recommended-min-context": true });
+  expect(input.props.placeholder).toBe("Automatic");
+  await act(async () => input.props.onChange({ currentTarget: { value: "32769" } }));
+  await act(async () => input.props.onChange({ currentTarget: { value: "" } }));
+  expect(changes).toEqual([32769, null]);
+  await act(async () => rendered!.unmount());
 });

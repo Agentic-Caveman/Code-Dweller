@@ -6,7 +6,7 @@ import { sessionWorkspaceStatus } from "../ipc/sessions";
 import { parseSourceReference } from "./sourceReference";
 import { ensureSessionWorkspaceCodeHydration } from "../hooks/useWorkspaceCodeHydration";
 import { openPresentedDocumentArtifact } from "./presentedArtifactNavigation";
-import { codeModeReadUserCitationFile, codeModeWorkspaceFileSearch, type WorkspaceFileContent } from "../ipc/codeMode";
+import { codeModeOpenUserCitation, codeModeWorkspaceFileSearch, type WorkspaceFileContent } from "../ipc/codeMode";
 import { type TrackedFolderRecord } from "../ipc/trackedFolders";
 import { describeError } from "./describeError";
 
@@ -44,7 +44,7 @@ function relativeSourcePath(sourcePath: string, workspaceRoot: string | null): s
  * search, and only when the EXACT filename has one match. */
 function isMissingWorkspaceFile(error: string | null | undefined): boolean {
   return Boolean(error && /\b(?:os error 2|ENOENT)\b|no such file or directory/i.test(error)
-    && error.includes("read workspace file metadata"));
+    && /read workspace file metadata|Cited path is unavailable|Read cited path metadata/i.test(error));
 }
 
 export function uniqueWorkspaceFilenameMatch(
@@ -64,7 +64,7 @@ export async function openAgentRunSource(
   openFileSurface: (sessionId: string) => void,
   options: { preferRawFile?: boolean } = {},
 ): Promise<void> {
-  const parsedPath = source.sourcePath ? parseSourceReference(source.sourcePath) : null;
+  const parsedPath = source.sourcePath ? parseSourceReference(source.sourcePath, true) : null;
   const sourceUrl = source.sourceUrl ?? parsedPath?.url ?? null;
   if (sourceUrl) {
     await openUrlInSessionBrowser(sourceUrl, parentSessionId);
@@ -72,10 +72,9 @@ export async function openAgentRunSource(
   }
   const rawPath = parsedPath?.path ?? source.sourcePath;
   if (!rawPath) return;
-  // The Files panel is a USER-facing view, not the agent's execution tool.
-  // An explicit absolute citation is read by a separate host command that
-  // validates the viewer's authorized roots and durable Main/run relationship.
-  let ownerSessionId = parentSessionId;
+  // Session identity controls relative-path resolution and the Files pane,
+  // not the human's filesystem authority.
+  const ownerSessionId = parentSessionId;
   const codeMode = findCodeModeStore(parentSessionId) ?? codeModeStoreForSessionId(parentSessionId);
   let effectiveRoot = workspaceRoot ?? codeMode.getState().workspaceRoot;
   try {
@@ -100,14 +99,24 @@ export async function openAgentRunSource(
   if (!options.preferRawFile && lineStart == null && lineEnd == null &&
       openPresentedDocumentArtifact(ownerSessionId, rawPath, effectiveRoot)) return;
   let externalPreview: WorkspaceFileContent | null = null;
-  let externalLineOffset = 0;
-  if (/^(?:[A-Za-z]:\/|\/)/.test(normalized)
-      && !(options.preferRawFile && relativeSourcePath(rawPath, effectiveRoot) !== normalized)) {
-    // The user clicked a cited file: never invoke a child agent's tracked
-    // folder API (or grant the child Main's source authority). The backend
-    // resolves the user-visible read-only preview from durable session state.
+  const rawArtifactInWorkspace = options.preferRawFile && relativeSourcePath(rawPath, effectiveRoot) !== normalized;
+  if (!rawArtifactInWorkspace) {
+    // The host resolves the exact path under OS permissions. A null response
+    // means a directory was opened in the native file manager, not a blank file.
     try {
-      externalPreview = await codeModeReadUserCitationFile(normalized, parentSessionId);
+      try {
+        externalPreview = await codeModeOpenUserCitation(normalized, parentSessionId);
+      } catch (error) {
+        // Historical bare filenames may recover only within the owning workspace,
+        // and only for a missing path with a single exact basename match.
+        if (/[\\/]/.test(normalized) || !isMissingWorkspaceFile(describeError(error))) throw error;
+        const search = await codeModeWorkspaceFileSearch(normalized, ownerSessionId);
+        const resolved = uniqueWorkspaceFilenameMatch(normalized, search.files);
+        if (resolved === "ambiguous") throw new Error(`Ambiguous file citation "${normalized}". Multiple files in this workspace have that exact name; cite the complete project-relative path.`);
+        if (!resolved) throw error;
+        externalPreview = await codeModeOpenUserCitation(resolved.path, parentSessionId);
+      }
+      if (!externalPreview) return;
       if (!externalPreview.tooLarge && lineStart && lineStart > externalPreview.content.split(/\r\n|\r|\n/).length) {
         throw new Error(`Cited line ${lineStart} is past the end of this file (${externalPreview.content.split(/\r\n|\r|\n/).length} lines).`);
       }
@@ -119,7 +128,7 @@ export async function openAgentRunSource(
     }
   }
   const path = relativeSourcePath(rawPath, effectiveRoot);
-  if (!path) return;
+  if (!externalPreview && !path) return;
   // Explicit line citations and Open-in-editor stay in the Files surface.
   // A newly opened Files surface hydrates its selected workspace on mount.
   // That load can reset activeFilePath, so opening the panel BEFORE selecting
@@ -138,7 +147,7 @@ export async function openAgentRunSource(
     // existing owner-root routing instead of guessing a replacement picker root.
     openFileSurface(ownerSessionId);
   }
-  if (externalPreview) codeMode.getState().selectCitationPreview(externalPreview, externalLineOffset);
+  if (externalPreview) codeMode.getState().selectCitationPreview(externalPreview, 0);
   else {
     await codeMode.getState().selectFile(path);
     // Older run transcripts can link `boot.rs` even though the actual file is

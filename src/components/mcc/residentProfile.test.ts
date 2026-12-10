@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { defaultModelProfile } from "../../ipc/modelControl";
 import type { ModelProfile } from "../../ipc/sidecar";
 import { residentProfileNeedsReload } from "./residentProfile";
-import { disabledSplitModes, effectiveSplitMode } from "../modelControlSettings";
+import { disabledSplitModes, effectiveSplitMode, effectiveAdaptiveRamMode } from "../modelControlSettings";
 
 const resident: ModelProfile = {
   ...defaultModelProfile(), gpuLayersMode: "adaptive", parallel: 1,
@@ -14,6 +14,13 @@ describe("resident model reload detection", () => {
     expect(defaultModelProfile().fitTarget).toBe(0);
     expect(defaultModelProfile().mmap).toBe(false);
     expect(defaultModelProfile().pipelineParallelism).toBe(false);
+  });
+
+  it("requires reload for an active Recommended minimum, but ignores it in Custom", () => {
+    const recommended: ModelProfile = { ...resident, contextMode: "recommended" };
+    expect(residentProfileNeedsReload(recommended, { ...recommended, recommendedMinContext: 32768 }, 2)).toBe(true);
+    expect(residentProfileNeedsReload(recommended, { ...recommended, recommendedMinContext: null }, 2)).toBe(false);
+    expect(residentProfileNeedsReload(resident, { ...resident, recommendedMinContext: 32768 }, 2)).toBe(false);
   });
 
   it("detects the reported 4096 to 131072 context edit even on a fresh mount", () => {
@@ -54,12 +61,20 @@ describe("resident model reload detection", () => {
       { ubatchSize: 128 }, { fit: false }, { flashAttention: false },
       { cacheRam: 0 }, { cachePrompt: false }, { cacheReuse: 32 },
       { vision: false }, { mmproj: "projector.gguf" }, { specType: "draft-mtp" },
-      { threads: 8 }, { seed: 42 }, { mmap: true }, { mlock: true },
+      { threads: 8 }, { seed: 42 }, { mmap: true }, { mlock: true }, { lookupTablePlacement: "ram" }, { lookupTablePlacement: "ssd" },
       { warmup: true }, { perf: true }, { nCpuMoe: 2 }, { moeCacheMib: 512 },
     ];
     for (const patch of edits) {
       expect(residentProfileNeedsReload(resident, { ...resident, ...patch }, 2), JSON.stringify(patch)).toBe(true);
     }
+  });
+
+  it("compares active hybrid lookup budgets without changing inactive settings", () => {
+    const hybrid: ModelProfile = { ...resident, lookupTablePlacement: "hybrid", lookupCacheRamMib: 16, lookupCacheGpuMib: 4 };
+    expect(residentProfileNeedsReload(resident, hybrid, 2)).toBe(true);
+    expect(residentProfileNeedsReload(hybrid, { ...hybrid, lookupCacheRamMib: 32 }, 2)).toBe(true);
+    expect(residentProfileNeedsReload(hybrid, { ...hybrid, lookupCacheGpuMib: 0 }, 2)).toBe(true);
+    expect(residentProfileNeedsReload(resident, { ...resident, lookupCacheRamMib: 16, lookupCacheGpuMib: 4 }, 2)).toBe(false);
   });
 
   it("locks adaptive to Layer, preserving manual split settings for other modes", () => {
@@ -73,6 +88,16 @@ describe("resident model reload detection", () => {
       expect(effectiveSplitMode(manual)).toBe(splitMode);
       expect(disabledSplitModes(manual)).toEqual([]);
     }
+  });
+
+  it("routes explicit GPU + RAM through adaptive geometry and the same policies", () => {
+    const direct: ModelProfile = { ...resident, gpuLayersMode: "adaptive_ram", adaptiveRamOffload: false, adaptiveRamMode: "off" };
+    expect(effectiveAdaptiveRamMode(direct)).toBe("light");
+    expect(effectiveAdaptiveRamMode({ ...direct, adaptiveRamMode: "aggressive" })).toBe("aggressive");
+    expect(effectiveSplitMode({ ...direct, splitMode: "row" })).toBe("layer");
+    expect(disabledSplitModes(direct)).toEqual(["row", "tensor", "none"]);
+    expect(residentProfileNeedsReload(resident, direct, 2)).toBe(true);
+    expect(residentProfileNeedsReload(direct, { ...direct, tensorSplit: [1, 0], fitTarget: 4096 }, 2)).toBe(false);
   });
 
   it("ignores stale RAM policy without explicit consent", () => {

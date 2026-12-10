@@ -33,23 +33,17 @@ describe("F7.5 tracked folder frontend contract", () => {
     const controlsStart = app.indexOf("function WorkspaceSetupControls");
     const controlsEnd = app.indexOf('// "Restore workspace to before this turn"', controlsStart);
     const controls = app.slice(controlsStart, controlsEnd);
-    const ownerStart = controls.indexOf("const ensureProjectOwner = async (): Promise<string> =>");
-    const ownerEnd = controls.indexOf("const handleRootClick", ownerStart);
-    const owner = controls.slice(ownerStart, ownerEnd);
     const openStart = controls.indexOf("const handleOpenProjectFolder = async () =>");
     const openEnd = controls.indexOf("const handleRecentProject", openStart);
     const open = controls.slice(openStart, openEnd);
     const pickerAt = open.indexOf("const picked = await pickWorkspaceRoot()");
-    const ensureAt = owner.indexOf("ownerSessionId = await ensureSession()");
-    const adoptAt = owner.indexOf(
-      "await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId)",
-    );
-    const refreshAt = owner.indexOf("await refreshStatus(ownerSessionId)");
+    const ensureAt = open.indexOf("await ensureWorkspaceSelectionOwner(chipChatStore, surfaceCodeMode)");
+    const mutationAt = open.indexOf("await store.getState().setWorkspaceRoot(picked)");
+    const refreshAt = open.indexOf("await refreshStatus(ownerSessionId)");
     expect(pickerAt).toBeGreaterThan(-1);
-    expect(open).toContain("const ownerSessionId = await ensureProjectOwner()");
-    expect(ensureAt).toBeGreaterThan(-1);
-    expect(adoptAt).toBeGreaterThan(ensureAt);
-    expect(refreshAt).toBeGreaterThan(adoptAt);
+    expect(ensureAt).toBeGreaterThan(pickerAt);
+    expect(mutationAt).toBeGreaterThan(ensureAt);
+    expect(refreshAt).toBeGreaterThan(mutationAt);
     expect(controls).toContain('openPanelDocked("projectRoot", ownerSessionId)');
     expect(open).toContain("await openProjectRootForSelectedMode(ownerSessionId)");
   });
@@ -157,13 +151,11 @@ describe("F7.5 tracked folder frontend contract", () => {
     const drawerEnd = app.indexOf("function WorkspaceTreeRows", drawerStart);
     const drawer = app.slice(drawerStart, drawerEnd);
     const pickerAt = drawer.indexOf("const picked = await pickWorkspaceRoot()");
-    const ensureAt = drawer.indexOf("ownerSessionId = await ensureSession()");
-    const adoptAt = drawer.indexOf(
-      "await adoptBlankCodeModeStore(surfaceCodeMode, ownerSessionId)",
-    );
+    const ensureAt = drawer.indexOf("await ensureWorkspaceSelectionOwner(surfaceChatStore, surfaceCodeMode)");
+    const mutationAt = drawer.indexOf("await store.getState().setWorkspaceRoot(picked)");
     expect(pickerAt).toBeGreaterThan(-1);
     expect(ensureAt).toBeGreaterThan(pickerAt);
-    expect(adoptAt).toBeGreaterThan(ensureAt);
+    expect(mutationAt).toBeGreaterThan(ensureAt);
     expect(drawer).toContain(
       "onClick={() => void selectProjectRoot().catch(() => undefined)}",
     );

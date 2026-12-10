@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { createElement, type ReactNode } from "react";
+import { createElement, Fragment, type ReactNode } from "react";
+import { LiveDiffPanel } from "../LiveDiffPanel";
+import { AgentRunEvidenceCard } from "./AgentRunEvidenceCard";
+import { sessionWorkspaceHasSurface } from "../../stores/workspaceLayoutStore";
 import TestRenderer from "react-test-renderer";
 import { chatHistoryStoreForSessionId } from "../../stores/chatHistoryStore";
 import { ChatHistoryStoreProvider } from "../../stores/chatHistoryContext";
@@ -26,6 +29,8 @@ import { TurnDiffCards } from "./ToolTimelineBlock";
 const ipc = vi.hoisted(() => ({
   undoAssistantTurn: vi.fn(),
   turnEditDiffPage: vi.fn(),
+  appliedPreview: vi.fn(),
+  releaseWatch: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("../../ipc/codeMode", async (importOriginal) => {
@@ -34,6 +39,8 @@ vi.mock("../../ipc/codeMode", async (importOriginal) => {
     ...actual,
     codeModeUndoAssistantTurn: ipc.undoAssistantTurn,
     codeModeTurnEditDiffPage: ipc.turnEditDiffPage,
+    codeModeAppliedDiffPreview: ipc.appliedPreview,
+    codeModeReleaseWorkspaceWatch: ipc.releaseWatch,
   };
 });
 
@@ -169,6 +176,7 @@ function page(overrides: Partial<TurnEditDiffPage> = {}): TurnEditDiffPage {
 beforeEach(() => {
   ipc.undoAssistantTurn.mockReset();
   ipc.turnEditDiffPage.mockReset();
+  ipc.appliedPreview.mockReset();
 });
 
 describe("the historical body is fetched on expand, and only from the evidence", () => {
@@ -441,5 +449,92 @@ describe("Undo results are never dressed up as success", () => {
     });
     expect(tone).toBe("success");
     expect(text).toContain("Turn changes undone");
+  });
+});
+
+describe("Review navigates to the clicked turn's evidence, not the working tree", () => {
+  const older = timelineWith([
+    { kind: "diffCard", id: "older-file", path: "the_cave/calendar.html", added: 5, removed: 5, lifecycle: "applied", evidenceId: "ev-older", coverage: "tracked" },
+  ]);
+  older.host = { ...older.host, messageId: "older-turn", requestId: "older-request" };
+  const latest = timelineWith([
+    { kind: "diffCard", id: "newer-file", path: "the_cave/calendar.html", added: 1, removed: 2, lifecycle: "applied", evidenceId: "ev-latest", coverage: "tracked" },
+  ]);
+  latest.host = { ...latest.host, messageId: "latest-turn", requestId: "latest-request" };
+
+  test("Review clears stale scope, opens the exact historical patch, and Last Turn uses the latest evidence", async () => {
+    ipc.turnEditDiffPage.mockImplementation(async (id: string, path: string) => page({
+      evidenceId: id, path,
+      diff: id === "ev-older"
+        ? "@@ -1,5 +1,5 @@\n-a\n-b\n-c\n-d\n-e\n+OLDER_TURN\n+g\n+h\n+i\n+j\n"
+        : "@@ -38,2 +38,1 @@\n-first note\n-second note\n+LATEST_TURN\n",
+    }));
+    const { tree, sessionId } = await mount(createElement(Fragment, null,
+      createElement(TurnDiffCards, { timeline: older }),
+      createElement(TurnDiffCards, { timeline: latest }),
+      createElement(LiveDiffPanel),
+    ), { appliedDiffs: [{ path: "the_cave/calendar.html", turnId: "latest-turn", appliedAt: "latest", snapshotPath: "first-snapshot", existed: false, added: 163, removed: 0 }] });
+    const code = codeModeStoreForSessionId(sessionId);
+    const other = codeModeStoreForSessionId(sessionId + "-other");
+    const chat = chatHistoryStoreForSessionId(sessionId);
+    await TestRenderer.act(async () => {
+      chat.setState({ messages: [
+        { id: older.host.messageId, role: "assistant", content: "older", status: "ready", toolTimeline: older },
+        { id: latest.host.messageId, role: "assistant", content: "latest", status: "ready", toolTimeline: latest },
+      ] });
+      code.setState({ diffScope: { kind: "file", path: "unrelated.ts" } });
+    });
+    await TestRenderer.act(async () => {
+      nodesWith(tree, "data-turn-diff-review")[0].props.onClick();
+    });
+    await flush();
+    expect(sessionWorkspaceHasSurface(sessionId, "diff")).toBe(true);
+    expect(code.getState().diffView).toBe("review");
+    expect(code.getState().diffScope).toBeNull();
+    expect(other.getState().diffView).toBe("uncommitted");
+    expect(ipc.turnEditDiffPage).toHaveBeenCalledWith("ev-older", "the_cave/calendar.html", sessionId, expect.anything());
+    expect(allText(tree)).toContain("OLDER_TURN");
+    expect(allText(tree)).not.toContain("LATEST_TURN");
+    expect(allText(tree)).not.toContain("+163");
+    expect(ipc.appliedPreview).not.toHaveBeenCalled();
+    await TestRenderer.act(async () => {
+      nodesWith(tree, "data-turn-diff-review")[1].props.onClick();
+    });
+    await flush();
+    expect(allText(tree)).toContain("LATEST_TURN");
+    expect(allText(tree)).not.toContain("OLDER_TURN");
+    expect(ipc.turnEditDiffPage).toHaveBeenLastCalledWith("ev-latest", "the_cave/calendar.html", sessionId, expect.anything());
+    await TestRenderer.act(async () => code.getState().setDiffView("last_turn"));
+    await flush();
+    expect(code.getState().reviewTarget).toBeNull();
+    expect(allText(tree)).toContain("LATEST_TURN");
+    expect(allText(tree)).not.toContain("+163");
+    // The sidebar does not expose the session-wide path undo or Undo All.
+    expect(nodesWith(tree, "data-live-diff-action", "undo")).toHaveLength(0);
+    const panel = nodesWith(tree, "data-live-diff-evidence-view", "last_turn")[0];
+    ipc.undoAssistantTurn.mockResolvedValue({ evidenceId: "ev-latest", status: "undone", restoredPaths: ["the_cave/calendar.html"] });
+    await TestRenderer.act(async () => {
+      panel.find(node => node.type === "button" && node.props["data-turn-diff-undo"] === "true").props.onClick();
+    });
+    await flush();
+    expect(ipc.undoAssistantTurn).toHaveBeenCalledWith("ev-latest", sessionId);
+    expect(ipc.undoAssistantTurn).toHaveBeenCalledTimes(1);
+    await TestRenderer.act(async () => tree.unmount());
+  });
+
+  test("a run evidence Review also opens its own recorded patch", async () => {
+    const artifact = { kind: "agentRunEvidence" as const, runSessionId: "worker-x", runDisplayName: "Worker", correctionRound: 1, files: [
+      { path: "worker.txt", op: "edit", added: 1, removed: 1, toolCallId: "worker-call", diff: "@@ -1 +1 @@\n-old\n+RUN_ONLY_BODY\n" },
+    ] };
+    const { tree, sessionId } = await mount(createElement(Fragment, null,
+      createElement(AgentRunEvidenceCard, { artifact }),
+      createElement(LiveDiffPanel),
+    ));
+    await click(tree, "data-agent-evidence-review");
+    expect(codeModeStoreForSessionId(sessionId).getState().reviewTarget?.kind).toBe("run");
+    expect(allText(tree)).toContain("RUN_ONLY_BODY");
+    expect(ipc.turnEditDiffPage).not.toHaveBeenCalled();
+    expect(ipc.appliedPreview).not.toHaveBeenCalled();
+    await TestRenderer.act(async () => tree.unmount());
   });
 });

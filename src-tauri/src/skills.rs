@@ -347,7 +347,7 @@ fn create_inner(paths: &CodeDwellerPaths, input: SkillCreateInput) -> CommandRes
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn skills_create(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
@@ -382,7 +382,7 @@ fn update_inner(paths: &CodeDwellerPaths, input: SkillUpdateInput) -> CommandRes
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn skills_update(app: AppHandle, paths: State<'_, CodeDwellerPaths>, input: SkillUpdateInput) -> CommandResult<SkillBody> {
     let skill = update_inner(paths.inner(), input)?;
     app.state::<crate::extension_registry::ExtensionRegistry>().publish(&app, &paths)?;
@@ -417,7 +417,7 @@ pub(crate) fn delete_user_skill_inner(paths: &CodeDwellerPaths, id: &str) -> Com
     Err(skill_err("unable to allocate unique removed-skill archive path".into()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn skills_delete(app: AppHandle, paths: State<'_, CodeDwellerPaths>, id: String) -> CommandResult<()> {
     delete_user_skill_inner(&paths, &id)?;
     app.state::<crate::extension_registry::ExtensionRegistry>().clear_user_skill_setting(&paths, &id)?;

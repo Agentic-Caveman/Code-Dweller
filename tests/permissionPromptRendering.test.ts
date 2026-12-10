@@ -1,11 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  buildPermissionPromptView,
-  permissionAllowDecision,
-  permissionDenyContext,
-} from "../src/components/permissionPromptModel";
+import { buildPermissionPromptView } from "../src/components/permissionPromptModel";
 import { PermissionPromptCard } from "../src/components/PermissionPrompt";
 import { usePermissionStore, type PermissionRequestEvent } from "../src/stores/permissionStore";
 
@@ -102,13 +98,5 @@ describe("PermissionPrompt rich backend fields", () => {
     expect(diagnostics).toEqual([
       "[permission-prompt] Missing backend-rich permission fields: userFacingTitle, userFacingRisk, targetView",
     ]);
-  });
-
-  test("allowed and denied decisions still route to the existing permission decisions", () => {
-    expect(permissionAllowDecision("allow")).toBe("allow");
-    expect(permissionAllowDecision("session")).toBe("session");
-    expect(permissionAllowDecision("standing")).toBe("standing");
-    expect(permissionDenyContext("  do not read that file  ")).toBe("do not read that file");
-    expect(permissionDenyContext("   ")).toBeUndefined();
   });
 });

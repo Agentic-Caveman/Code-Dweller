@@ -11,6 +11,7 @@ const deleted: string[] = [];
 const forgottenAccounting: Array<string | null> = [];
 const adoptedWorkspaceCalls: Array<{ path: string; sessionId: string | null }> = [];
 const adoptedPolicyCalls: Array<{ policy: string; sessionId: string | null }> = [];
+const justChattingCalls: string[] = [];
 let cancelSucceeds = false;
 let unreadFetches = 0;
 const stoppedSessions = new Set<string>();
@@ -84,6 +85,12 @@ mock.module("../ipc/codeMode", () => ({
   codeModeSetWorkspaceRoot: async (path: string, sessionId?: string | null) => {
     adoptedWorkspaceCalls.push({ path, sessionId: sessionId ?? null });
     return { root: path, dialogAvailable: true };
+  },
+  codeModeGetWorkspaceRoot: async () => ({ root: "E:/persisted-project", dialogAvailable: true }),
+  codeModeClearWorkspaceRoot: async () => { throw new Error("hydration must not clear selection"); },
+  codeModeSelectJustChatting: async (sessionId: string) => {
+    justChattingCalls.push(sessionId);
+    return { root: null, dialogAvailable: true };
   },
   codeModeSetEditPolicy: async (policy: string, sessionId?: string | null) => {
     adoptedPolicyCalls.push({ policy, sessionId: sessionId ?? null });
@@ -161,6 +168,8 @@ const { useSessionRuntimeStore } = await import("./sessionRuntimeStore");
 const { useSessionAttentionStore } = await import("./sessionAttentionStore");
 const {
   adoptBlankCodeModeStore,
+  ensureWorkspaceSelectionOwner,
+  codeModeStoreForSessionId,
   createCodeModeStore,
   findCodeModeStore,
   forgetCodeModeSession,
@@ -680,8 +689,62 @@ describe("blank Code Mode state becomes owned by the session that blank chat cre
   beforeEach(() => {
     adoptedWorkspaceCalls.length = 0;
     adoptedPolicyCalls.length = 0;
+    justChattingCalls.length = 0;
     resetChatHistoryRegistryForTests();
     forgetCodeModeSession("blank-adopt-a");
+  });
+
+  test("Just Chatting binds a blank workspace store when chat already has an identity", async () => {
+    const chat = createChatHistoryStore();
+    chat.setState({ sessionId: "workspace-lag-chat", workspaceSelection: "unselected", workspaceRoot: null });
+    const blank = createCodeModeStore(null);
+    // Reproduce the exact reported failure before React adopts the store.
+    await expect(blank.getState().selectJustChatting()).rejects.toThrow(/requires a session identity/);
+    const { store, sessionId } = await ensureWorkspaceSelectionOwner(chat, blank);
+    await store.getState().selectJustChatting();
+    expect(justChattingCalls).toEqual([sessionId]);
+    expect(sessionId).toBe("workspace-lag-chat");
+    expect(chat.getState().workspaceSelection).toBe("just_chatting");
+    expect(blank.getState().sessionId).toBe(sessionId);
+  });
+
+  test("new and already-created sessions set project roots only on their durable owner", async () => {
+    for (const existing of [false, true]) {
+      const chat = createChatHistoryStore();
+      if (existing) chat.setState({ sessionId: "workspace-lag-project" });
+      chat.setState({ workspaceRoot: null, workspaceSelection: "unselected", saveCurrentSession: async () => undefined });
+      const blank = createCodeModeStore(null);
+      blank.setState({ refresh: async () => undefined });
+      const { store, sessionId } = await ensureWorkspaceSelectionOwner(chat, blank);
+      await store.getState().setWorkspaceRoot("E:/selected-project");
+      expect(adoptedWorkspaceCalls.at(-1)).toEqual({ path: "E:/selected-project", sessionId });
+      expect(chat.getState().workspaceSelection).toBe("project");
+      expect(chat.getState().workspaceRoot).toBe("E:/selected-project");
+    }
+    expect(adoptedWorkspaceCalls).toHaveLength(2);
+  });
+
+  test("a registered owner is reused and a mismatched surface is refused", async () => {
+    const chat = createChatHistoryStore();
+    chat.setState({ sessionId: "workspace-registered", workspaceSelection: "unselected" });
+    const registered = codeModeStoreForSessionId("workspace-registered");
+    const blank = createCodeModeStore(null);
+    expect((await ensureWorkspaceSelectionOwner(chat, blank)).store).toBe(registered);
+    await expect(ensureWorkspaceSelectionOwner(chat, createCodeModeStore("another-session"))).rejects.toThrow(/active session changed/);
+    expect(adoptedWorkspaceCalls).toEqual([]);
+    expect(justChattingCalls).toEqual([]);
+  });
+
+  test("adopting a stale draft root cannot change an explicit Just Chatting selection", async () => {
+    const owner = createChatHistoryStore();
+    owner.setState({ sessionId: "chatting-draft-adoption", workspaceRoot: null, workspaceSelection: "just_chatting" });
+    const blank = createCodeModeStore(null);
+    blank.setState({ workspaceRoot: "E:/stale-root" });
+    const count = adoptedWorkspaceCalls.length;
+    await adoptBlankCodeModeStore(blank, "chatting-draft-adoption");
+    expect(adoptedWorkspaceCalls).toHaveLength(count);
+    expect(blank.getState().workspaceRoot).toBeNull();
+    expect(owner.getState().workspaceSelection).toBe("just_chatting");
   });
 
   test("workspace root and edit policy survive blank surface to real session adoption", async () => {
@@ -717,6 +780,28 @@ describe("blank Code Mode state becomes owned by the session that blank chat cre
 });
 
 describe("file citation selection survives same-root workspace rehydration", () => {
+  test("durable workspace hydration reads selection instead of reissuing the project picker command", async () => {
+    const code = createCodeModeStore("readonly-hydration");
+    code.setState({ refresh: async () => undefined });
+    const count = adoptedWorkspaceCalls.length;
+    await code.getState().loadWorkspace("E:/stale-renderer-root");
+    expect(code.getState().workspaceRoot).toBe("E:/persisted-project");
+    expect(adoptedWorkspaceCalls).toHaveLength(count);
+    await code.getState().loadWorkspace(null);
+    expect(code.getState().lastError).toBeNull();
+  });
+
+  test("Just Chatting hydration does not turn a cave path into a project", async () => {
+    const chat = createChatHistoryStore();
+    chat.setState({ sessionId: "rootless-chat-hydration", workspaceRoot: null, workspaceSelection: "just_chatting" });
+    const code = createCodeModeStore("rootless-chat-hydration");
+    const count = adoptedWorkspaceCalls.length;
+    await code.getState().loadWorkspace("E:/app/the_cave");
+    expect(code.getState().workspaceRoot).toBeNull();
+    expect(chat.getState().workspaceSelection).toBe("just_chatting");
+    expect(adoptedWorkspaceCalls).toHaveLength(count);
+  });
+
   test("reselecting the same Windows project root does not erase the file shown on first click", async () => {
     const code = createCodeModeStore("citation-same-root");
     code.setState({

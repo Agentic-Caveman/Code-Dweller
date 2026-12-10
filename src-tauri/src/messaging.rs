@@ -493,11 +493,16 @@ struct InboundEnvelope {
 }
 
 #[tauri::command]
-pub fn messaging_get_state(
-    paths: State<'_, CodeDwellerPaths>,
-    runtime: State<'_, MessagingRuntimeState>,
+pub async fn messaging_get_state(
+    app: AppHandle,
 ) -> CommandResult<MessagingState> {
-    messaging_state(paths.inner(), runtime.inner())
+    // The state query includes a scan of every persisted session; it can be
+    // expensive for established installations and must not hold the UI thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = app.state::<CodeDwellerPaths>();
+        let runtime = app.state::<MessagingRuntimeState>();
+        messaging_state(paths.inner(), runtime.inner())
+    }).await.map_err(|e| CommandError::MessagingFailed(format!("messaging state task failed: {e}")))?
 }
 
 #[tauri::command]

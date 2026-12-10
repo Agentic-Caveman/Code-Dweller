@@ -126,7 +126,7 @@ test("a shortened citation label preserves the complete project-relative href an
   expect(anchors[0].props["data-source-markdown"])
     .toBe("[`executor.rs:2702`](src/flint/executor.rs:2702)");
   expect(anchors[0].props["data-context-session-id"]).toBe("parent");
-  expect(anchors[0].props.onMouseEnter).toBeTypeOf("function");
+  expect(anchors[0].props.onMouseEnter).toBeUndefined();
 });
 
 test("inline references retain their existing appearance and preserve full text when selected", async () => {

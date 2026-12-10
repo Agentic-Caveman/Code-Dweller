@@ -11,6 +11,7 @@ export const DEPS_COMMANDS = {
   state: "dependency_state",
   checkUpdate: "check_dependency_update",
   install: "install_dependency",
+  runtimeTerms: "runtime_download_terms",
   uninstall: "uninstall_dependency",
   attributions: "dependency_attributions",
 } as const;
@@ -126,8 +127,27 @@ export async function dependencyState(id: string): Promise<DependencyState> {
 
 /** Start a manifest-backed install (llama-runtime). Progress
  * arrives on the `deps-install:progress` event. */
-export async function installDependency(id: string): Promise<void> {
-  if (hasTauriRuntime()) return invoke<void>(DEPS_COMMANDS.install, { id });
+export interface RuntimeDownloadTerms {
+  schema: number;
+  agreementVersion: string;
+  lane: string;
+  version: string;
+  manifestSha256: string;
+  acceptanceSha256: string;
+  agreement: string;
+  noticeLinks: { name: string; url: string; sha256: string }[];
+}
+
+export async function runtimeDownloadTerms(): Promise<RuntimeDownloadTerms> {
+  if (!hasTauriRuntime()) throw new Error("Runtime terms require the native application");
+  return invoke<RuntimeDownloadTerms>(DEPS_COMMANDS.runtimeTerms);
+}
+
+export async function installDependency(id: string, runtimeVendorTermsAcceptedSha256?: string): Promise<void> {
+  if (hasTauriRuntime()) return invoke<void>(DEPS_COMMANDS.install, {
+    id,
+    ...(runtimeVendorTermsAcceptedSha256 === undefined ? {} : { runtimeVendorTermsAcceptedSha256 }),
+  });
 }
 
 export async function uninstallDependency(id: string): Promise<void> {

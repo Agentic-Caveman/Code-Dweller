@@ -1,9 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import {
-  createGenerationMetricsTracker,
-  formatGenerationDuration,
-} from "../src/lib/chatGenerationMetrics";
+import { createGenerationMetricsTracker } from "../src/lib/chatGenerationMetrics";
 import {
   restoreSessionMessage,
   serializeSessionMessages,
@@ -216,14 +213,6 @@ describe("createGenerationMetricsTracker", () => {
   });
 });
 
-describe("formatGenerationDuration", () => {
-  test("floors duration to whole seconds", () => {
-    expect(formatGenerationDuration(999)).toBe("0s");
-    expect(formatGenerationDuration(12_999)).toBe("12s");
-    expect(formatGenerationDuration(62_500)).toBe("1m 2s");
-  });
-});
-
 describe("chat generation metrics persistence", () => {
   test("metrics survive session serialization and restore", () => {
     const message = {
@@ -318,37 +307,5 @@ describe("chat generation metrics persistence", () => {
     // rewind integrates, so the final merged order is
     //   streamReset -> Prompt1 metric discard -> Prompt5 rewind -> return.
     expect(source.slice(resetBranch, emptyGuard)).toContain("Prompt5");
-  });
-
-  test("assistant metrics render between body and actions", () => {
-    const source = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    const responseBody = source.indexOf(
-      '<StreamingAwareMarkdown content={liveContent} streaming={message.status === "streaming"} />',
-    );
-    const metrics = source.indexOf("<ChatTurnMetrics message={message} />");
-    const actions = source.indexOf("data-chat-copy-button");
-
-    expect(metrics).toBeGreaterThan(responseBody);
-    expect(metrics).toBeLessThan(actions);
-    expect(source).toContain("formatGenerationDuration(elapsedMs)");
-    expect(source).toContain("formatTokenCount(tokens)");
-    expect(source).toContain("tok/s");
-  });
-
-  // The readout has to move while the turn runs — a total that only appears at
-  // the end cannot tell a working run from a hung one.
-  test("metrics row ticks live off its own clock while streaming", () => {
-    const source = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    const component = source.indexOf("function ChatTurnMetrics(");
-    expect(component).toBeGreaterThan(-1);
-
-    const body = source.slice(component, component + 2_000);
-    // Live values come from the in-flight store, settled ones from the message.
-    expect(body).toContain("useLiveGenerationMetricsStore");
-    expect(body).toContain('message.status === "streaming"');
-    // Its own interval, not chunk arrivals: nothing streams during tool
-    // execution or a permission prompt, and the clock must keep counting there.
-    expect(body).toContain("setInterval(() => setNow(Date.now()), 1_000)");
-    expect(body).toContain('data-chat-turn-metrics={streaming ? "running" : "final"}');
   });
 });

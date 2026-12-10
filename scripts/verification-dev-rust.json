@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Fast local regression witnesses; never a complete Rust or release gate.",
+  "groups": [
+    {
+      "name": "Filesystem and authorization",
+      "tests": [
+        "path_safety::tests::contains_rejects_windows_junction_dot_dot_escape",
+        "path_safety::tests::windows_alias_identity_and_ancestor_reparse_are_distinct_checks",
+        "path_safety::tests::contains_rejects_existing_path_traversal_escape",
+        "path_safety::tests::contains_fails_closed_when_root_missing",
+        "permissions::tests::hmac_mismatch_replaces_store_with_empty_trusted_store",
+        "permissions::tests::untrusted_broker_does_not_honor_persisted_standing",
+        "permissions::tests::session_grant_is_scoped_to_its_chat_session",
+        "plugin_packages::tests::rejects_traversal_and_bad_ids",
+        "plugin_packages::tests::rejects_package_directory_link_escape",
+        "plugin_packages::tests::stage_rejects_content_changed_after_validation",
+        "code_mode::tests::user_clicked_citations_open_local_files_and_directories_without_agent_grants",
+        "code_mode::tests::artifact_preview_allows_only_its_persisted_session_project_or_app_roots"
+      ]
+    },
+    {
+      "name": "Workspace and durable execution",
+      "tests": [
+        "worker_workspace::tests::workspace_root_refuses_when_project_identity_cannot_be_resolved",
+        "worker_workspace::tests::corrupt_meta_is_an_error_not_silent_none",
+        "worker_workspace::tests::f2_canonical_aliases_share_one_mutation_domain",
+        "workspace_assignment::tests::f1_generic_renderer_save_cannot_forge_backend_owned_workspace_fields",
+        "workspace_assignment::tests::f1_all_four_session_policies_round_trip_through_session_persistence",
+        "workspace_assignment::tests::acl_grant_revalidation_refuses_stale_additional_root_state_per_session",
+        "worker_execution::background_handoff::tests::both_event_orders_release_only_after_resume_and_durable_transfer",
+        "worker_execution::background_handoff::tests::missing_window_and_wrong_handle_keep_exclusivity",
+        "worker_execution::tests::durable_owner_transfers_background_lease_and_finalizes_exact_identity",
+        "worker_environment::tests::preparation_admission_is_fifo_for_queued_attempts",
+        "worker_environment::tests::copy_error_classification_is_exact",
+        "worker_environment::tests::reservation_refusal_is_typed_and_leaves_no_outstanding_capacity",
+        "git_test_fixture::tests::batched_config_has_exact_git_config_semantics",
+        "git_test_fixture::tests::unfamiliar_configs_and_values_use_original_commands"
+      ]
+    },
+    {
+      "name": "Flint execution and secret egress",
+      "tests": [
+        "flint::tests::host_io_is_structurally_confined_to_the_broker",
+        "flint::executor::tests::c02_redirect_and_negation_contract",
+        "flint::executor::tests::c17_parent_cancellation_reaches_nested_work",
+        "flint::executor::tests::a_denied_cd_aborts_while_a_missing_one_is_a_command_failure",
+        "flint::io::tests::path_normalization_cannot_escape_a_recursive_read_grant",
+        "flint::manifest::tests::native_runtime_discovery_excludes_changed_missing_and_denied_grants",
+        "flint::http::tests::secret_egress_keeps_allowed_loopback_and_untainted_requests_working",
+        "flint::http::tests::tainted_secret_egress_is_denied_before_bytes_reach_a_non_allowlisted_listener",
+        "flint::http::tests::secret_egress_checks_followed_redirect_material_before_the_hop_is_sent",
+        "flint::http::tests::collector_waits_for_delayed_connection_and_fragmented_request",
+        "flint_host::tests::run_command_outside_workspace_write_is_denied_and_leaves_no_marker",
+        "flint_host::tests::run_command_copy_cannot_bypass_the_destination_authority_boundary"
+      ]
+    },
+    {
+      "name": "Tool, inference and model placement",
+      "tests": [
+        "agent_runs::tests::a_finished_run_cannot_still_execute_tools",
+        "agent_runs::tests::a_working_run_may_execute_its_own_tool_calls",
+        "tools::tests::durable_run_tool_gate_treats_empty_current_grant_as_zero_authority",
+        "tool_loop::tests::validation_zero_is_measured_only_after_validation_tracking_is_observed",
+        "tool_call_pipeline::tests::missing_required_arg_refuses_repair",
+        "tool_call_pipeline::tests::unknown_tool_refuses_repair",
+        "tool_call_pipeline::tests::incomplete_provider_tool_call_reaches_typed_native_invalid_json_boundary",
+        "inference::tests::checkpoint_retains_open_tool_calls",
+        "inference::tests::recovery_eligibility_follows_transport_semantics_not_provider_name",
+        "inference::tests::parallel_results_preserve_model_order",
+        "placement_management::tests::adaptive_mmap_preserves_requested_args_and_rechecks_host_memory",
+        "placement_management::tests::ordinary_mmap_accounting_preserves_cache_and_context_residency",
+        "placement_management::tests::actual_mtp_overcommit_journals_physical_deficit_for_recovery",
+        "placement_management::native::candidate_flow_tests::custom_and_recommended_ram_recovery_require_authorization"
+      ]
+    },
+    {
+      "name": "Session continuity and test discipline",
+      "tests": [
+        "sessions::session_replace_read_gate_tests::session_replace_waits_for_an_open_reader_without_error_five",
+        "sessions::run_transition_recovery_tests::live_run_checkpoint_preserves_permission_required_tool_state",
+        "sessions::run_transition_recovery_tests::host_recovered_evidence_is_distinct_and_never_enters_model_history",
+        "sessions::project_identity_tests::capability_transition_is_single_writer_and_commits_lease_with_route_atomically",
+        "test_discipline::tests::no_test_launches_a_browser_engine",
+        "test_discipline::tests::a_live_test_may_not_lose_its_gate",
+        "test_discipline::tests::every_external_destination_is_declared",
+        "test_discipline::tests::no_test_socket_is_aimed_at_a_literal_non_loopback_host",
+        "test_discipline::tests::every_rule_fires_on_the_regression_it_exists_for",
+        "test_discipline::tests::the_guard_still_reads_the_test_sources"
+      ]
+    }
+  ]
+}

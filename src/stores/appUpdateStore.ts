@@ -1,5 +1,5 @@
 import { getVersion } from "@tauri-apps/api/app";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { create } from "zustand";
@@ -7,6 +7,7 @@ import { create } from "zustand";
 export type UpdatePhase = "idle" | "checking" | "current" | "available" | "downloading" | "installing" | "error";
 
 type AppUpdateState = {
+  updateMode: "source" | "packaged" | null;
   phase: UpdatePhase;
   currentVersion: string | null;
   availableVersion: string | null;
@@ -26,6 +27,7 @@ let pendingUpdate: Update | null = null;
 
 export const useAppUpdateStore = create<AppUpdateState>((set, get) => ({
   phase: "idle",
+  updateMode: null,
   currentVersion: null,
   availableVersion: null,
   notes: null,
@@ -44,11 +46,20 @@ export const useAppUpdateStore = create<AppUpdateState>((set, get) => ({
     set({ phase: "checking", error: null, lastCheckAt: Date.now() });
     try {
       const currentVersion = await getVersion();
+      const updateMode = await invoke<unknown>("app_update_mode");
+      if (updateMode !== "source" && updateMode !== "packaged") {
+        throw new Error("Application update mode could not be determined");
+      }
+      set({ currentVersion, updateMode });
+      // Tauri compares the embedded application version with the official feed.
+      // Source builds check the same feed but never retain an installer handle.
       const found = await check({ timeout: 15_000 });
       const previous = pendingUpdate;
-      pendingUpdate = found;
-      if (previous && previous !== found) {
-        try { await previous.close(); } catch { /* Resource may already have been released. */ }
+      pendingUpdate = updateMode === "packaged" ? found : null;
+      for (const unused of new Set([previous, found])) {
+        if (unused && unused !== pendingUpdate) {
+          try { await unused.close(); } catch { /* Resource may already have been released. */ }
+        }
       }
       set({
         phase: found ? "available" : "current",
@@ -59,9 +70,9 @@ export const useAppUpdateStore = create<AppUpdateState>((set, get) => ({
     } catch (error) {
       set({
         // If an update was already offered, a background network failure
-        // must not erase the offer (or its retained signed update handle).
+        // must not erase the offer (including source-only release notices).
         phase: silent
-          ? previousPhase === "available" && pendingUpdate ? "available"
+          ? previousPhase === "available" && get().availableVersion && (pendingUpdate || get().updateMode === "source") ? "available"
             : "idle"
           : "error",
         error: silent ? null : String(error),
@@ -69,7 +80,7 @@ export const useAppUpdateStore = create<AppUpdateState>((set, get) => ({
     }
   },
   async installUpdate() {
-    if (get().phase !== "available" || !pendingUpdate) return;
+    if (get().updateMode !== "packaged" || get().phase !== "available" || !pendingUpdate) return;
     const update = pendingUpdate;
     set({ phase: "downloading", error: null, downloaded: 0, total: null });
     try {

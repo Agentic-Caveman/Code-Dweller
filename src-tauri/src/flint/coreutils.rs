@@ -6,7 +6,7 @@
 //! outside a subset is a structured rejection, never a silent misparse.
 
 use super::{
-    builtins::{operands, BuiltinContext, CommandResult},
+    builtins::{operands, BuiltinContext, CommandResult, InputRead, OperandFailure, read_one_input, operand_failure, byte_records},
     error::{FlintError, FlintErrorCode, Steer},
     host,
     io::{resolve_path, FileMetadata},
@@ -46,7 +46,7 @@ pub enum FindPredicate {
     Type(char),
     Mtime(std::cmp::Ordering, u64),
     Mmin(std::cmp::Ordering, u64),
-    Size(std::cmp::Ordering, u64),
+    Size(std::cmp::Ordering, u64, u64),
     /// Strictly newer than this instant (`-newermt`). Parsed in local time.
     NewerMt(std::time::SystemTime),
 }
@@ -194,14 +194,9 @@ impl<'a> FindParser<'a> {
         // A closure can't borrow `composed` etc. alongside `self`, so the
         // primary parser is an inner fn taking what it needs and returning
         // what it learned.
-        let expr = parse_or(
-            &mut self,
-            &mut max_depth,
-            &mut saw_action,
-            &mut composed,
-            &mut grouped,
-            false,
-        )?;
+        let expr = if self.peek().is_none() { FindExpr::True } else {
+            parse_or(&mut self,&mut max_depth,&mut saw_action,&mut composed,&mut grouped,false)?
+        };
         if let Some(trailing) = self.peek() {
             // The reference classifies a stray non-flag word after the
             // expression as a path in the wrong place; anything else is a
@@ -350,7 +345,7 @@ fn parse_primary(
         "-name" | "-iname" | "-path" | "-ipath" => {
             let insensitive = word.starts_with("-i");
             let pattern = parser.take_value(&word)?;
-            let predicate = if word.starts_with("-name") {
+            let predicate = if matches!(word.as_str(), "-name" | "-iname") {
                 FindPredicate::Name { pattern, insensitive }
             } else {
                 FindPredicate::Path { pattern, insensitive }
@@ -410,12 +405,12 @@ fn parse_primary(
                     format!("find: invalid -size value {value}"),
                 )
             })?;
-            let bytes = match unit {
-                "" | "b" => count * 512,
-                "c" => count,
-                "k" => count * 1024,
-                "M" => count * 1024 * 1024,
-                "G" => count * 1024 * 1024 * 1024,
+            let unit_bytes = match unit {
+                "" | "b" => 512,
+                "c" => 1,
+                "k" => 1024,
+                "M" => 1024 * 1024,
+                "G" => 1024 * 1024 * 1024,
                 other => {
                     return Err(FlintError::runtime(
                         FlintErrorCode::UnsupportedConstruct,
@@ -423,7 +418,7 @@ fn parse_primary(
                     ))
                 }
             };
-            Ok(FindExpr::Predicate(FindPredicate::Size(ordering, bytes)))
+            Ok(FindExpr::Predicate(FindPredicate::Size(ordering, count, unit_bytes)))
         }
         "-newermt" => {
             let value = parser.take_value(&word)?;
@@ -481,20 +476,24 @@ pub fn find(
 
     let now = std::time::SystemTime::now();
     let mut output = String::new();
+    let mut errors=Vec::new();
     for start in &validated.starts {
         let root = resolve_path(context.cwd, start);
         walk_find(
             context,
             &root,
-            start.trim_end_matches(['/', '\\']),
+            start,
             0,
             &validated,
             now,
             &mut output,
-            FindTarget::Resolve,
+            &mut errors,
+            FindTarget::Start,
         )?;
     }
-    Ok(CommandResult::success(output.into_bytes()))
+    let mut result=CommandResult::success(output.into_bytes());
+    if !errors.is_empty() {result.status=1;result.stderr=errors.concat().into_bytes();}
+    Ok(result)
 }
 
 /// One filesystem entry as the evaluator sees it: everything a predicate may
@@ -503,6 +502,7 @@ struct FindEntry<'a> {
     display: &'a str,
     file_name: &'a str,
     is_dir: bool,
+    is_file: bool,
     metadata: Option<&'a FileMetadata>,
 }
 
@@ -575,14 +575,14 @@ impl FindEval<'_> {
                 }
             }
             FindPredicate::Type(kind) => match kind {
-                'f' => !self.entry.is_dir,
+                'f' => self.entry.is_file,
                 _ => self.entry.is_dir,
             },
             // Age arithmetic floors to whole units first, exactly like the
             // reference: a file modified 2.7 days ago counts as 2 days old.
             FindPredicate::Mtime(ordering, days) => {
-                let age_days = age_in(metadata, self.now, 86_400).unwrap_or(0);
-                age_days.cmp(days) == *ordering
+                signed_age_ns(metadata, self.now).is_some_and(|age|
+                    age.div_euclid(86_400_000_000_000).cmp(&i128::from(*days)) == *ordering)
             }
             // Pinned against the reference on this host (Git Bash findutils
             // 4.10), which does NOT truncate minutes the way it truncates
@@ -592,26 +592,21 @@ impl FindEval<'_> {
             // the whole-minute window ending at n. Verified by boundary
             // matrices at 25..175 s and 12..60 h.
             FindPredicate::Mmin(ordering, minutes) => {
-                let Some(age) = metadata
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|modified| self.now.duration_since(modified).ok())
-                else {
-                    return false;
-                };
-                let upper = std::time::Duration::from_secs(minutes.saturating_mul(60));
-                let lower = upper.saturating_sub(std::time::Duration::from_secs(60));
+                let Some(age) = signed_age_ns(metadata, self.now) else { return false; };
+                let upper = i128::from(*minutes) * 60_000_000_000;
+                let lower = upper - 60_000_000_000;
                 match ordering {
                     std::cmp::Ordering::Greater => age > upper,
                     std::cmp::Ordering::Less => age < upper,
                     std::cmp::Ordering::Equal => age >= lower && age < upper,
                 }
             }
-            FindPredicate::Size(ordering, bytes) => {
-                if self.entry.is_dir {
-                    return false;
-                }
-                let size = metadata.map(|m| m.len()).unwrap_or(0);
-                size.cmp(bytes) == *ordering
+            FindPredicate::Size(ordering, count, unit) => {
+                metadata.is_some_and(|m| {
+                    // MSYS/GNU stat reports a logical size of zero for Windows directories.
+                    let size = if cfg!(windows) && m.is_dir() { 0 } else { m.len() };
+                    size.div_ceil(*unit).cmp(count) == *ordering
+                })
             }
             // STRICTLY newer: a file stamped at the exact threshold instant is
             // not selected, matching the reference on the boundary.
@@ -624,30 +619,27 @@ impl FindEval<'_> {
 
 /// Whole-unit age between the entry's modification time and `now`. `None`
 /// means the host would not say (an unknowable mtime selects nothing).
-fn age_in(
-    metadata: Option<&FileMetadata>,
-    now: std::time::SystemTime,
-    unit_secs: u64,
-) -> Option<u64> {
-    metadata?
-        .modified()
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .map(|age| age.as_secs() / unit_secs)
+fn signed_age_ns(metadata: Option<&FileMetadata>, now: std::time::SystemTime) -> Option<i128> {
+    let modified = metadata?.modified().ok()?;
+    Some(match now.duration_since(modified) {
+        Ok(age) => age.as_nanos() as i128,
+        Err(future) => -(future.duration().as_nanos() as i128),
+    })
 }
 
 /// How `walk_find` is allowed to learn what a path is.
 #[derive(Clone, Copy)]
 enum FindTarget {
-    /// Resolve it through the broker: stat it, and descend if it is a directory.
-    /// Every operand names itself, so every operand arrives this way.
+    /// Explicit operand: POSIX find -P examines the terminal link itself.
+    Start,
+    /// Resolve an ordinary entry through the broker.
     Resolve,
     /// Do not resolve it. The enumeration that produced this entry said the
     /// broker will not follow it -- a link out of its own directory, or a
     /// dangling one -- so it is reported with what the enumeration knew and
     /// nothing more, and never descended into. The reference does not follow
     /// symlinks either without `-L`.
-    Unfollowed { is_dir: bool },
+    Unfollowed { is_dir: bool, is_reparse: bool },
 }
 
 fn walk_find(
@@ -658,25 +650,51 @@ fn walk_find(
     validated: &ValidatedFind,
     now: std::time::SystemTime,
     output: &mut String,
+    errors: &mut Vec<String>,
     target: FindTarget,
 ) -> Result<(), FlintError> {
+    context.io.assert_within_deadline_public()?;
+    let mut report = |error| -> Result<(),FlintError> {
+        let failure=OperandFailure::from_open_error(error)?;
+        errors.push(format!("find: '{display}': {}\n",failure.reason()));
+        Ok(())
+    };
+    let target = if matches!(target, FindTarget::Start) {
+        if display.is_empty() {
+            return report(crate::flint::io::io_error("find", absolute,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "empty operand")));
+        }
+        match context.io.find_root_is_reparse(absolute) {
+            Ok(true) => FindTarget::Unfollowed { is_dir: false, is_reparse: true },
+            Ok(false) => FindTarget::Resolve,
+            Err(error) => return report(error),
+        }
+    } else { target };
     let metadata = match target {
-        FindTarget::Resolve => Some(context.io.metadata(absolute)?),
+        FindTarget::Start => unreachable!(),
+        FindTarget::Resolve => match context.io.metadata_for_stat(absolute) {
+            Ok(metadata)=>Some(metadata),Err(error)=>return report(error),
+        },
         FindTarget::Unfollowed { .. } => None,
     };
     let is_dir = match target {
+        FindTarget::Start => unreachable!(),
         FindTarget::Resolve => metadata.as_ref().is_some_and(|metadata| metadata.is_dir()),
-        FindTarget::Unfollowed { is_dir } => is_dir,
+        FindTarget::Unfollowed { is_dir, is_reparse } => is_dir && !is_reparse,
     };
-    let file_name = absolute
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| display.to_string());
+    let is_file=match target {
+        FindTarget::Start => unreachable!(),
+        FindTarget::Resolve=>metadata.as_ref().is_some_and(|m|m.is_file()),
+        FindTarget::Unfollowed {is_dir,is_reparse}=>!is_dir && !is_reparse,
+    };
+    let stripped=display.trim_end_matches(['/', '\\']);
+    let file_name=if stripped.is_empty(){"/"}else{stripped.rsplit(['/', '\\']).next().unwrap_or(stripped)};
     let mut eval = FindEval {
         entry: FindEntry {
             display,
-            file_name: &file_name,
+            file_name,
             is_dir,
+            is_file,
             // An unfollowed entry has no metadata to test, and the predicates
             // already treat that as "selects nothing" rather than inventing an
             // answer -- `-size`, `-newermt` and the `-mtime` family all read
@@ -701,26 +719,28 @@ fn walk_find(
     if validated.max_depth.is_some_and(|max_depth| depth >= max_depth) {
         return Ok(());
     }
-    let mut entries = context
-        .io
-        .read_dir(absolute)?
-        .into_iter()
+    let entries = match context.io.read_dir(absolute) {
+        Ok(entries)=>entries,Err(error)=>return report(error),
+    }.into_iter()
         .map(|entry| {
             (
                 entry.file_name().to_string_lossy().to_string(),
                 entry.followable(),
                 entry.is_dir(),
+                entry.is_reparse(),
             )
         })
         .collect::<Vec<_>>();
-    entries.sort();
-    for (entry, followable, entry_is_dir) in entries {
+    // Preserve the filesystem's enumeration order. In particular NTFS
+    // collation is not Rust's case-sensitive string sort. Downstream head,
+    // xargs and command substitution observe this order.
+    for (entry, followable, entry_is_dir, is_reparse) in entries {
         let child = absolute.join(&entry);
-        let child_display = format!("{display}/{entry}");
-        let target = if followable {
+        let child_display = if display.ends_with('/') {format!("{display}{entry}")} else {format!("{display}/{entry}")};
+        let target = if followable && !is_reparse {
             FindTarget::Resolve
         } else {
-            FindTarget::Unfollowed { is_dir: entry_is_dir }
+            FindTarget::Unfollowed { is_dir: entry_is_dir, is_reparse }
         };
         walk_find(
             context,
@@ -730,6 +750,7 @@ fn walk_find(
             validated,
             now,
             output,
+            errors,
             target,
         )?;
     }
@@ -798,6 +819,26 @@ fn char_set_matches_with_mask(set: &[char], mask: Option<&[bool]>, ch: char) -> 
     let mut matched = false;
     let mut index = if negated { 1 } else { 0 };
     while index < set.len() {
+        if set[index] == '[' && is_active(index) && set.get(index+1) == Some(&':') {
+            if let Some(end) = (index+2..set.len().saturating_sub(1)).find(|&j|
+                set[j] == ':' && set[j+1] == ']' && is_active(j+1)) {
+                let name = set[index+2..end].iter().collect::<String>();
+                let class = match name.as_str() {
+                    "alnum" => Some(ch.is_alphanumeric()), "alpha" => Some(ch.is_alphabetic()),
+                    "blank" => Some(matches!(ch, ' ' | '\t')), "cntrl" => Some(ch.is_control()),
+                    "digit" => Some(ch.is_ascii_digit()), "graph" => Some(!ch.is_control() && !ch.is_whitespace()),
+                    "lower" => Some(ch.is_lowercase()), "print" => Some(!ch.is_control()),
+                    "punct" => Some(ch.is_ascii_punctuation()), "space" => Some(ch.is_whitespace()),
+                    "upper" => Some(ch.is_uppercase()), "xdigit" => Some(ch.is_ascii_hexdigit()),
+                    _ => None,
+                };
+                if let Some(hit) = class {
+                    matched |= hit;
+                    index = end+2;
+                    continue;
+                }
+            }
+        }
         if index + 2 < set.len() && set[index + 1] == '-' && is_active(index + 1) {
             if (set[index]..=set[index + 2]).contains(&ch) {
                 matched = true;
@@ -817,79 +858,236 @@ fn char_set_matches_with_mask(set: &[char], mask: Option<&[bool]>, ch: char) -> 
 
 const DIFF_MAX_LINES: usize = 20_000;
 
-pub fn diff(
-    args: &[String],
-    stdin: &[u8],
-    context: &mut BuiltinContext<'_>,
-) -> Result<CommandResult, FlintError> {
-    let mut labels: Vec<String> = Vec::new();
-    let mut files: Vec<String> = Vec::new();
-    let mut index = 0usize;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffMode { Normal, Unified, Brief }
+
+#[derive(Debug, Clone)]
+pub(crate) struct DiffPlan {
+    pub files: Vec<String>,
+    pub recursive: bool,
+    mode: DiffMode,
+    labels: Vec<String>,
+    options: Vec<String>,
+}
+
+pub(crate) fn parse_diff_args(args: &[String]) -> Result<DiffPlan, FlintError> {
+    let mut plan = DiffPlan { files: Vec::new(), recursive: false, mode: DiffMode::Normal,
+        labels: Vec::new(), options: Vec::new() };
+    let mut index = 0;
+    let mut operands_only = false;
     while index < args.len() {
-        match args[index].as_str() {
-            "-u" | "--unified" => {}
-            "--label" => {
-                index += 1;
-                labels.push(args.get(index).cloned().ok_or_else(|| {
-                    FlintError::runtime(
-                        FlintErrorCode::ExecutionFailed,
-                        "diff: --label requires a value",
-                    )
-                })?);
-            }
-            value if !value.starts_with('-') || value == "-" => files.push(value.to_string()),
-            other => {
-                return Err(FlintError::runtime(
+        let arg = args[index].as_str();
+        if operands_only || arg == "-" || !arg.starts_with('-') {
+            plan.files.push(arg.to_string());
+        } else {
+            match arg {
+                "--" => operands_only = true,
+                "--unified" => { if plan.mode != DiffMode::Brief { plan.mode = DiffMode::Unified; } },
+                "--brief" => plan.mode = DiffMode::Brief,
+                "--recursive" => plan.recursive = true,
+                "--label" | "-L" => {
+                    plan.options.push(arg.to_string());
+                    index += 1;
+                    let label = args.get(index).cloned().ok_or_else(|| FlintError::runtime(
+                        FlintErrorCode::ExecutionFailed, "diff: --label requires a value"))?;
+                    plan.labels.push(label.clone());
+                    plan.options.push(label);
+                    index += 1;
+                    continue;
+                }
+                value if value.starts_with("--label=") => plan.labels.push(value[8..].to_string()),
+                value if value.len() > 1 && !value.starts_with("--")
+                    && value[1..].chars().all(|c| matches!(c, 'u' | 'q' | 'r')) => {
+                    for flag in value[1..].chars() {
+                        match flag {
+                            'u' if plan.mode != DiffMode::Brief => plan.mode = DiffMode::Unified,
+                            'q' => plan.mode = DiffMode::Brief,
+                            'r' => plan.recursive = true,
+                            _ => {}
+                        }
+                    }
+                }
+                other => return Err(FlintError::runtime(
                     FlintErrorCode::UnsupportedConstruct,
-                    format!("diff supports unified output only (-u, --label); got {other}"),
-                ))
+                    format!("diff supports normal, unified, brief and recursive comparison; got {other}"),
+                )),
             }
+            if arg != "--" { plan.options.push(arg.to_string()); }
         }
         index += 1;
     }
-    if files.len() != 2 {
-        return Ok(CommandResult::failure("diff: expected exactly two files\n"));
+    if plan.labels.len() > 2 {
+        return Err(FlintError::runtime(FlintErrorCode::UnsupportedConstruct, "diff supports at most two labels"));
     }
-    let read = |context: &BuiltinContext<'_>, name: &str| -> Result<Vec<u8>, FlintError> {
-        if name == "-" {
-            Ok(stdin.to_vec())
-        } else {
-            context.io.read(&resolve_path(context.cwd, name))
-        }
-    };
-    let left = read(context, &files[0])?;
-    let right = read(context, &files[1])?;
-    if left == right {
-        return Ok(CommandResult::success(Vec::new()));
-    }
-    let left_text = String::from_utf8_lossy(&left).to_string();
-    let right_text = String::from_utf8_lossy(&right).to_string();
-    let left_label = labels.first().cloned().unwrap_or_else(|| files[0].clone());
-    let right_label = labels.get(1).cloned().unwrap_or_else(|| files[1].clone());
-    let body = unified_diff(&left_text, &right_text, &left_label, &right_label)?;
-    Ok(CommandResult {
-        status: 1,
-        native_status: None,
-        stdout: body.into_bytes(),
-        stderr: Vec::new(),
-        network: None,
-    })
+    Ok(plan)
 }
 
-fn unified_diff(
-    left: &str,
-    right: &str,
+fn diff_error(message: impl Into<String>) -> FlintError {
+    FlintError::runtime(FlintErrorCode::ExecutionFailed, message)
+}
+
+type DiffFile = (Vec<u8>, Option<FileMetadata>);
+
+fn diff_header(name: &str, explicit: Option<&String>, metadata: Option<&FileMetadata>) -> Result<String, FlintError> {
+    if let Some(label) = explicit { return Ok(label.clone()); }
+    if let Some(meta) = metadata {
+        let stamp = meta.modified().map_err(|e| diff_error(format!("diff: cannot read modification time: {e}")))?;
+        let time: chrono::DateTime<chrono::Local> = stamp.into();
+        Ok(format!("{name}\t{}", time.format("%Y-%m-%d %H:%M:%S%.9f %z")))
+    } else {
+        Ok(name.to_string())
+    }
+}
+
+fn compare_diff_files(plan: &DiffPlan, left_name: &str, right_name: &str,
+    left: DiffFile, right: DiffFile, nested: bool, output: &mut Vec<u8>) -> Result<bool, FlintError> {
+    if left.0 == right.0 { return Ok(false); }
+    let left_label = plan.labels.first().map(String::as_str).unwrap_or(left_name);
+    let right_label = plan.labels.get(1).map(String::as_str).unwrap_or(right_name);
+    if plan.mode == DiffMode::Brief {
+        output.extend_from_slice(format!("Files {left_label} and {right_label} differ\n").as_bytes());
+    } else if left.0.contains(&0) || right.0.contains(&0) {
+        output.extend_from_slice(format!("Binary files {left_label} and {right_label} differ\n").as_bytes());
+    } else {
+        if nested {
+            output.extend_from_slice(b"diff ");
+            for option in &plan.options { output.extend_from_slice(option.as_bytes()); output.push(b' '); }
+            output.extend_from_slice(format!("{left_name} {right_name}\n").as_bytes());
+        }
+        let a = &left.0;
+        let b = &right.0;
+        let unified = plan.mode == DiffMode::Unified;
+        let (lh,rh) = if unified {
+            (diff_header(left_name, plan.labels.first(), left.1.as_ref())?,
+             diff_header(right_name, plan.labels.get(1), right.1.as_ref())?)
+        } else { (String::new(), String::new()) };
+        output.extend(render_diff(a, b, &lh, &rh, unified)?);
+    }
+    Ok(true)
+}
+
+fn diff_child_name(root: &str, relative: &Path) -> String {
+    let suffix = relative.to_string_lossy().replace('\\', "/");
+    if suffix.is_empty() { root.to_string() }
+    else if root.ends_with('/') { format!("{root}{suffix}") }
+    else { format!("{root}/{suffix}") }
+}
+
+fn compare_diff_directories(
+    plan: &DiffPlan, context: &BuiltinContext<'_>,
+    left_root: &super::io::FlintBoundReadTree, right_root: &super::io::FlintBoundReadTree,
+    relative: &Path, output: &mut Vec<u8>,
+) -> Result<bool, FlintError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let left = context.io.diff_tree_directory(left_root, relative)?.into_iter()
+        .map(|e| (e.file_name(), e)).collect::<BTreeMap<_,_>>();
+    let right = context.io.diff_tree_directory(right_root, relative)?.into_iter()
+        .map(|e| (e.file_name(), e)).collect::<BTreeMap<_,_>>();
+    let names = left.keys().chain(right.keys()).collect::<BTreeSet<_>>();
+    let mut changed = false;
+    for name in names {
+        let path = relative.join(name);
+        let a = diff_child_name(&plan.files[0], &path);
+        let b = diff_child_name(&plan.files[1], &path);
+        match (left.get(name), right.get(name)) {
+            (Some(l), Some(r)) => {
+                if l.is_reparse() || r.is_reparse() {
+                    return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                        "diff refuses reparse entries during directory comparison"));
+                }
+                match (l.is_dir(), r.is_dir()) {
+                    (true, true) if plan.recursive => {
+                        changed |= compare_diff_directories(plan, context, left_root, right_root, &path, output)?;
+                    }
+                    (true, true) => output.extend_from_slice(format!("Common subdirectories: {a} and {b}\n").as_bytes()),
+                    (false, false) => {
+                        let (lb,lm) = context.io.diff_tree_file(left_root, &path)?;
+                        let (rb,rm) = context.io.diff_tree_file(right_root, &path)?;
+                        changed |= compare_diff_files(plan, &a, &b, (lb,Some(lm)), (rb,Some(rm)), true, output)?;
+                    }
+                    (true, false) => { output.extend_from_slice(format!("File {a} is a directory while file {b} is a regular file\n").as_bytes()); changed = true; }
+                    (false, true) => { output.extend_from_slice(format!("File {a} is a regular file while file {b} is a directory\n").as_bytes()); changed = true; }
+                }
+            }
+            (Some(_), None) => { output.extend_from_slice(format!("Only in {}: {}\n", diff_child_name(&plan.files[0], relative), name.to_string_lossy()).as_bytes()); changed = true; }
+            (None, Some(_)) => { output.extend_from_slice(format!("Only in {}: {}\n", diff_child_name(&plan.files[1], relative), name.to_string_lossy()).as_bytes()); changed = true; }
+            _ => unreachable!(),
+        }
+    }
+    Ok(changed)
+}
+
+pub(crate) fn diff(
+    plan: &DiffPlan, stdin: &[u8], context: &mut BuiltinContext<'_>,
+) -> Result<CommandResult, FlintError> {
+    if plan.files.len() != 2 {
+        // Exit 1 means a successful comparison found differences. Invalid
+        // invocation is trouble (2), never a completed comparison.
+        let mut failure = CommandResult::failure("diff: expected exactly two files\n");
+        failure.status = 2;
+        return Ok(failure);
+    }
+    let mut names = plan.files.clone();
+    let is_directory = |name: &str| -> Result<bool, FlintError> {
+        if name == "-" { Ok(false) }
+        else { Ok(context.io.metadata(&resolve_path(context.cwd, name))?.is_dir()) }
+    };
+    let diagnostic=|name:&str,error:FlintError| -> Result<CommandResult,FlintError> {
+        let mut result=operand_failure("diff",name,&OperandFailure::from_open_error(error)?);
+        result.status=2;Ok(result)
+    };
+    let ld=match is_directory(&names[0]) {Ok(value)=>value,Err(error)=>return diagnostic(&names[0],error)};
+    let rd=match is_directory(&names[1]) {Ok(value)=>value,Err(error)=>return diagnostic(&names[1],error)};
+    let mut output = Vec::new();
+    let changed = if ld && rd {
+        let l = context.io.bind_read_tree(&resolve_path(context.cwd, &names[0]))?;
+        let r = context.io.bind_read_tree(&resolve_path(context.cwd, &names[1]))?;
+        compare_diff_directories(plan, context, &l, &r, Path::new(""), &mut output)?
+    } else {
+        if ld || rd {
+            let directory = if ld {0} else {1};
+            let file = 1-directory;
+            if names[file] == "-" { return Err(diff_error("diff: cannot compare standard input to a directory")); }
+            let path = resolve_path(context.cwd, &names[file]);
+            let basename = path.file_name().ok_or_else(|| diff_error("diff: file has no basename"))?;
+            names[directory] = diff_child_name(&names[directory], Path::new(basename));
+        }
+        let read = |name: &str| -> Result<DiffFile, FlintError> {
+            if name == "-" { Ok((stdin.to_vec(), None)) }
+            else {
+                let (bytes, metadata) = context.io.read_with_metadata(&resolve_path(context.cwd, name))?;
+                Ok((bytes,Some(metadata)))
+            }
+        };
+        let left=match read(&names[0]) {Ok(value)=>value,Err(error)=>return diagnostic(&names[0],error)};
+        let right=match read(&names[1]) {Ok(value)=>value,Err(error)=>return diagnostic(&names[1],error)};
+        compare_diff_files(plan,&names[0],&names[1],left,right,false,&mut output)?
+    };
+    let mut result = CommandResult::success(output);
+    result.status = i32::from(changed);
+    Ok(result)
+}
+
+#[cfg(test)]
+fn unified_diff(left: &str, right: &str, left_label: &str, right_label: &str) -> Result<String, FlintError> {
+    render_diff(left.as_bytes(), right.as_bytes(), left_label, right_label, true).map(|bytes| String::from_utf8(bytes).expect("UTF-8 inputs and headers"))
+}
+
+fn render_diff(
+    left: &[u8],
+    right: &[u8],
     left_label: &str,
     right_label: &str,
-) -> Result<String, FlintError> {
+    unified: bool,
+) -> Result<Vec<u8>, FlintError> {
     #[derive(Clone, Copy, PartialEq)]
     enum Op {
         Keep,
         Remove,
         Add,
     }
-    let left_lines: Vec<&str> = left.lines().collect();
-    let right_lines: Vec<&str> = right.lines().collect();
+    let left_lines: Vec<&[u8]> = left.split_inclusive(|byte| *byte == b'\n').collect();
+    let right_lines: Vec<&[u8]> = right.split_inclusive(|byte| *byte == b'\n').collect();
     if left_lines.len() > DIFF_MAX_LINES || right_lines.len() > DIFF_MAX_LINES {
         return Err(FlintError::runtime(
             FlintErrorCode::ExecutionFailed,
@@ -927,6 +1125,39 @@ fn unified_diff(
     ops.extend(std::iter::repeat_n(Op::Remove, n - i));
     ops.extend(std::iter::repeat_n(Op::Add, m - j));
 
+    // GNU normal diff groups consecutive additions/deletions into one
+    // command. Empty ranges use the number of preceding lines.
+    if !unified {
+        fn range(start: usize, count: usize) -> String {
+            match count {
+                0 => start.to_string(),
+                1 => (start+1).to_string(),
+                _ => format!("{},{}", start+1, start+count),
+            }
+        }
+        fn line(out: &mut Vec<u8>, prefix: &str, text: &[u8]) {
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(text);
+            if !text.ends_with(b"\n") { out.extend_from_slice(b"\n\\ No newline at end of file\n"); }
+        }
+        let (mut a, mut b, mut index) = (0usize,0usize,0usize);
+        let mut output = Vec::new();
+        while index < ops.len() {
+            if ops[index] == Op::Keep { a+=1; b+=1; index+=1; continue; }
+            let (la,lb) = (a,b);
+            while index < ops.len() && ops[index] != Op::Keep {
+                match ops[index] { Op::Remove => a+=1, Op::Add => b+=1, _ => unreachable!() }
+                index+=1;
+            }
+            let code = if a==la {'a'} else if b==lb {'d'} else {'c'};
+            output.extend_from_slice(format!("{}{code}{}\n", range(la,a-la), range(lb,b-lb)).as_bytes());
+            for text in &left_lines[la..a] { line(&mut output,"< ",text); }
+            if code=='c' { output.extend_from_slice(b"---\n"); }
+            for text in &right_lines[lb..b] { line(&mut output,"> ",text); }
+        }
+        return Ok(output);
+    }
+
     const CONTEXT: usize = 3;
     // Mark which op indices are inside a hunk (change ± context).
     let mut include = vec![false; ops.len()];
@@ -940,9 +1171,9 @@ fn unified_diff(
         }
     }
 
-    let left_missing_newline = !left.is_empty() && !left.ends_with('\n');
-    let right_missing_newline = !right.is_empty() && !right.ends_with('\n');
-    let mut out = format!("--- {left_label}\n+++ {right_label}\n");
+    let left_missing_newline = !left.is_empty() && !left.ends_with(b"\n");
+    let right_missing_newline = !right.is_empty() && !right.ends_with(b"\n");
+    let mut out = format!("--- {left_label}\n+++ {right_label}\n").into_bytes();
     let mut index = 0usize;
     let (mut left_line, mut right_line) = (0usize, 0usize);
     while index < ops.len() {
@@ -963,34 +1194,37 @@ fn unified_diff(
         let (hunk_left_start, hunk_right_start) = (left_line, right_line);
         let mut hunk_left_count = 0usize;
         let mut hunk_right_count = 0usize;
-        let mut body = String::new();
+        let mut body = Vec::new();
         while index < ops.len() && include[index] {
             match ops[index] {
                 Op::Keep => {
-                    body.push(' ');
-                    body.push_str(left_lines[left_line]);
-                    body.push('\n');
+                    body.push(b' ');
+                    body.extend_from_slice(left_lines[left_line].strip_suffix(b"\n").unwrap_or(left_lines[left_line]));
+                    body.push(b'\n');
+                    if !left_lines[left_line].ends_with(b"\n") {
+                        body.extend_from_slice(b"\\ No newline at end of file\n");
+                    }
                     left_line += 1;
                     right_line += 1;
                     hunk_left_count += 1;
                     hunk_right_count += 1;
                 }
                 Op::Remove => {
-                    body.push('-');
-                    body.push_str(left_lines[left_line]);
-                    body.push('\n');
+                    body.push(b'-');
+                    body.extend_from_slice(left_lines[left_line].strip_suffix(b"\n").unwrap_or(left_lines[left_line]));
+                    body.push(b'\n');
                     if left_missing_newline && left_line == left_lines.len() - 1 {
-                        body.push_str("\\ No newline at end of file\n");
+                        body.extend_from_slice(b"\\ No newline at end of file\n");
                     }
                     left_line += 1;
                     hunk_left_count += 1;
                 }
                 Op::Add => {
-                    body.push('+');
-                    body.push_str(right_lines[right_line]);
-                    body.push('\n');
+                    body.push(b'+');
+                    body.extend_from_slice(right_lines[right_line].strip_suffix(b"\n").unwrap_or(right_lines[right_line]));
+                    body.push(b'\n');
                     if right_missing_newline && right_line == right_lines.len() - 1 {
-                        body.push_str("\\ No newline at end of file\n");
+                        body.extend_from_slice(b"\\ No newline at end of file\n");
                     }
                     right_line += 1;
                     hunk_right_count += 1;
@@ -1008,12 +1242,12 @@ fn unified_diff(
                 format!("{display_start},{count}")
             }
         };
-        out.push_str(&format!(
+        out.extend_from_slice(format!(
             "@@ -{} +{} @@\n",
             render_side(hunk_left_start, hunk_left_count),
             render_side(hunk_right_start, hunk_right_count)
-        ));
-        out.push_str(&body);
+        ).as_bytes());
+        out.extend(body);
     }
     Ok(out)
 }
@@ -1117,139 +1351,188 @@ pub fn cut(
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
     let ValidatedCut { delimiter, fields, characters, only_delimited, files } = parse_cut(args)?;
-    let input = read_single_input(&files, stdin, context, "cut")?;
-    let text = String::from_utf8_lossy(&input);
-    let mut out = String::new();
-    for line in text.lines() {
-        if let Some(ranges) = &characters {
-            let selected: String = line
-                .chars()
-                .enumerate()
-                .filter(|(position, _)| in_ranges(ranges, position + 1))
-                .map(|(_, ch)| ch)
-                .collect();
-            out.push_str(&selected);
-            out.push('\n');
-        } else if let Some(ranges) = &fields {
-            if !line.contains(&delimiter) {
-                if !only_delimited {
-                    out.push_str(line);
-                    out.push('\n');
-                }
+    if files.len()>1 {return Err(FlintError::unsupported("cut with multiple files",0));}
+    let input=match read_one_input(files.first().map(String::as_str),stdin,context)? {
+        InputRead::Bytes(bytes)=>bytes,
+        InputRead::Failed{name,failure}=>return Ok(operand_failure("cut",&name,&failure)),
+    };
+    let mut out=Vec::new();
+    for line in byte_records(&input) {
+        if let Some(ranges)=&characters {
+            out.extend(line.iter().copied().enumerate().filter(|(i,_)|in_ranges(ranges,i+1)).map(|(_,b)|b));
+        } else if let Some(ranges)=&fields {
+            let delim=delimiter.as_bytes();
+            if delim.is_empty() {return Ok(CommandResult::failure("cut: delimiter must not be empty\n"));}
+            let mut start=0;let mut parts=Vec::new();
+            while let Some(at)=line[start..].windows(delim.len()).position(|w|w==delim) {
+                let end=start+at;parts.push(&line[start..end]);start=end+delim.len();
+            }
+            if parts.is_empty() {
+                if !only_delimited {out.extend_from_slice(line);out.push(b'\n');}
                 continue;
             }
-            let selected = line
-                .split(delimiter.as_str())
-                .enumerate()
-                .filter(|(position, _)| in_ranges(ranges, position + 1))
-                .map(|(_, field)| field)
-                .collect::<Vec<_>>()
-                .join(&delimiter);
-            out.push_str(&selected);
-            out.push('\n');
+            parts.push(&line[start..]);
+            let mut selected=0;
+            for (i,field) in parts.into_iter().enumerate() {
+                if in_ranges(ranges,i+1) {
+                    if selected>0 {out.extend_from_slice(delim);}
+                    out.extend_from_slice(field);selected+=1;
+                }
+            }
         } else {
-            return Ok(CommandResult::failure(
-                "cut: you must specify a list of fields (-f) or characters (-c)\n",
-            ));
+            return Ok(CommandResult::failure("cut: you must specify a list of fields (-f) or characters (-c)\n"));
         }
+        out.push(b'\n');
     }
-    Ok(CommandResult::success(out.into_bytes()))
+    Ok(CommandResult::success(out))
 }
 
 // --- tr ----------------------------------------------------------------------
 
-fn expand_tr_set(raw: &str) -> Result<Vec<char>, FlintError> {
+/// A parsed character set is byte-oriented, like GNU tr in the C locale.
+/// In particular a complement is over 0..=255, not over Unicode scalar values.
+fn expand_tr_set(raw: &str) -> Result<Vec<u8>, FlintError> {
+    fn atom(bytes: &[u8], i: &mut usize) -> Vec<u8> {
+        let ch = bytes[*i];
+        *i += 1;
+        if ch != b'\\' || *i == bytes.len() {
+            return vec![ch];
+        }
+        let ch = bytes[*i];
+        *i += 1;
+        if (b'0'..=b'7').contains(&ch) {
+            let mut value = u16::from(ch - b'0');
+            for _ in 0..2 {
+                if *i == bytes.len() || !(b'0'..=b'7').contains(&bytes[*i]) {
+                    break;
+                }
+                let next = value * 8 + u16::from(bytes[*i] - b'0');
+                if next > 255 {
+                    break;
+                }
+                value = next;
+                *i += 1;
+            }
+            return vec![value as u8];
+        }
+        vec![match ch {
+            b'a' => 7, b'b' => 8, b'f' => 12, b'n' => 10,
+            b'r' => 13, b't' => 9, b'v' => 11, other => other,
+        }]
+    }
+    let bytes = raw.as_bytes();
     let mut out = Vec::new();
-    let chars: Vec<char> = raw.chars().collect();
-    let mut index = 0usize;
-    while index < chars.len() {
-        // Character classes.
-        if chars[index] == '[' && chars.get(index + 1) == Some(&':') {
-            let close = raw[index..].find(":]").map(|offset| offset + index);
-            if let Some(close) = close {
-                let class: String = chars[index + 2..close].iter().collect();
-                let members: Vec<char> = match class.as_str() {
-                    "upper" => ('A'..='Z').collect(),
-                    "lower" => ('a'..='z').collect(),
-                    "digit" => ('0'..='9').collect(),
-                    "alpha" => ('a'..='z').chain('A'..='Z').collect(),
-                    "alnum" => ('a'..='z').chain('A'..='Z').chain('0'..='9').collect(),
-                    "space" => vec![' ', '\t', '\n', '\r', '\x0b', '\x0c'],
-                    other => {
-                        return Err(FlintError::runtime(
-                            FlintErrorCode::UnsupportedConstruct,
-                            format!("tr does not support the [:{other}:] class"),
-                        ))
-                    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"[:") {
+            if let Some(close) = bytes[i+2..].windows(2).position(|w| w == b":]") {
+                let end = i + 2 + close;
+                let name = &raw[i+2..end];
+                let members: Vec<u8> = match name {
+                    "upper" => (b'A'..=b'Z').collect(),
+                    "lower" => (b'a'..=b'z').collect(),
+                    "digit" => (b'0'..=b'9').collect(),
+                    "alpha" => (b'A'..=b'Z').chain(b'a'..=b'z').collect(),
+                    "alnum" => (b'0'..=b'9').chain(b'A'..=b'Z').chain(b'a'..=b'z').collect(),
+                    "space" => vec![9, 10, 11, 12, 13, 32],
+                    "print" => (32..=126).collect(),
+                    other => return Err(FlintError::runtime(
+                        FlintErrorCode::UnsupportedConstruct,
+                        format!("tr does not support the [:{other}:] class"),
+                    )),
                 };
                 out.extend(members);
-                index = close + 2;
+                i = end + 2;
                 continue;
             }
         }
-        if chars[index] == '\\' && index + 1 < chars.len() {
-            out.push(match chars[index + 1] {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                '0' => '\0',
-                other => other,
-            });
-            index += 2;
-            continue;
+        let first = atom(bytes, &mut i)[0];
+        if i + 1 < bytes.len() && bytes[i] == b'-' {
+            let mut end = i + 1;
+            let last = atom(bytes, &mut end)[0];
+            if first <= last {
+                out.extend(first..=last);
+                i = end;
+                continue;
+            }
         }
-        if index + 2 < chars.len() && chars[index + 1] == '-' && chars[index + 2] >= chars[index] {
-            out.extend(chars[index]..=chars[index + 2]);
-            index += 3;
-            continue;
-        }
-        out.push(chars[index]);
-        index += 1;
+        out.push(first);
     }
     Ok(out)
 }
 
-pub fn tr(args: &[String], stdin: &[u8]) -> Result<CommandResult, FlintError> {
-    let delete = args.iter().any(|arg| arg == "-d" || arg == "--delete");
-    let sets: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-') || arg.as_str() == "-").collect();
+#[derive(Debug, Clone)]
+pub struct ValidatedTr {
+    delete: bool,
+    from: Option<Vec<u8>>,
+    to: Option<Vec<u8>>,
+}
+
+/// The same interpretation is used by the non-executing census and dispatch.
+/// Unknown flags and character classes are refused here, not later at runtime.
+pub fn parse_tr(args: &[String]) -> Result<ValidatedTr, FlintError> {
+    let mut delete = false;
+    let mut complement = false;
+    let mut operands_only = false;
+    let mut sets = Vec::new();
     for arg in args {
-        if arg.starts_with('-') && !matches!(arg.as_str(), "-d" | "--delete" | "-") {
-            return Err(FlintError::runtime(
-                FlintErrorCode::UnsupportedConstruct,
-                format!("tr supports SET1 SET2 and -d SET1; got {arg}"),
-            ));
+        if operands_only {
+            sets.push(arg.as_str());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => operands_only = true,
+            "--delete" => delete = true,
+            "--complement" => complement = true,
+            a if a.starts_with('-') && a.len() > 1 => {
+                if !a[1..].chars().all(|c| matches!(c, 'c' | 'C' | 'd')) {
+                    return Err(FlintError::runtime(
+                        FlintErrorCode::UnsupportedConstruct,
+                        format!("tr supports SET1 SET2, -d and -c; got {arg}"),
+                    ));
+                }
+                delete |= a.contains('d');
+                complement |= a.contains('c') || a.contains('C');
+            }
+            _ => sets.push(arg.as_str()),
         }
     }
-    let text = String::from_utf8_lossy(stdin);
-    if delete {
-        let Some(set) = sets.first() else {
-            return Ok(CommandResult::failure("tr: missing operand\n"));
-        };
-        let members = expand_tr_set(set)?;
-        let out: String = text.chars().filter(|ch| !members.contains(ch)).collect();
-        return Ok(CommandResult::success(out.into_bytes()));
+    // Missing operands retain their existing command-level failure. Interpret
+    // every supplied, used set here so a runtime parser cannot disagree.
+    let mut from = sets.first().map(|s| expand_tr_set(s)).transpose()?;
+    if complement {
+        if let Some(set) = &mut from {
+            let mut present = [false; 256];
+            for &b in set.iter() { present[b as usize] = true; }
+            *set = (0..=255u8).filter(|&b| !present[b as usize]).collect();
+        }
     }
-    let (Some(from_raw), Some(to_raw)) = (sets.first(), sets.get(1)) else {
+    let to = if delete { None } else { sets.get(1).map(|s| expand_tr_set(s)).transpose()? };
+    Ok(ValidatedTr { delete, from, to })
+}
+
+pub fn tr(args: &[String], stdin: &[u8]) -> Result<CommandResult, FlintError> {
+    let ValidatedTr { delete, from, to } = parse_tr(args)?;
+    let Some(from) = from else {
         return Ok(CommandResult::failure("tr: missing operand\n"));
     };
-    let from = expand_tr_set(from_raw)?;
-    let mut to = expand_tr_set(to_raw)?;
+    if delete {
+        let mut present = [false; 256];
+        for b in from { present[b as usize] = true; }
+        return Ok(CommandResult::success(stdin.iter().copied().filter(|&b| !present[b as usize]).collect::<Vec<_>>()));
+    }
+    let Some(mut to) = to else {
+        return Ok(CommandResult::failure("tr: missing operand\n"));
+    };
     if to.is_empty() {
         return Ok(CommandResult::failure("tr: when not truncating set1, string2 must be non-empty\n"));
     }
-    while to.len() < from.len() {
-        to.push(*to.last().unwrap());
+    if to.len() < from.len() {
+        to.resize(from.len(), *to.last().unwrap());
     }
-    let out: String = text
-        .chars()
-        .map(|ch| {
-            from.iter()
-                .position(|member| *member == ch)
-                .map(|position| to[position])
-                .unwrap_or(ch)
-        })
-        .collect();
-    Ok(CommandResult::success(out.into_bytes()))
+    let mut translation = std::array::from_fn::<_, 256, _>(|i| i as u8);
+    for (a, b) in from.into_iter().zip(to) { translation[a as usize] = b; }
+    Ok(CommandResult::success(stdin.iter().map(|&b| translation[b as usize]).collect::<Vec<_>>()))
 }
 
 // --- tee ---------------------------------------------------------------------
@@ -1261,36 +1544,80 @@ pub fn tee(
 ) -> Result<CommandResult, FlintError> {
     super::builtins::reject_unknown_flags_for("tee", args, &["-a", "--append"])?;
     let append = args.iter().any(|arg| arg == "-a" || arg == "--append");
+    let mut result=CommandResult::success(stdin.to_vec());
     for file in operands(args, &[]) {
-        context
-            .io
-            .write(&resolve_path(context.cwd, file), stdin, append)?;
+        if let Err(error)=context.io.write(&resolve_path(context.cwd,file),stdin,append) {
+            let failure=OperandFailure::from_open_error(error)?;
+            let err=operand_failure("tee",file,&failure);
+            result.status=err.status;result.stderr.extend(err.stderr);
+        }
     }
-    Ok(CommandResult::success(stdin.to_vec()))
+    Ok(result)
 }
 
 // --- which / type ------------------------------------------------------------
+
+// Interrogation is not command resolution. Do not acquire capabilities,
+// search ambient PATH, or report denied or unhealthy grants as alternatives.
+fn lookup_manifest_path<'a>(name: &str, context: &'a BuiltinContext<'_>) -> Option<&'a Path> {
+    if context.manifest.denied.contains_key(name) || context.host.deny_approved_program(name) {
+        return None;
+    }
+    context.manifest.executable_for(name, context.host).map(|path| path.as_path())
+}
+
+// Both queries support -a within the one-pinned-path-per-name manifest.
+// Only which accepts --all. Never silently discard unsupported options.
+fn lookup_args<'a>(command: &str, args: &'a [String]) -> Result<(bool, Vec<&'a str>), CommandResult> {
+    let mut all = false;
+    let mut names = Vec::new();
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+        } else if options && (arg == "-a" || (command == "which" && arg == "--all")) {
+            all = true;
+        } else if options && arg.starts_with('-') && arg != "-" {
+            let mut failure = CommandResult::failure(format!("{command}: unsupported option: {arg}\n"));
+            failure.status = 2;
+            return Err(failure);
+        } else {
+            names.push(arg.as_str());
+            if command == "type" {
+                options = false;
+            }
+        }
+    }
+    Ok((all, names))
+}
 
 pub fn which(
     args: &[String],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
+    let (_, names) = match lookup_args("which", args) {
+        Ok(parsed) => parsed,
+        Err(failure) => return Ok(failure),
+    };
     let mut out = String::new();
     let mut stderr = String::new();
-    let mut all_found = true;
-    for name in operands(args, &[]) {
-        if let Some(capability) = context.manifest.executable_for(name, context.host) {
+    let mut missing = 0i32;
+    let empty = names.is_empty();
+    for name in names {
+        if let Some(capability) = lookup_manifest_path(name, context) {
             out.push_str(&capability.to_string_lossy());
             out.push('\n');
         } else if super::builtins::is_builtin(name) {
-            // `which` reports files; teach that the builtin exists anyway.
+            // Preserve Flint's builtin-only success convention.
             stderr.push_str(&format!("which: {name} is a Flint builtin, not a file\n"));
         } else {
-            all_found = false;
+            stderr.push_str(&format!("which: {name}: not found in Flint manifest\n"));
+            // Do not wrap 256 missing names into a successful shell exit.
+            missing = (missing + 1).min(255);
         }
     }
     Ok(CommandResult {
-        status: if all_found && !out.is_empty() || !stderr.is_empty() { 0 } else { 1 },
+        status: if empty { 1 } else { missing },
         native_status: None,
         stdout: out.into_bytes(),
         stderr: stderr.into_bytes(),
@@ -1302,16 +1629,24 @@ pub fn type_builtin(
     args: &[String],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
+    let (all, names) = match lookup_args("type", args) {
+        Ok(parsed) => parsed,
+        Err(failure) => return Ok(failure),
+    };
     let mut out = String::new();
     let mut status = 0;
-    for name in operands(args, &[]) {
-        if super::builtins::is_builtin(name) {
+    for name in names {
+        let builtin = super::builtins::is_builtin(name);
+        if builtin {
             out.push_str(&format!("{name} is a Flint builtin\n"));
-        } else if let Some(capability) = context.manifest.executable_for(name, context.host) {
-            out.push_str(&format!("{name} is {}\n", capability.to_string_lossy()));
-        } else {
-            out.push_str(&format!("{name}: not found\n"));
-            status = 1;
+        }
+        if !builtin || all {
+            if let Some(capability) = lookup_manifest_path(name, context) {
+                out.push_str(&format!("{name} is {}\n", capability.to_string_lossy()));
+            } else if !builtin {
+                out.push_str(&format!("{name}: not found\n"));
+                status = 1;
+            }
         }
     }
     Ok(CommandResult {
@@ -1363,9 +1698,9 @@ pub fn command_v(
 
 // --- env (bare) --------------------------------------------------------------
 
-pub fn env_print(context: &BuiltinContext<'_>) -> CommandResult {
+pub fn env_print(env: &std::collections::BTreeMap<String, String>, exported: &std::collections::BTreeSet<String>) -> CommandResult {
     let mut out = String::new();
-    for (key, value) in context.env.iter() {
+    for (key, value) in env.iter().filter(|(key, _)| exported.contains(*key)) {
         out.push_str(&format!("{key}={value}\n"));
     }
     CommandResult::success(out.into_bytes())
@@ -1382,27 +1717,56 @@ pub fn env_print(context: &BuiltinContext<'_>) -> CommandResult {
 /// work and in-memory stdin processing can too — it is the one where the gap is
 /// the entire point of the command. See `FlintIo::assert_within_deadline` for
 /// what cooperative enforcement does and does not cover.
+// One finite duration grammar for sleep and timeout; no NaN/negative
+// values can reach Duration's panicking constructors.
+pub(super) fn duration_seconds(raw: &str) -> Option<f64> {
+    let (number, scale) = match raw.as_bytes().last() {
+        Some(b's') => (&raw[..raw.len()-1], 1.0),
+        Some(b'm') => (&raw[..raw.len()-1], 60.0),
+        Some(b'h') => (&raw[..raw.len()-1], 3600.0),
+        Some(b'd') => (&raw[..raw.len()-1], 86400.0),
+        _ => (raw, 1.0),
+    };
+    let seconds = number.parse::<f64>().ok()? * scale;
+    (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
+}
+
 pub fn sleep_builtin(
     args: &[String],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
-    let Some(raw) = args.first() else {
-        return Ok(CommandResult::failure("sleep: missing operand\n"));
-    };
-    let raw = raw.trim_end_matches(['s']);
-    let seconds: f64 = raw.parse().map_err(|_| {
-        FlintError::runtime(
-            FlintErrorCode::ExecutionFailed,
-            format!("sleep: invalid time interval: {raw}"),
-        )
-    })?;
-    let mut remaining = std::time::Duration::from_secs_f64(seconds.clamp(0.0, 300.0));
+    if args.is_empty() {
+        return Ok(CommandResult::failure("sleep: missing operand\nTry 'sleep --help' for more information.\n"));
+    }
+    let mut seconds = 0.0;
+    for raw in args {
+        if raw.starts_with('-') {
+            let option = raw.chars().nth(1).unwrap_or('-');
+            return Ok(CommandResult::failure(&format!("sleep: unknown option -- {option}\nTry 'sleep --help' for more information.\n")));
+        }
+        let Some(value) = duration_seconds(raw) else {
+            return Ok(CommandResult::failure(&format!("sleep: invalid time interval '{raw}'\nTry 'sleep --help' for more information.\n")));
+        };
+        seconds += value;
+    }
+    let cap = std::time::Duration::from_secs(300);
+    // Preserve the existing resource ceiling without silently reporting that
+    // a longer requested wait completed. An earlier deadline may interrupt it.
+    let (bound, _) = context.io.effective_timeout(None);
+    let requested = if seconds > cap.as_secs_f64() {
+        if !bound.is_some_and(|limit| limit <= cap) {
+            return Ok(CommandResult::failure("sleep: requested duration exceeds Flint's 300-second maximum\n"));
+        }
+        cap
+    } else { std::time::Duration::from_secs_f64(seconds) };
+    let started = std::time::Instant::now();
     let slice = std::time::Duration::from_millis(25);
-    while !remaining.is_zero() {
+    loop {
         context.io.assert_within_deadline_public()?;
-        let step = remaining.min(slice);
-        std::thread::sleep(step);
-        remaining -= step;
+        let remaining = requested.saturating_sub(started.elapsed());
+        if remaining.is_zero() { break; }
+        let (bound, _) = context.io.effective_timeout(None);
+        std::thread::sleep(remaining.min(slice).min(bound.unwrap_or(slice)));
     }
     context.io.assert_within_deadline_public()?;
     Ok(CommandResult::success(Vec::new()))
@@ -1434,7 +1798,7 @@ pub fn date(args: &[String]) -> Result<CommandResult, FlintError> {
     Ok(CommandResult::success(format!("{rendered}\n").into_bytes()))
 }
 
-fn render_date<Tz: chrono::TimeZone>(
+pub(super) fn render_date<Tz: chrono::TimeZone>(
     now: &chrono::DateTime<Tz>,
     format: Option<&str>,
 ) -> Result<String, FlintError>
@@ -1450,22 +1814,25 @@ where
         'Y', 'y', 'm', 'd', 'e', 'H', 'M', 'S', 's', 'j', 'a', 'A', 'b', 'B', 'T', 'D', 'F', 'R',
         'z', 'Z', 'N', 'u', '%',
     ];
-    let mut chars = format.chars().peekable();
+    let mut chars = format.chars();
+    let mut translated = String::new();
     while let Some(ch) = chars.next() {
-        if ch == '%' {
-            let Some(specifier) = chars.next() else {
-                break;
-            };
-            if !SUPPORTED.contains(&specifier) {
-                return Err(FlintError::runtime(
-                    FlintErrorCode::UnsupportedConstruct,
-                    format!("date does not support %{specifier}"),
-                ));
-            }
+        if ch != '%' { translated.push(ch); continue; }
+        let specifier = chars.next().unwrap_or('%');
+        if !SUPPORTED.contains(&specifier) {
+            return Err(FlintError::runtime(
+                FlintErrorCode::UnsupportedConstruct,
+                format!("date does not support %{specifier}"),
+            ));
         }
+        translated.push('%');
+        translated.push(if specifier == 'N' { 'f' } else { specifier });
     }
-    let translated = format.replace("%N", "%f");
-    Ok(now.format(&translated).to_string())
+    let mut rendered = String::new();
+    use std::fmt::Write as _;
+    write!(&mut rendered, "{}", now.format(&translated)).map_err(|_| FlintError::runtime(
+        FlintErrorCode::UnsupportedConstruct, "unsupported date format"))?;
+    Ok(rendered)
 }
 
 // --- seq ---------------------------------------------------------------------
@@ -1548,21 +1915,25 @@ pub fn nl(
     // rather than the single-input path the other builtins use. Inputs are read
     // per-file: a file with no trailing newline keeps its last line separate
     // from the first line of the next operand.
-    let inputs = read_each_input(&files, stdin, context)?;
-    let mut out = String::new();
-    let mut number = 0usize;
-    for bytes in inputs {
-        let text = String::from_utf8_lossy(&bytes);
-        for line in text.lines() {
-            if line.is_empty() && !number_all {
-                out.push_str("       \n");
-            } else {
-                number += 1;
-                out.push_str(&format!("{number:>6}\t{line}\n"));
+    let mut result=CommandResult::success(Vec::new());
+    let mut number=0usize;
+    let mut remaining=stdin;
+    if files.is_empty() {files.push("-".to_string());}
+    for file in files {
+        let source=if matches!(file.as_str(),"-"|"/dev/stdin") {std::mem::take(&mut remaining)} else {&[]};
+        match read_one_input(Some(&file),source,context)? {
+            InputRead::Failed{name,failure}=>{
+                let err=operand_failure("nl",&name,&failure);
+                result.status=err.status;result.stderr.extend(err.stderr);
+            }
+            InputRead::Bytes(bytes)=>for line in byte_records(&bytes) {
+                if line.is_empty() && !number_all {result.stdout.extend_from_slice(b"       \n");}
+                else {number+=1;result.stdout.extend_from_slice(format!("{number:>6}\t").as_bytes());
+                    result.stdout.extend_from_slice(line);result.stdout.push(b'\n');}
             }
         }
     }
-    Ok(CommandResult::success(out.into_bytes()))
+    Ok(result)
 }
 
 pub fn rev(
@@ -1663,92 +2034,134 @@ fn separator_at(delimiters: &[String], position: usize) -> &str {
     delimiters[position % delimiters.len()].as_str()
 }
 
-pub fn paste(
-    args: &[String],
-    stdin: &[u8],
-    context: &mut BuiltinContext<'_>,
-) -> Result<CommandResult, FlintError> {
-    let mut delimiters: Vec<String> = vec!["\t".to_string()];
+/// A single interpretation of paste options, shared by dispatch and
+/// effect declaration. The remainder of a short cluster after d is the
+/// delimiter argument, never another flag or a file operand.
+pub(super) struct PastePlan {
+    pub(super) files: Vec<String>,
+    delimiters: Vec<String>,
+    serial: bool,
+}
+
+pub(super) fn parse_paste_args(args: &[String]) -> Result<PastePlan, CommandResult> {
+    let mut delimiters = vec!["\t".to_string()];
     let mut serial = false;
     let mut files = Vec::new();
     let mut index = 0usize;
+    let mut options = true;
     while index < args.len() {
-        match args[index].as_str() {
-            "-s" => serial = true,
-            // `-d` consumes the following argument even when it is empty or
-            // looks like a filename, which is what makes `-d `` and `-d file`
-            // behave as the reference does rather than erroring.
-            "-d" => {
+        let arg = args[index].as_str();
+        if !options || arg == "-" || !arg.starts_with('-') {
+            files.push(arg.to_string());
+        } else if arg == "--" {
+            options = false;
+        } else if arg == "--serial" {
+            serial = true;
+        } else if arg == "--delimiters" || arg.starts_with("--delimiters=") {
+            let raw = if let Some(value) = arg.strip_prefix("--delimiters=") {
+                value
+            } else {
                 index += 1;
-                let Some(raw) = args.get(index) else {
-                    return Ok(CommandResult::failure(
-                        "paste: option requires an argument -- 'd'\n",
-                    ));
-                };
-                match expand_delimiters(raw) {
-                    Ok(expanded) => delimiters = expanded,
-                    Err(reason) => {
-                        return Ok(CommandResult::failure(format!("paste: {reason}\n")))
+                args.get(index).map(String::as_str).ok_or_else(||
+                    CommandResult::failure("paste: option requires an argument -- 'd'\n"))?
+            };
+            delimiters = expand_delimiters(raw).map_err(|reason| CommandResult::failure(format!("paste: {reason}\n")))?;
+        } else if !arg.starts_with("--") {
+            let mut flags = arg[1..].char_indices().peekable();
+            while let Some((at, flag)) = flags.next() {
+                match flag {
+                    's' => serial = true,
+                    'd' => {
+                        let suffix = &arg[1 + at + flag.len_utf8()..];
+                        let raw = if suffix.is_empty() {
+                            index += 1;
+                            args.get(index).map(String::as_str).ok_or_else(||
+                                CommandResult::failure("paste: option requires an argument -- 'd'\n"))?
+                        } else {
+                            suffix
+                        };
+                        delimiters = expand_delimiters(raw).map_err(|reason| CommandResult::failure(format!("paste: {reason}\n")))?;
+                        break;
                     }
+                    _ => return Err(CommandResult::failure(format!("paste: unrecognized option '{arg}'\n"))),
                 }
             }
-            "--" => {
-                files.extend(args[index + 1..].iter().cloned());
-                break;
-            }
-            value if !value.starts_with('-') || value == "-" => files.push(value.to_string()),
-            other => {
-                return Ok(CommandResult::failure(format!("paste: unrecognized option '{other}'\n")))
-            }
+        } else {
+            return Err(CommandResult::failure(format!("paste: unrecognized option '{arg}'\n")));
         }
         index += 1;
     }
     if files.is_empty() {
         files.push("-".to_string());
     }
-    let contents: Result<Vec<Vec<String>>, FlintError> = files
-        .iter()
-        .map(|file| {
-            let bytes = if file == "-" {
-                stdin.to_vec()
-            } else {
-                context.io.read(&resolve_path(context.cwd, file))?
-            };
-            Ok(String::from_utf8_lossy(&bytes)
-                .lines()
-                .map(str::to_string)
-                .collect())
-        })
-        .collect();
-    let contents = contents?;
-    let mut out = String::new();
-    // The delimiter list cycles by separator position, so `-d ab` alternates the
-    // gaps between columns rather than repeating one separator throughout.
-    if serial {
-        // `-s` serializes: each input collapses to one output line whose own
-        // lines are joined by the delimiter list, cycling within the input.
-        for column in &contents {
-            for (position, line) in column.iter().enumerate() {
-                if position > 0 {
-                    out.push_str(separator_at(&delimiters, position - 1));
+    Ok(PastePlan { files, delimiters, serial })
+}
+
+pub fn paste(
+    args: &[String],
+    stdin: &[u8],
+    context: &mut BuiltinContext<'_>,
+) -> Result<CommandResult, FlintError> {
+    let PastePlan { files, delimiters, serial } = match parse_paste_args(args) {
+        Ok(plan) => plan,
+        Err(failure) => return Ok(failure),
+    };
+    // Each named file owns a separate cursor, but every "-" reads the
+    // same stdin stream. In parallel mode columns consume one line at a
+    // time; in serial mode the first "-" consumes the remainder.
+    let mut shared=byte_records(stdin);
+    let mut result=CommandResult::success(Vec::new());
+    let mut contents = Vec::with_capacity(files.len());
+    for file in &files {
+        if file == "-" {
+            contents.push(None);
+        } else {
+            match read_one_input(Some(file), &[], context)? {
+                InputRead::Bytes(bytes)=>contents.push(Some(byte_records(&bytes).map(<[u8]>::to_vec).collect::<Vec<_>>().into_iter())),
+                InputRead::Failed{name,failure}=>{
+                    let err=operand_failure("paste",&name,&failure);
+                    if !matches!(failure,OperandFailure::IsDirectory) {return Ok(err);}
+                    result.status=err.status;result.stderr.extend(err.stderr);
+                    contents.push(Some(Vec::<Vec<u8>>::new().into_iter()));
                 }
-                out.push_str(line);
             }
-            out.push('\n');
-        }
-    } else {
-        let rows = contents.iter().map(Vec::len).max().unwrap_or(0);
-        for row in 0..rows {
-            for (index, column) in contents.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(separator_at(&delimiters, index - 1));
-                }
-                out.push_str(column.get(row).map(String::as_str).unwrap_or(""));
-            }
-            out.push('\n');
         }
     }
-    Ok(CommandResult::success(out.into_bytes()))
+    let mut out = Vec::new();
+    if serial {
+        for column in &mut contents {
+            let mut position=0;
+            loop {
+                let line=match column {
+                    Some(lines)=>lines.next(),
+                    None=>shared.next().map(<[u8]>::to_vec),
+                };
+                let Some(line)=line else {break;};
+                if position>0 {out.extend_from_slice(separator_at(&delimiters,position-1).as_bytes());}
+                out.extend_from_slice(&line);
+                position+=1;
+            }
+            out.push(b'\n');
+        }
+    } else {
+        loop {
+            let mut any=false;
+            let mut row=Vec::new();
+            for (index,column) in contents.iter_mut().enumerate() {
+                if index>0 {row.extend_from_slice(separator_at(&delimiters,index-1).as_bytes());}
+                let line=match column {
+                    Some(lines)=>lines.next(),
+                    None=>shared.next().map(<[u8]>::to_vec),
+                };
+                if let Some(line)=line {any=true;row.extend_from_slice(&line);}
+            }
+            if !any {break;}
+            out.extend_from_slice(&row);
+            out.push(b'\n');
+        }
+    }
+    result.stdout=out;
+    Ok(result)
 }
 
 /// When `comm` reports disordered input.
@@ -1775,48 +2188,52 @@ enum OrderCheck {
 /// end-of-file the last two lines are re-checked: an unpairable line may have
 /// been discovered since the previous refill, which is what activates the check.
 struct CommInput {
-    lines: Vec<String>,
+    lines: Vec<Vec<u8>>,
     /// Index of the next unread line.
     cursor: usize,
-    current: Option<String>,
-    previous: Option<String>,
-    before_previous: Option<String>,
+    shared_stdin: bool,
+    current: Option<Vec<u8>>,
+    previous: Option<Vec<u8>>,
+    before_previous: Option<Vec<u8>>,
     warned: bool,
 }
 
 impl CommInput {
-    fn load(context: &BuiltinContext<'_>, stdin: &[u8], name: &str) -> Result<Self, FlintError> {
-        let bytes = if name == "-" {
-            stdin.to_vec()
+    fn load<'a>(context: &BuiltinContext<'_>, stdin: &mut impl Iterator<Item = &'a [u8]>, name: &str) -> Result<Result<Self, CommandResult>, FlintError> {
+        let shared_stdin = name == "-";
+        let bytes = if shared_stdin {
+            Vec::new()
         } else {
-            context.io.read(&resolve_path(context.cwd, name))?
+            match read_one_input(Some(name),&[],context)? {
+                InputRead::Bytes(bytes)=>bytes,
+                InputRead::Failed{name,failure}=>return Ok(Err(operand_failure("comm",&name,&failure))),
+            }
         };
-        let lines: Vec<String> = String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(str::to_string)
-            .collect();
+        let lines:Vec<Vec<u8>>=byte_records(&bytes).map(<[u8]>::to_vec).collect();
         // The opening read is not order-checked, so seed `current` directly
         // rather than going through `advance`.
-        let current = lines.first().cloned();
-        let cursor = usize::from(current.is_some());
-        Ok(Self { lines, cursor, current, previous: None, before_previous: None, warned: false })
+        let current = if shared_stdin { stdin.next().map(<[u8]>::to_vec) } else { lines.first().cloned() };
+        let cursor = usize::from(current.is_some() && !shared_stdin);
+        Ok(Ok(Self { lines, cursor, shared_stdin, current, previous: None, before_previous: None, warned: false }))
     }
 
     /// Take the next line, rotating the history the way GNU rotates its buffers.
     ///
     /// `current` becomes `None` once the input is exhausted.
-    fn advance(&mut self) {
+    fn advance<'a>(&mut self, stdin: &mut impl Iterator<Item = &'a [u8]>) {
         self.before_previous = self.previous.take();
         self.previous = self.current.take();
-        self.current = self.lines.get(self.cursor).cloned();
-        if self.current.is_some() {
-            self.cursor += 1;
+        if self.shared_stdin {
+            self.current = stdin.next().map(<[u8]>::to_vec);
+        } else {
+            self.current = self.lines.get(self.cursor).cloned();
+            if self.current.is_some() {self.cursor += 1;}
         }
     }
 
     /// The pair to order-check after a refill: the last two lines at EOF, and
     /// the previous and current lines otherwise.
-    fn check_pair(&self) -> (Option<&str>, Option<&str>) {
+    fn check_pair(&self) -> (Option<&[u8]>, Option<&[u8]>) {
         if self.current.is_some() {
             (self.previous.as_deref(), self.current.as_deref())
         } else {
@@ -1834,7 +2251,7 @@ fn is_disordered(
     mode: OrderCheck,
     seen_unpairable: bool,
     input: &CommInput,
-    pair: (Option<&str>, Option<&str>),
+    pair: (Option<&[u8]>, Option<&[u8]>),
 ) -> bool {
     if mode == OrderCheck::Never || input.warned {
         return false;
@@ -1844,7 +2261,7 @@ fn is_disordered(
     }
     let (Some(previous), Some(current)) = pair else { return false; };
     // Byte order, matching memcmp2 rather than locale collation.
-    previous.as_bytes() > current.as_bytes()
+    previous > current
 }
 
 pub fn comm(
@@ -1894,17 +2311,17 @@ pub fn comm(
     if files.len() != 2 {
         return Ok(CommandResult::failure("comm: expected exactly two files\n"));
     }
-    let mut inputs = [
-        CommInput::load(context, stdin, &files[0])?,
-        CommInput::load(context, stdin, &files[1])?,
-    ];
+    let mut shared=byte_records(stdin);
+    let left=match CommInput::load(context,&mut shared,&files[0])? {Ok(v)=>v,Err(failure)=>return Ok(failure)};
+    let right=match CommInput::load(context,&mut shared,&files[1])? {Ok(v)=>v,Err(failure)=>return Ok(failure)};
+    let mut inputs=[left,right];
     let column2_prefix = if suppress1 { "" } else { "\t" };
     let column3_prefix = match (suppress1, suppress2) {
         (false, false) => "\t\t",
         (true, true) => "",
         _ => "\t",
     };
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut stderr = String::new();
     let mut seen_unpairable = false;
 
@@ -1914,7 +2331,7 @@ pub fn comm(
         let order = match (&inputs[0].current, &inputs[1].current) {
             (None, _) => 1,
             (_, None) => -1,
-            (Some(left), Some(right)) => match left.as_bytes().cmp(right.as_bytes()) {
+            (Some(left), Some(right)) => match left.cmp(right) {
                 std::cmp::Ordering::Less => -1,
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => 1,
@@ -1925,7 +2342,7 @@ pub fn comm(
         if order == 0 {
             if !suppress3 {
                 let line = inputs[0].current.clone().unwrap_or_default();
-                out.push_str(&format!("{column3_prefix}{line}\n"));
+                out.extend_from_slice(column3_prefix.as_bytes());out.extend_from_slice(&line);out.push(b'\n');
             }
             refill = [true, true];
         } else {
@@ -1933,13 +2350,13 @@ pub fn comm(
             if order < 0 {
                 if !suppress1 {
                     let line = inputs[0].current.clone().unwrap_or_default();
-                    out.push_str(&format!("{line}\n"));
+                    out.extend_from_slice(&line);out.push(b'\n');
                 }
                 refill = [true, false];
             } else {
                 if !suppress2 {
                     let line = inputs[1].current.clone().unwrap_or_default();
-                    out.push_str(&format!("{column2_prefix}{line}\n"));
+                    out.extend_from_slice(column2_prefix.as_bytes());out.extend_from_slice(&line);out.push(b'\n');
                 }
                 refill = [false, true];
             }
@@ -1949,7 +2366,7 @@ pub fn comm(
             if !fill {
                 continue;
             }
-            inputs[index].advance();
+            inputs[index].advance(&mut shared);
             if is_disordered(order_check, seen_unpairable, &inputs[index], inputs[index].check_pair()) {
                 inputs[index].warned = true;
                 stderr.push_str(&format!("comm: file {} is not in sorted order\n", index + 1));
@@ -1959,7 +2376,7 @@ pub fn comm(
                     return Ok(CommandResult {
                         status: 1,
                         native_status: None,
-                        stdout: out.into_bytes(),
+                        stdout: out,
                         stderr: stderr.into_bytes(),
                         network: None,
                     });
@@ -1979,7 +2396,7 @@ pub fn comm(
     Ok(CommandResult {
         status,
         native_status: None,
-        stdout: out.into_bytes(),
+        stdout: out,
         stderr: stderr.into_bytes(),
         network: None,
     })
@@ -1987,11 +2404,15 @@ pub fn comm(
 
 // --- du / df / realpath / readlink / stat ------------------------------------
 
+pub(super) fn validate_du_args(args: &[String]) -> Result<(), FlintError> {
+    super::builtins::reject_unknown_flags_for("du", args, &["-s", "--summarize", "-sh"])
+}
+
 pub fn du(
     args: &[String],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
-    super::builtins::reject_unknown_flags_for("du", args, &["-s", "--summarize", "-sh"])?;
+    validate_du_args(args)?;
     let human_readable = args.iter().any(|arg| arg == "-sh");
     let summarize = human_readable || args.iter().any(|arg| arg == "-s" || arg == "--summarize");
     let targets = operands(args, &[]);
@@ -2080,31 +2501,62 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// One df argument interpretation for validation, effects and dispatch.
+pub(super) fn df_args(args: &[String]) -> Result<(bool,Vec<&str>), FlintError> {
+    let mut human = false;
+    let mut options = true;
+    let mut targets = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--" if options => options=false,
+            "-h"|"--human-readable" if options => human=true,
+            "-k" if options => human=false,
+            value if options && value.starts_with('-') && value!="-" =>
+                return Err(FlintError::unsupported(format!("df option {value}"),0)),
+            value => targets.push(value),
+        }
+    }
+    if targets.is_empty() {targets.push(".");}
+    Ok((human,targets))
+}
+
+// Round upwards for df's human-readable display (not nearest, which can
+// understate used space). Use integers so very large volumes stay precise.
+fn df_human(bytes:u64)->String {
+    if bytes<1024{return bytes.to_string();}
+    let mut unit=1024u128;
+    let units=["K","M","G","T","P","E"];
+    let mut i=0;
+    let n=bytes as u128;
+    while i+1<units.len() && n>=unit*1024 {unit*=1024;i+=1;}
+    if n<unit*10 {
+        let tenths=(n*10).div_ceil(unit);
+        if tenths<100{return format!("{}.{}{}",tenths/10,tenths%10,units[i]);}
+    }
+    let rounded=n.div_ceil(unit);
+    if rounded>=1024 && i+1<units.len() {return format!("1.0{}",units[i+1]);}
+    format!("{}{}",rounded,units[i])
+}
+
 pub fn df(
     args: &[String],
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
-    let targets = operands(args, &[]);
-    let target = targets.first().copied().unwrap_or(".");
-    let path = resolve_path(context.cwd, target);
-    let (total, free) = context.host.disk_space(&path).map_err(|reason| {
-        FlintError::runtime(FlintErrorCode::ExecutionFailed, format!("df: {reason}"))
-    })?;
-    let used = total.saturating_sub(free);
-    let percent = if total == 0 {
-        0
-    } else {
-        ((used as f64 / total as f64) * 100.0).ceil() as u64
+    let (human,targets)=df_args(args)?;
+    let mut out=if human {
+        "Filesystem      Size       Used      Avail Use% Mounted on\n".to_string()
+    }else{
+        "Filesystem     1K-blocks       Used  Available Use% Mounted on\n".to_string()
     };
-    let out = format!(
-        "Filesystem     1K-blocks       Used  Available Use% Mounted on\n{:<14} {:>9} {:>10} {:>10} {:>3}% {}\n",
-        "volume",
-        total / 1024,
-        used / 1024,
-        free / 1024,
-        percent,
-        path.display()
-    );
+    for target in targets {
+        let path=resolve_path(context.cwd,target);
+        let (total,free)=context.io.disk_space(&path)?;
+        let used=total.saturating_sub(free);
+        let percent=if total==0{0}else{(used as u128*100).div_ceil(total as u128)};
+        let size=|bytes:u64|if human{df_human(bytes)}else{(bytes/1024).to_string()};
+        out.push_str(&format!("{:<14} {:>9} {:>10} {:>10} {:>3}% {}\n",
+            "volume",size(total),size(used),size(free),percent,path.display()));
+    }
     Ok(CommandResult::success(out.into_bytes()))
 }
 
@@ -2150,9 +2602,20 @@ pub fn stat(
     context: &mut BuiltinContext<'_>,
 ) -> Result<CommandResult, FlintError> {
     let mut out = String::new();
-    for target in operands(args, &[]) {
+    let mut result = CommandResult::success(Vec::new());
+    let paths = operands(args, &[]);
+    if paths.is_empty() { return Ok(CommandResult::failure("stat: missing operand\nTry 'stat --help' for more information.\n")); }
+    for target in paths {
         let path = resolve_path(context.cwd, target);
-        let metadata = context.io.metadata(&path)?;
+        let metadata = match context.io.metadata_for_stat(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let failure = super::builtins::OperandFailure::from_open_error(error)?;
+                result.status = 1;
+                result.stderr.extend(format!("stat: cannot stat '{target}': {}\n", failure.reason()).into_bytes());
+                continue;
+            }
+        };
         let kind = if metadata.is_dir() {
             "directory"
         } else {
@@ -2166,14 +2629,15 @@ pub fn stat(
         out.push_str(&format!(
             "  File: {target}\n  Size: {}\t{kind}\nModify: {modified}\nAccess: {}\n",
             metadata.len(),
-            if metadata.permissions().readonly() {
+            if metadata.readonly() {
                 "read-only"
             } else {
                 "read-write"
             }
         ));
     }
-    Ok(CommandResult::success(out.into_bytes()))
+    result.stdout = out.into_bytes();
+    Ok(result)
 }
 
 fn strip_verbatim(path: &Path) -> String {
@@ -2186,7 +2650,15 @@ fn strip_verbatim(path: &Path) -> String {
 
 // --- ps / kill (Flint children only) -----------------------------------------
 
-pub fn ps(context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+pub(super) fn validate_ps_args(args: &[String]) -> Result<(),FlintError> {
+    if !args.is_empty() && args!=["--"] {
+        return Err(FlintError::unsupported("ps options: Flint only lists its own registered children",0));
+    }
+    Ok(())
+}
+
+pub fn ps(args:&[String],context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+    validate_ps_args(args)?;
     context.io.inspect_processes()?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2248,9 +2720,10 @@ fn read_each_input(
         return Ok(vec![stdin.to_vec()]);
     }
     let mut out = Vec::new();
+    let mut remaining_stdin = stdin;
     for file in files {
         let bytes = if file == "-" {
-            stdin.to_vec()
+            std::mem::take(&mut remaining_stdin).to_vec()
         } else {
             context.io.read(&resolve_path(context.cwd, file))?
         };
@@ -2259,22 +2732,6 @@ fn read_each_input(
     Ok(out)
 }
 
-fn read_single_input(
-    files: &[String],
-    stdin: &[u8],
-    context: &BuiltinContext<'_>,
-    command: &str,
-) -> Result<Vec<u8>, FlintError> {
-    match files.len() {
-        0 => Ok(stdin.to_vec()),
-        1 if files[0] == "-" => Ok(stdin.to_vec()),
-        1 => context.io.read(&resolve_path(context.cwd, &files[0])),
-        _ => Err(FlintError::unsupported(
-            format!("{command} with multiple files"),
-            0,
-        )),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -2369,6 +2826,7 @@ mod tests {
             let mut context = BuiltinContext {
                 io: &io,
                 cwd: &mut cwd,
+                logical_cwd: None,
                 env: &mut env,
                 host: &host,
                 manifest: &manifest,
@@ -2425,6 +2883,7 @@ mod tests {
             let mut context = BuiltinContext {
                 io: &io,
                 cwd: &mut cwd,
+                logical_cwd: None,
                 env: &mut env,
                 host: &host,
                 manifest: &manifest,
@@ -2486,6 +2945,7 @@ mod tests {
         let mut context = BuiltinContext {
             io: &io,
             cwd: &mut cwd,
+            logical_cwd: None,
             env: &mut env,
             host: &host,
             manifest: &manifest,
@@ -2536,6 +2996,7 @@ mod tests {
         let mut context = BuiltinContext {
             io: &io,
             cwd: &mut cwd,
+            logical_cwd: None,
             env: &mut env,
             host: &host,
             manifest: &manifest,
@@ -2585,6 +3046,7 @@ mod tests {
         let mut context = BuiltinContext {
             io: &io,
             cwd: &mut cwd,
+            logical_cwd: None,
             env: &mut env,
             host: &host,
             manifest: &manifest,
@@ -2844,7 +3306,7 @@ mod tests {
         stamped_file(dir, "fresh.txt", now - Duration::from_secs(30));
 
         let eval_name = |validated: &ValidatedFind, entry: &str| -> bool {
-            let metadata = std::fs::metadata(dir.join(entry)).unwrap();
+            let metadata = FileMetadata::physical(std::fs::metadata(dir.join(entry)).unwrap());
             let file_name = entry;
             let mut out = String::new();
             let mut eval = FindEval {
@@ -2852,6 +3314,7 @@ mod tests {
                     display: entry,
                     file_name,
                     is_dir: metadata.is_dir(),
+                    is_file: metadata.is_file(),
                     metadata: Some(&metadata),
                 },
                 now: SystemTime::now(),
@@ -2899,7 +3362,7 @@ mod tests {
             let validated = parse_find(&argv(words)).unwrap();
             let mut out = String::new();
             let mut eval = FindEval {
-                entry: FindEntry { display, file_name: name, is_dir, metadata: None },
+                entry: FindEntry { display, file_name: name, is_dir, is_file: !is_dir, metadata: None },
                 now: SystemTime::now(),
                 pruned: false,
                 output: &mut out,
@@ -2926,7 +3389,7 @@ mod tests {
             let validated = parse_find(&argv(&[".", "-name", "nope", "-prune"])).unwrap();
             let mut out = String::new();
             let mut eval = FindEval {
-                entry: FindEntry { display: "./d", file_name: "d", is_dir: true, metadata: None },
+                entry: FindEntry { display: "./d", file_name: "d", is_dir: true, is_file: false, metadata: None },
                 now: SystemTime::now(),
                 pruned: false,
                 output: &mut out,
@@ -2944,7 +3407,7 @@ mod tests {
                 parse_find(&argv(&[".", "!", "(", "-name", "d", "-prune", ")"])).unwrap();
             let mut out = String::new();
             let mut eval = FindEval {
-                entry: FindEntry { display: "./d", file_name: "d", is_dir: true, metadata: None },
+                entry: FindEntry { display: "./d", file_name: "d", is_dir: true, is_file: false, metadata: None },
                 now: SystemTime::now(),
                 pruned: false,
                 output: &mut out,
@@ -2980,9 +3443,9 @@ mod tests {
 
     #[test]
     fn tr_sets_expand_ranges_and_classes() {
-        assert_eq!(expand_tr_set("a-c").unwrap(), vec!['a', 'b', 'c']);
-        assert_eq!(expand_tr_set("\\n").unwrap(), vec!['\n']);
-        assert!(expand_tr_set("[:upper:]").unwrap().contains(&'Q'));
+        assert_eq!(expand_tr_set("a-c").unwrap(), vec![b'a', b'b', b'c']);
+        assert_eq!(expand_tr_set("\\n").unwrap(), vec![b'\n']);
+        assert!(expand_tr_set("[:upper:]").unwrap().contains(&b'Q'));
     }
 
     #[test]

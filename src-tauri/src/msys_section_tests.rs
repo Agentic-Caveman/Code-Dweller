@@ -166,7 +166,7 @@ fn contained_msys_repaired_section_cross_workspace_denial() {
     let executable = source.join("src-tauri/target/msys-section-poc/section_probe.exe");
     assert!(
         executable.is_file(),
-        "run `bun run docs/diagnostics/msys-section-poc/build.ts` first"
+        "run `bun run src-tauri/msys-shim/section-probe/build.ts` first"
     );
     let git = git_executable();
     let workspace_a = fixture("msys-section-holder-a", &git, ContainmentMode::Contained);
@@ -818,7 +818,7 @@ fn contained_production_msys_shim_cross_workspace_user_shared_denial() {
     let executable = source.join("src-tauri/target/msys-section-poc/section_probe.exe");
     assert!(
         executable.is_file(),
-        "run `bun run docs/diagnostics/msys-section-poc/build.ts` first"
+        "run `bun run src-tauri/msys-shim/section-probe/build.ts` first"
     );
     let git = git_executable();
     let workspace_a = fixture("msys-production-holder-a", &git, ContainmentMode::Contained);

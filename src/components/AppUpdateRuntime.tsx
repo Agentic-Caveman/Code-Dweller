@@ -46,6 +46,7 @@ export function AppUpdateRuntime({ onOpenRuntime }: { onOpenRuntime?: () => void
       </div>
     </div>
   );
+  const updateMode = useAppUpdateStore((state) => state.updateMode);
   const phase = useAppUpdateStore((state) => state.phase);
   const version = useAppUpdateStore((state) => state.availableVersion);
   const dismissed = useAppUpdateStore((state) => state.dismissedVersion);
@@ -81,10 +82,10 @@ export function AppUpdateRuntime({ onOpenRuntime }: { onOpenRuntime?: () => void
       className="fixed bottom-5 right-5 z-[65] w-[min(360px,calc(100vw-40px))] rounded-panel border border-[var(--glass-border-hi)] bg-[var(--bg-base)] p-4 shadow-lg"
     >
       <div className="text-body font-semibold text-[var(--text-primary)]">Code Dweller {version} is available</div>
-      <p className="mt-1 text-ui text-[var(--text-secondary)]">Install when you're ready to close and restart Code Dweller.</p>
+      <p className="mt-1 text-ui text-[var(--text-secondary)]" data-app-update-manual={updateMode === "source" ? true : undefined}>{updateMode === "source" ? "This is a source build. Update your source checkout to the newer release, preserving local changes, then rebuild." : "Install when you're ready to close and restart Code Dweller."}</p>
       {notes && <details className="mt-2 text-ui text-[var(--text-secondary)]"><summary className="cursor-pointer font-semibold">What's new</summary><div className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap">{notes}</div></details>}
       <div className="mt-3 flex gap-2">
-        <button
+        {updateMode === "packaged" && <button
           type="button"
           data-app-update-install
           disabled={busy}
@@ -92,7 +93,7 @@ export function AppUpdateRuntime({ onOpenRuntime }: { onOpenRuntime?: () => void
           className="rounded-panel border border-[var(--glass-border-hi)] px-3 py-1.5 text-ui font-semibold text-[var(--text-primary)] disabled:opacity-50"
         >
           {phase === "checking" ? "Checking…" : busy ? "Installing…" : "Install and restart"}
-        </button>
+        </button>}
         <button
           type="button"
           onClick={dismiss}
@@ -113,14 +114,14 @@ export function AppUpdateRuntime({ onOpenRuntime }: { onOpenRuntime?: () => void
 }
 
 export function AppUpdateSettingsCard() {
-  const { phase, currentVersion, availableVersion, notes, error, downloaded, total, checkForUpdates, installUpdate } = useAppUpdateStore();
+  const { updateMode, phase, currentVersion, availableVersion, notes, error, downloaded, total, checkForUpdates, installUpdate } = useAppUpdateStore();
   const checking = phase === "checking";
   const busy = checking || phase === "downloading" || phase === "installing";
   const progress = total && total > 0 ? Math.min(100, Math.floor((downloaded / total) * 100)) : null;
   return (
     <section data-app-update-settings className="mt-4 rounded-panel border border-[var(--glass-border)] p-4">
       <h3 className="m-0 text-body font-semibold text-[var(--text-primary)]">Application updates</h3>
-      <p className="mt-1 text-ui text-[var(--text-secondary)]">Signed updates are checked on startup, every two hours, and after waking when overdue. Installation requires your approval.</p>
+      <p className="mt-1 text-ui text-[var(--text-secondary)]">{updateMode === "source" ? "Source build: new releases are checked on startup, every two hours, and after waking when overdue. Update your source checkout and rebuild manually." : "Signed updates are checked on startup, every two hours, and after waking when overdue. Installation requires your approval."}</p>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <span className="text-ui text-[var(--text-secondary)]">Installed: {currentVersion ?? "Unknown"}</span>
         <button
@@ -135,13 +136,14 @@ export function AppUpdateSettingsCard() {
       {availableVersion && ["available", "checking", "downloading", "installing"].includes(phase) && (
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <span className="text-ui text-[var(--text-secondary)]">Version {availableVersion} available{progress !== null ? ` · ${progress}% downloaded` : ""}</span>
-          <button
+          {updateMode === "packaged" && <button
             type="button"
             data-app-update-settings-install
             disabled={busy}
             onClick={() => void installUpdate()}
             className="rounded-panel border border-[var(--glass-border-hi)] px-3 py-1.5 text-ui font-semibold text-[var(--text-primary)] disabled:opacity-50"
-          >{phase === "checking" ? "Checking…" : busy ? "Installing…" : "Install and restart"}</button>
+          >{phase === "checking" ? "Checking…" : busy ? "Installing…" : "Install and restart"}</button>}
+          {updateMode === "source" && <span data-app-update-settings-manual className="text-ui text-[var(--text-secondary)]">Manual source update required.</span>}
         </div>
       )}
       {availableVersion && notes && <details className="mt-2 text-ui text-[var(--text-secondary)]"><summary className="cursor-pointer font-semibold">What's new</summary><div className="mt-2 whitespace-pre-wrap">{notes}</div></details>}

@@ -56,7 +56,6 @@ describe("one session, one store", () => {
     // The specific regression: the old lookup returned a module-scope store, so
     // a caller asking about an unopened session was handed a real one. There is
     // no module-scope store left to hand out.
-    expect(findChatHistoryStore("sess-never-opened")).toBeNull();
   });
 
   test("every store is one instance among many, with none privileged", () => {

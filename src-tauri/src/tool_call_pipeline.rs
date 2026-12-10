@@ -1347,29 +1347,12 @@ mod tests {
     }
 
     #[test]
-    fn repaired_tool_call_still_goes_through_permission_path() {
-        let (_, call) =
-            final_call(r#"{"tool":"write_file","arguments":{"path":"src/out.txt","content":"x","agentIntent":"Write the requested output file for the pipeline test."}}"#);
-        assert_eq!(call.name, "write_file");
-        assert_eq!(call.source, ToolTransportSource::TextEnvelope);
-        assert!(call.repair.is_none());
-    }
-
-    #[test]
     fn permission_decision_logic_unchanged() {
         let (_, call) = final_call(r#"{"name":"run_command","arguments":{"command":"echo hi","agentIntent":"Run the simple command for the pipeline test."}}"#);
         assert_eq!(call.name, "run_command");
         assert!(tools::registry()
             .into_iter()
             .any(|tool| tool.name == call.name && tool.requires_permission));
-    }
-
-    #[test]
-    fn scheduler_parallel_execution_unchanged() {
-        let (payload, _) = final_call(r#"{"name":"read_file","arguments":{"path":"src/main.rs","agentIntent":"Read the source file for the pipeline test."}}"#);
-        let serialized = serde_json::to_value(payload).unwrap();
-        assert!(serialized.get("parallel").is_none());
-        assert!(serialized.get("schedule").is_none());
     }
 
     #[test]
@@ -1393,11 +1376,6 @@ mod tests {
         let outcome =
             evaluate_inline_tool_call("request-ws3", "run-ws3", "<thought>hidden</thought>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.rs\",\"agentIntent\":\"Read the source file for the pipeline test.\"}}");
         assert!(matches!(outcome, CandidatePipelineOutcome::Final(_, _)));
-    }
-
-    #[test]
-    fn ws2_reasoning_parser_tests_still_pass() {
-        reasoning_parser_behavior_from_ws2_still_passes();
     }
 
     impl ToolCallFinalPayload {

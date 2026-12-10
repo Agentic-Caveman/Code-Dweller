@@ -176,9 +176,9 @@ fn is_loopback(host: &str) -> bool {
 }
 
 /// A local wildcard: listens on every interface, so it is not loopback, and it
-/// is not public either. `receive_once_on_any_local_interface` legitimately
-/// binds one, so the destination rule must not treat it as off-machine while
-/// the socket rule still refuses to call it loopback.
+/// is not public either. A fixture may bind one, so the destination rule must
+/// not treat it as off-machine while the socket rule still refuses to call it
+/// loopback.
 fn is_local_wildcard(host: &str) -> bool {
     matches!(host.trim(), "0.0.0.0" | "::")
 }

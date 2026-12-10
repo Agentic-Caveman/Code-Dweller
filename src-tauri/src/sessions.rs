@@ -3773,6 +3773,63 @@ pub(crate) fn run_model_messages(
     Ok(model_messages_for_session(&session, Some(paths)))
 }
 
+/// Recover display metadata for legacy background jobs from the exact owning
+/// session's saved tool timeline. Cache by file version so the jobs panel's
+/// two-second polling loop does not repeatedly deserialize unchanged history.
+pub(crate) fn background_task_presentations(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> Option<std::sync::Arc<std::collections::HashMap<(String, String), crate::background_commands::BackgroundTaskPresentation>>> {
+    use crate::background_commands::BackgroundTaskPresentation;
+    use crate::tool_timeline::ToolTimelineItem;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Presentations = HashMap<(String, String), BackgroundTaskPresentation>;
+    type CacheEntry = (PathBuf, std::time::SystemTime, u64, Arc<Presentations>);
+    static CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
+    let path = session_path(paths, session_id).ok()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let len = metadata.len();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(cache) = cache.lock() {
+        if let Some((_, _, _, entries)) = cache.iter().find(|(p, m, l, _)| p == &path && *m == modified && *l == len) {
+            return Some(Arc::clone(entries));
+        }
+    }
+    let session = read_session_file(&path).ok()?;
+    let mut headings = HashMap::<String, String>::new();
+    let mut entries = Presentations::new();
+    for message in &session.messages {
+        let Some(timeline) = &message.tool_timeline else { continue; };
+        for item in &timeline.items {
+            let ToolTimelineItem::ToolGroup { tools, .. } = item else { continue; };
+            for tool in tools {
+                let Some(request) = tool.correlation.request_id.as_ref()
+                    .or(timeline.host.request_id.as_ref()).or(message.request_id.as_ref()) else { continue; };
+                let mut presentation = BackgroundTaskPresentation::from_target(
+                    tool.target.activity_title.as_deref(), tool.target.agent_intent.as_deref(),
+                );
+                if let Some(title) = &presentation.activity_title {
+                    headings.insert(request.clone(), title.clone());
+                } else {
+                    presentation.activity_title = headings.get(request).cloned();
+                }
+                if tool.tool_name == "run_command" {
+                    entries.insert((request.clone(), tool.tool_call_id.clone()), presentation);
+                }
+            }
+        }
+    }
+    let entries = Arc::new(entries);
+    if let Ok(mut cache) = cache.lock() {
+        cache.retain(|(p, _, _, _)| p != &path);
+        if cache.len() >= 8 { cache.remove(0); }
+        cache.push((path, modified, len, Arc::clone(&entries)));
+    }
+    Some(entries)
+}
+
 /// Snapshot the durable transcript boundary that exists before a Subagent
 /// successor decides which unread Human turn (if any) it will claim. A Human
 /// message appended after this snapshot must belong to a later conversation
@@ -5004,18 +5061,23 @@ pub(crate) fn apply_organization_root_move(
     workspace_root: Option<String>,
 ) -> CommandResult<()> {
     let mut workspace_state = SessionWorkspaceState::from_session(session);
-    session.workspace_root = match normalize_workspace_root(workspace_root) {
-        Some(workspace_root) => {
-            Some(ensure_project_registered(paths, &workspace_root)?.workspace_root)
-        }
-        None => None,
-    };
-    let change = match session.workspace_root.as_deref() {
+    let requested = normalize_workspace_root(workspace_root);
+    let change = match requested.as_deref() {
         Some(root) => crate::workspace_assignment::RootChange::Select(root),
         None => crate::workspace_assignment::RootChange::Clear,
     };
-    crate::workspace_assignment::apply_root_change(paths, &mut workspace_state, change)?;
-    workspace_state.workspace_root = session.workspace_root.clone();
+    let outcome = crate::workspace_assignment::apply_root_change(paths, &mut workspace_state, change)?;
+    if outcome == crate::workspace_assignment::RootChangeOutcome::NotAssigned {
+        workspace_state.workspace_root = requested.as_deref().map(|root| registered_project_root(paths, root)).transpose()?;
+        session.workspace_selection = Some(if workspace_state.workspace_root.is_some() {
+            WorkspaceSelection::Project
+        } else {
+            WorkspaceSelection::Unselected
+        });
+        if workspace_state.workspace_root.is_none() {
+            session.project_id = None;
+        }
+    }
     workspace_state.apply_to(session);
     Ok(())
 }
@@ -5048,7 +5110,19 @@ pub(crate) fn apply_session_root_command(
         Some(root) => crate::workspace_assignment::RootChange::Select(root),
         None => crate::workspace_assignment::RootChange::Clear,
     };
-    crate::workspace_assignment::apply_root_change(paths, &mut state, change)?;
+    let outcome = crate::workspace_assignment::apply_root_change(paths, &mut state, change)?;
+    // A bound re-projection is not a selection. In particular the execution
+    // path of Just Chatting must never be persisted as a chosen project.
+    if outcome == crate::workspace_assignment::RootChangeOutcome::Unchanged {
+        if state.apply_to(&mut session) {
+            write_session_side_channel(paths, &mut session)?;
+        }
+        return Ok(());
+    }
+    if outcome == crate::workspace_assignment::RootChangeOutcome::NotApplicable {
+        return Ok(());
+    }
+    state.workspace_root = root.map(|root| registered_project_root(paths, root)).transpose()?;
     let state_changed = state.apply_to(&mut session);
     let next_selection = if root.is_some() {
         WorkspaceSelection::Project
@@ -5113,11 +5187,14 @@ pub(crate) fn select_session_just_chatting(
     }
     let mut session = read_session_file(&path)?;
     let mut state = SessionWorkspaceState::from_session(&session);
-    crate::workspace_assignment::apply_root_change(
-        paths,
-        &mut state,
-        crate::workspace_assignment::RootChange::Clear,
-    )?;
+    if !crate::workspace_assignment::can_restore_just_chatting(paths, &state)? {
+        crate::workspace_assignment::apply_root_change(
+            paths,
+            &mut state,
+            crate::workspace_assignment::RootChange::Clear,
+        )?;
+    }
+    state.workspace_root = None;
     let state_changed = state.apply_to(&mut session);
     let selection_changed = session.workspace_selection != Some(WorkspaceSelection::JustChatting);
     let root_changed = session.workspace_root.take().is_some();
@@ -6373,7 +6450,11 @@ pub(crate) fn commit_session_save(
     let assigned = existing
         .as_ref()
         .is_some_and(|stored| stored.workspace_assignment.is_some());
-    let workspace_root = if assigned {
+    let explicit_chat = existing.as_ref().is_some_and(|stored|
+        stored.workspace_selection == Some(WorkspaceSelection::JustChatting));
+    let workspace_root = if explicit_chat {
+        None
+    } else if assigned {
         existing.as_ref().and_then(|stored| stored.workspace_root.clone())
     } else {
         match normalize_workspace_root(session.workspace_root) {
@@ -6383,7 +6464,9 @@ pub(crate) fn commit_session_save(
             other => other,
         }
     };
-    let workspace_selection = if assigned {
+    let workspace_selection = if explicit_chat {
+        WorkspaceSelection::JustChatting
+    } else if assigned {
         existing
             .as_ref()
             .map(effective_workspace_selection)
@@ -6409,18 +6492,20 @@ pub(crate) fn commit_session_save(
                 })?;
         }
     }
-    let project_id = existing
-        .as_ref()
-        .and_then(|stored| stored.project_id.clone())
-        .or_else(|| {
-            workspace_root.as_ref().map(|_| {
-                session
-                    .project_id
-                    .clone()
-                    .filter(|project_id| !project_id.trim().is_empty())
-                    .unwrap_or_else(generate_project_id)
+    let project_id = if workspace_selection == WorkspaceSelection::JustChatting {
+        None
+    } else {
+        existing
+            .as_ref()
+            .and_then(|stored| stored.project_id.clone())
+            .or_else(|| {
+                workspace_root.as_ref().map(|_| {
+                    session.project_id.clone()
+                        .filter(|project_id| !project_id.trim().is_empty())
+                        .unwrap_or_else(generate_project_id)
+                })
             })
-        });
+    };
     let (title, title_locked) = title_for_transcript_save(existing.as_ref(), &session.title);
     let mut data = SessionData {
         session_id: session_id.clone(),
@@ -9117,6 +9202,11 @@ fn migrate_session_project_identity(
     _paths: &CodeDwellerPaths,
     data: &mut SessionData,
 ) -> CommandResult<bool> {
+    if data.workspace_selection == Some(WorkspaceSelection::JustChatting) {
+        let root_changed = data.workspace_root.take().is_some();
+        let project_changed = data.project_id.take().is_some();
+        return Ok(root_changed || project_changed);
+    }
     if data
         .project_id
         .as_deref()
@@ -9271,23 +9361,6 @@ fn trash_path(paths: &CodeDwellerPaths, trash_id: &str) -> CommandResult<PathBuf
 
 pub(crate) fn read_session_file(path: &Path) -> CommandResult<SessionData> {
     read_session_file_migrated(path).map(|(data, _)| data)
-}
-
-/// UI-only citation navigation: resolve a source transcript to its durable
-/// Main chat. This does NOT authorize the delegated agent to access any Main
-/// folder. The caller must independently validate the user's viewing roots.
-pub(crate) fn citation_viewer_main_session(
-    paths: &CodeDwellerPaths,
-    source_session_id: &str,
-) -> CommandResult<String> {
-    let source = read_session_file(&session_path(paths, source_session_id)?)?;
-    let Some(run) = source.run else { return Ok(source_session_id.to_string()); };
-    let parent_id = run.parent_session_id;
-    let parent = read_session_file(&session_path(paths, &parent_id)?)?;
-    if parent.run.is_some() {
-        return Err(CommandError::SessionFailed("Delegated citation has no valid Main viewer".into()));
-    }
-    Ok(parent_id)
 }
 
 // Full session decodes performed on THIS thread.

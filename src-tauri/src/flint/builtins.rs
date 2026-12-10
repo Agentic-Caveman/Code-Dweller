@@ -1,6 +1,6 @@
 use super::{
     archive, coreutils,
-    error::{FlintError, FlintErrorCode, IoFailure},
+    error::{FlintError, FlintErrorCode, IoFailure, MutationOperand},
     fetch,
     host::FlintHost,
     http::NetworkEvidence,
@@ -10,6 +10,7 @@ use super::{
 };
 use std::{
     collections::BTreeMap,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -36,11 +37,13 @@ impl CommandResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CpPlan {
     pub recursive: bool,
-    pub paths: Option<(String, String)>,
+    pub paths: Option<(Vec<String>, String)>,
+    pub lone_operand: Option<String>,
 }
 
 pub(crate) enum C31Plan {
     Cp(CpPlan),
+    Diff(coreutils::DiffPlan),
     Test(TestPlan),
 }
 
@@ -56,6 +59,7 @@ pub(crate) enum TestPlan {
 pub struct BuiltinContext<'a> {
     pub io: &'a FlintIo<'a>,
     pub cwd: &'a mut PathBuf,
+    pub logical_cwd: Option<&'a mut PathBuf>,
     pub env: &'a mut BTreeMap<String, String>,
     pub host: &'a dyn FlintHost,
     pub manifest: &'a CapabilityManifest,
@@ -86,7 +90,11 @@ pub(crate) fn run_with_plan(
         "false" => CommandResult::failure(""),
         "echo" => echo(args),
         "printf" => printf(args)?,
-        "pwd" => CommandResult::success(format!("{}\n", context.cwd.display()).into_bytes()),
+        "pwd" => {
+            let path = if args.iter().any(|arg| arg == "-P") { context.cwd.as_path() }
+                else { context.logical_cwd.as_deref().map(PathBuf::as_path).unwrap_or(context.cwd.as_path()) };
+            CommandResult::success(format!("{}\n", path.display()).into_bytes())
+        },
         "cd" => change_dir(args, context)?,
         "export" => export(args, context)?,
         "unset" => unset(args, context)?,
@@ -112,18 +120,17 @@ pub(crate) fn run_with_plan(
         "ls" => list(args, context)?,
         "mkdir" => mkdir(args, context)?,
         "rm" => remove(args, context)?,
-        "cp" => {
+        "cp" | "copy" => {
             let owned;
             let copy_plan = match plan {
                 Some(C31Plan::Cp(plan)) => plan,
                 _ => {
-                    owned = parse_cp_args(args)?;
+                    owned = parse_copy_args(name, args)?;
                     &owned
                 }
             };
             copy(copy_plan, context)?
         }
-        "copy" => copy_alias(args, context)?,
         "mv" => move_path(args, context)?,
         // Windows CMD/DOS file verbs, aliased to their coreutils equivalents.
         // Local models on native Windows emit these constantly; serving them
@@ -150,7 +157,7 @@ pub(crate) fn run_with_plan(
             let test_plan = match plan {
                 Some(C31Plan::Test(plan)) => plan,
                 _ => {
-                    owned = parse_test_args(args)?;
+                    owned = parse_test_invocation(name, args)?;
                     &owned
                 }
             };
@@ -158,21 +165,22 @@ pub(crate) fn run_with_plan(
         }
         "exit" => exit_builtin(args, context),
         "basename" => CommandResult::success(basename(args).into_bytes()),
-        "dirname" => CommandResult::success(
-            format!(
-                "{}\n",
-                Path::new(args.first().map(String::as_str).unwrap_or(""))
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .display()
-            )
-            .into_bytes(),
-        ),
+        "dirname" => dirname(args)?,
         // WS-A: first-party HTTP.
         "fetch" | "curl" | "wget" => fetch::run(name, args, context)?,
         // WS-B Tier 1.
         "find" => coreutils::find(args, context)?,
-        "diff" => coreutils::diff(args, stdin, context)?,
+        "diff" => {
+            let owned;
+            let diff_plan = match plan {
+                Some(C31Plan::Diff(plan)) => plan,
+                _ => {
+                    owned = coreutils::parse_diff_args(args)?;
+                    &owned
+                }
+            };
+            coreutils::diff(diff_plan, stdin, context)?
+        }
         "cut" => coreutils::cut(args, stdin, context)?,
         "tr" => coreutils::tr(args, stdin)?,
         "tee" => coreutils::tee(args, stdin, context)?,
@@ -197,7 +205,7 @@ pub(crate) fn run_with_plan(
         "realpath" => coreutils::realpath(args, context)?,
         "readlink" => coreutils::readlink(args, context)?,
         "stat" => coreutils::stat(args, context)?,
-        "ps" => coreutils::ps(context)?,
+        "ps" => coreutils::ps(args, context)?,
         "kill" => coreutils::kill(args, context)?,
         _ => return Ok(None),
     };
@@ -246,6 +254,7 @@ mod simple_status_builtin_contract_tests {
         let mut context = BuiltinContext {
             io: &io,
             cwd: &mut cwd,
+            logical_cwd: None,
             env: &mut env,
             host: &host,
             manifest: &manifest,
@@ -321,6 +330,38 @@ fn exit_builtin(args: &[String], context: &mut BuiltinContext<'_>) -> CommandRes
 ///
 /// A suffix equal to the whole result is left alone, so `basename .txt .txt` is
 /// `.txt` rather than empty, matching coreutils.
+// The operand list is lexical, not filesystem I/O. GNU dirname accepts
+// multiple names; a leaf has parent ".", and a root remains its root.
+pub(super) fn dirname_operands(args: &[String]) -> Result<Vec<&str>, FlintError> {
+    let mut operands = Vec::new();
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" { options = false; continue; }
+        if options && arg.starts_with('-') && arg.len() > 1 {
+            return Err(FlintError::runtime(FlintErrorCode::UnsupportedConstruct,
+                format!("dirname does not support option {arg}; use dirname -- NAME")));
+        }
+        operands.push(arg.as_str());
+    }
+    Ok(operands)
+}
+
+fn dirname(args: &[String]) -> Result<CommandResult, FlintError> {
+    let operands = dirname_operands(args)?;
+    if operands.is_empty() {
+        return Ok(CommandResult::failure("dirname: missing operand\n"));
+    }
+    let mut out = String::new();
+    for operand in operands {
+        let path = Path::new(operand);
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| if path.has_root() && path.parent().is_none() { path } else { Path::new(".") });
+        out.push_str(&parent.to_string_lossy());
+        out.push('\n');
+    }
+    Ok(CommandResult::success(out.into_bytes()))
+}
+
 fn basename(args: &[String]) -> String {
     let name = args.first().map(String::as_str).unwrap_or("");
     let base = Path::new(name)
@@ -373,15 +414,11 @@ pub fn validate_flag_guarded_argv(name: &str, args: &[String]) -> Result<(), Fli
     match name {
         "cat" => reject_unknown_flags("cat", args, &[]),
         "grep" => reject_unknown_flags("grep", args, GREP_SUPPORTED_FLAGS),
-        "head" | "tail" => reject_unknown_flags_allowing_counts(
-            name,
-            args,
-            &["-n", "--lines", "-c", "--bytes"],
-        ),
+        "head" | "tail" => parse_head_tail(name,args).map(|_|()),
         "uniq" => reject_unknown_flags("uniq", args, &["-c", "--count"]),
-        "du" => reject_unknown_flags("du", args, &["-s", "--summarize"]),
+        "du" => super::coreutils::validate_du_args(args),
         "tee" => reject_unknown_flags("tee", args, &["-a", "--append"]),
-        "cp" => parse_cp_args(args).map(|_| ()),
+        "cp" => parse_copy_args("cp", args).map(|_| ()),
         "mv" => reject_unknown_flags("mv", args, &[]),
         // C33: `hash_sum` guards its own flags, so the non-executing validator
         // has to reach the same verdict. Leaving the checksums out made this
@@ -399,18 +436,6 @@ pub(super) fn reject_unknown_flags_for(
     known: &[&str],
 ) -> Result<(), FlintError> {
     reject_unknown_flags(command, args, known)
-}
-
-/// As [`reject_unknown_flags`], but `-NUM` is a value rather than an unknown
-/// flag. `head -20` and `tail -5` are the obsolescent count form, they are what
-/// models overwhelmingly write, and this builtin already honours them
-/// (`option_number`). Refusing them would break a working form.
-fn reject_unknown_flags_allowing_counts(
-    command: &str,
-    args: &[String],
-    known: &[&str],
-) -> Result<(), FlintError> {
-    reject_unknown_flags_inner(command, args, known, true)
 }
 
 fn reject_unknown_flags_inner(
@@ -579,12 +604,17 @@ pub struct ValidatedPrintf {
     pub unsupported: Vec<char>,
 }
 
+pub(crate) fn printf_format_args(args: &[String]) -> &[String] {
+    if args.first().is_some_and(|arg| arg == "--") { &args[1..] } else { args }
+}
+
 // Part of the census/test validation façade in `flint::validate`, which is
 // `cfg(test)`. Execution never calls this: dispatch runs the same guards
 // inline. Gated to match its only caller rather than silenced with an allow,
 // so it still fails the build if it genuinely stops being used.
 #[cfg(test)]
 pub fn validate_printf_argv(args: &[String]) -> Result<ValidatedPrintf, FlintError> {
+    let args = printf_format_args(args);
     let mut verbs = Vec::new();
     let mut unsupported = Vec::new();
     let Some(format) = args.first() else {
@@ -690,6 +720,7 @@ fn printf_integer(value: &str) -> (i64, Option<&'static str>) {
 }
 
 fn printf(args: &[String]) -> Result<CommandResult, FlintError> {
+    let args = printf_format_args(args);
     let Some(format) = args.first() else { return Ok(CommandResult::success(Vec::new())); };
     let mut out = Vec::new();
     let mut stderr = Vec::new();
@@ -829,53 +860,109 @@ mod printf_contract_tests {
 /// check below still aborts, because "you may not enter this directory" is a
 /// confinement decision and must never be downgraded into a recoverable
 /// operand error a script can branch around.
+// The same operand selection is used by the effect declaration and dispatch.
+pub(super) fn cd_target<'a>(
+    args: &'a [String],
+    home: Option<&'a str>,
+    oldpwd: Option<&'a str>,
+) -> Result<(&'a str, bool), (&'static str, i32)> {
+    match args {
+        [] => home.map(|value| (value, false)).ok_or(("cd: HOME not set\n", 1)),
+        [arg] if arg == "-" => oldpwd.map(|value| (value, true)).ok_or(("cd: OLDPWD not set\n", 1)),
+        [arg] if arg.is_empty() => Err(("cd: null directory\n", 1)),
+        [arg] => Ok((arg.as_str(), false)),
+        _ => Err(("cd: too many arguments\n", 2)),
+    }
+}
+
+pub(super) struct CdPathPlan {
+    pub path: PathBuf,
+    logical: PathBuf,
+    discarded: Vec<PathBuf>,
+}
+
+// Shell-visible logical navigation is distinct from the verified physical cwd.
+// The same pure plan is used for effect declaration and the actual transition.
+pub(super) fn cd_path_plan(cwd: &Path, logical_cwd: &Path, value: &str) -> CdPathPlan {
+    use std::path::Component;
+    let value = if value.is_empty() { "." } else { value };
+    let raw = resolve_path(cwd, value);
+    let logical_raw = resolve_path(logical_cwd, value);
+    let operand = resolve_path(Path::new(""), value);
+    let relative = !operand.has_root() && !matches!(operand.components().next(), Some(Component::Prefix(_)));
+    if super::io::path_is_unsafe(&operand) || super::io::path_is_unsafe(&raw) || super::io::path_is_unsafe(&logical_raw) {
+        // Retain the unsafe spelling so the existing broker denies it rather
+        // than accepting a path with the offending component normalized away.
+        return CdPathPlan { path: operand, logical: logical_raw, discarded: Vec::new() };
+    }
+    let map_physical = |path: &Path| {
+        if relative {
+            if let Ok(suffix) = path.strip_prefix(logical_cwd) { return cwd.join(suffix); }
+        }
+        path.to_path_buf()
+    };
+    // Joining a verbatim Windows cwd can itself normalize dot components.
+    // Walk the original operand before joining, not the already joined path.
+    let mut logical = if relative { logical_cwd.to_path_buf() } else { PathBuf::new() };
+    let mut discarded = Vec::new();
+    let mut parent = false;
+    if !relative && operand.has_root() && !operand.is_absolute() {
+        if let Some(Component::Prefix(prefix)) = logical_cwd.components().next() {
+            logical.push(prefix.as_os_str());
+        }
+    }
+    for component in operand.components() {
+        match component {
+            Component::ParentDir => {
+                parent = true;
+                if matches!(logical.components().next_back(), Some(Component::Normal(_))) {
+                    // The starting cwd and its logical ancestry are already
+                    // known shell state. Newly traversed components must be
+                    // checked even if '..' removes them from the final path.
+                    if !relative || !logical_cwd.starts_with(&logical) {
+                        discarded.push(map_physical(&logical));
+                    }
+                    logical.pop();
+                }
+            }
+            Component::CurDir => {}
+            _ => logical.push(component.as_os_str()),
+        }
+    }
+    let path = if parent { map_physical(&logical) } else { raw };
+    CdPathPlan { path, logical, discarded }
+}
+
 fn change_dir(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
-    let value = args
-        .first()
-        .cloned()
-        .or_else(|| context.env.get("HOME").cloned())
-        .unwrap_or_else(|| ".".to_string());
+    let (value, print_destination) = match cd_target(
+        args, context.env.get("HOME").map(String::as_str),
+        context.env.get("OLDPWD").map(String::as_str),
+    ) {
+        Ok(selection) => selection,
+        Err((diagnostic, status)) => {
+            let mut result = if diagnostic == "cd: null directory\n" {
+                operand_failure("cd", "", &OperandFailure::NullDirectory)
+            } else { CommandResult::failure(diagnostic) };
+            result.status = status;
+            return Ok(result);
+        }
+    };
+    let value = value.to_owned();
     // The operand is reported AS WRITTEN, matching the reference: `cd nope`
     // says `nope`, not the absolute path it resolved to.
     let failed = |failure| Ok(operand_failure("cd", &value, &failure));
 
-    // The reference refuses an empty operand rather than reading it as the
-    // current directory, and refuses it before touching the filesystem.
-    if value.is_empty() {
-        return failed(OperandFailure::NullDirectory);
+    // Empty HOME/OLDPWD are distinct from an explicit empty operand.
+    // The former resolve to the current directory; cd_target rejects the latter.
+    let logical_cwd = context.logical_cwd.as_deref().map(PathBuf::as_path).unwrap_or(context.cwd.as_path());
+    let plan = cd_path_plan(context.cwd, logical_cwd, &value);
+    let path = plan.path;
+    if let Err(error) = context.io.validate_cd_discarded(&path, &plan.discarded) {
+        if error.code == FlintErrorCode::IoDenied { return Err(error); }
+        return failed(OperandFailure::from_open_error(error)?);
     }
 
-    let path = resolve_path(context.cwd, &value);
-
-    // One classifier, used by BOTH filesystem steps below. They fail for the
-    // same reasons and must give the same answer: an earlier draft classified
-    // only the stat and left `canonicalize` hardcoded to "missing", which is
-    // precisely where the FLINT-CD-003 witness landed — Windows answers a
-    // denied directory's ATTRIBUTES from its parent, so the stat succeeds and
-    // only opening a handle is refused.
-    let classify = |error: &FlintError| match error.io_failure {
-        Some(IoFailure::PermissionDenied) => OperandFailure::PermissionDenied,
-        Some(IoFailure::NotADirectory) => OperandFailure::NotADirectory,
-        // FLINT-CD-004. Windows collapses two POSIX errnos into
-        // ERROR_PATH_NOT_FOUND -> NotFound: a path whose component is a
-        // regular file (reference: ENOTDIR, "Not a directory") and one whose
-        // intermediate directory is simply absent (reference: ENOENT).
-        // Measured, not assumed — raw OS code 3 is returned for BOTH, and code
-        // 2 only for a missing final component.
-        //
-        // Telling them apart means statting the ancestors, and the executor
-        // authorizes Read on the cd TARGET alone. Widening that to sharpen a
-        // diagnostic is the same concession as widening Cwd, so it is not
-        // made: the narrower, always-true answer is given and the divergence
-        // is registered instead.
-        Some(IoFailure::NotFound) => OperandFailure::Missing,
-        // A missing path and an unclassified failure are not the same claim,
-        // so they do not share an answer: report what the OS said rather than
-        // asserting the file is absent.
-        Some(IoFailure::Other) | None => OperandFailure::Unreadable(os_reason(error)),
-    };
-
-    match context.io.metadata(&path) {
+    match context.io.metadata_for_stat(&path) {
         // Authorization. Decided before the filesystem was consulted, carries
         // no `io_failure`, and stays fatal.
         Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
@@ -883,7 +970,7 @@ fn change_dir(args: &[String], context: &mut BuiltinContext<'_>) -> Result<Comma
         // across, never from the message: the host's wording is not the
         // reference's, and matching on English would be a bug waiting for a
         // locale.
-        Err(error) => return failed(classify(&error)),
+        Err(error) => return failed(OperandFailure::from_open_error(error)?),
         Ok(metadata) if !metadata.is_dir() => return failed(OperandFailure::NotADirectory),
         Ok(_) => {}
     }
@@ -903,17 +990,35 @@ fn change_dir(args: &[String], context: &mut BuiltinContext<'_>) -> Result<Comma
         Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
         // Same classifier as the stat. On Windows this is the arm the
         // permission case actually reaches.
-        Err(error) => return failed(classify(&error)),
+        Err(error) => return failed(OperandFailure::from_open_error(error)?),
     };
+    // The final physical identity must carry Cwd authority as well as Read.
+    context.io.enter_directory(&canonical)?;
+    // Publish shell state only after the authorized transition succeeds.
+    // Bash copies the previous PWD variable, not a newly resolved path.
+    let previous_pwd = context.env.get("PWD").cloned();
+    if let Some(previous_pwd) = previous_pwd {
+        context.env.insert("OLDPWD".to_string(), previous_pwd);
+    } else {
+        context.env.remove("OLDPWD");
+    }
+    let logical = if context.host.normalize_path(&plan.logical.to_string_lossy())
+        == context.host.normalize_path(&canonical.to_string_lossy()) { canonical.clone() }
+        else { plan.logical };
     *context.cwd = canonical;
-    context.env.insert("PWD".to_string(), context.cwd.to_string_lossy().to_string());
-    Ok(CommandResult::success(Vec::new()))
+    if let Some(logical_cwd) = context.logical_cwd.as_deref_mut() {
+        *logical_cwd = logical.clone();
+    }
+    context.env.insert("PWD".to_string(), logical.to_string_lossy().to_string());
+    let stdout = if print_destination { format!("{value}\n").into_bytes() } else { Vec::new() };
+    Ok(CommandResult::success(stdout))
 }
 
 fn export(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     for arg in args {
-        if let Some((key, value)) = arg.split_once('=') {
-            context.io.mutate_env(key)?;
+        let key = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
+        context.io.mutate_env(key)?;
+        if let Some((_, value)) = arg.split_once('=') {
             context.env.insert(key.to_string(), value.to_string());
         }
     }
@@ -964,6 +1069,7 @@ fn unset(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandRes
 pub(super) enum OperandFailure {
     Missing,
     IsDirectory,
+    AlreadyExists,
     /// The target exists and is not a directory. The mirror image of
     /// `IsDirectory`, and not interchangeable with it: reading tools fail
     /// because a directory is not a file, `cd` fails because a file is not a
@@ -980,6 +1086,40 @@ pub(super) enum OperandFailure {
     /// Any other non-denial read failure. Carries the reason so the tool can
     /// print it the way the reference does.
     Unreadable(String),
+    /// An open/lookup failed for a reason not otherwise classified.
+    OpenFailed(String),
+}
+
+impl OperandFailure {
+    /// Only typed OS failures are recoverable operands. Broker denials,
+    /// cancellation, resource limits and untyped execution failures retain
+    /// their original error identity and cannot be converted into misses.
+    pub(super) fn from_open_error(error: FlintError) -> Result<Self, FlintError> {
+        if error.code != FlintErrorCode::ExecutionFailed { return Err(error); }
+        Ok(match error.io_failure {
+            Some(IoFailure::NotFound) => Self::Missing,
+            Some(IoFailure::NotADirectory) => Self::NotADirectory,
+            Some(IoFailure::IsDirectory) => Self::IsDirectory,
+            Some(IoFailure::AlreadyExists) => Self::AlreadyExists,
+            Some(IoFailure::SameFile) => Self::OpenFailed("same file".into()),
+            Some(IoFailure::DirectoryNotEmpty) => Self::OpenFailed("Directory not empty".into()),
+            Some(IoFailure::InvalidInput) => Self::OpenFailed("Invalid argument".into()),
+            Some(IoFailure::PermissionDenied) => Self::PermissionDenied,
+            Some(IoFailure::Other) => Self::OpenFailed(os_reason(&error)),
+            None => return Err(error),
+        })
+    }
+    pub(super) fn reason(&self) -> String {
+        match self {
+            Self::Missing => "No such file or directory".into(),
+            Self::IsDirectory => "Is a directory".into(),
+            Self::AlreadyExists => "File exists".into(),
+            Self::NotADirectory => "Not a directory".into(),
+            Self::PermissionDenied => "Permission denied".into(),
+            Self::NullDirectory => "null directory".into(),
+            Self::OpenFailed(reason) | Self::Unreadable(reason) => reason.clone(),
+        }
+    }
 }
 
 pub(super) enum InputRead {
@@ -1006,14 +1146,7 @@ pub(super) enum InputRead {
 /// `awk` is not a mistake: a directory operand is a *warning* there, the
 /// operand is skipped, and the exit status is success.
 pub(super) fn operand_failure(command: &str, name: &str, failure: &OperandFailure) -> CommandResult {
-    let reason = match failure {
-        OperandFailure::Missing => "No such file or directory".to_string(),
-        OperandFailure::IsDirectory => "Is a directory".to_string(),
-        OperandFailure::NotADirectory => "Not a directory".to_string(),
-        OperandFailure::PermissionDenied => "Permission denied".to_string(),
-        OperandFailure::NullDirectory => "null directory".to_string(),
-        OperandFailure::Unreadable(reason) => reason.clone(),
-    };
+    let reason = failure.reason();
     let (message, status) = match (command, failure) {
         ("awk", OperandFailure::IsDirectory) => (
             format!("awk: warning: command line argument `{name}' is a directory: skipped\n"),
@@ -1022,14 +1155,17 @@ pub(super) fn operand_failure(command: &str, name: &str, failure: &OperandFailur
         ("uniq", OperandFailure::IsDirectory | OperandFailure::Unreadable(_)) => {
             (format!("uniq: error reading '{name}'\n"), 1)
         }
-        ("head" | "tail", OperandFailure::Missing) => (
+        ("head" | "tail", OperandFailure::Missing | OperandFailure::NotADirectory |
+            OperandFailure::PermissionDenied | OperandFailure::OpenFailed(_)) => (
             format!("{command}: cannot open '{name}' for reading: {reason}\n"),
             1,
         ),
         ("head" | "tail", _) => (format!("{command}: error reading '{name}': {reason}\n"), 1),
-        ("sed", OperandFailure::Missing) => (format!("sed: can't read {name}: {reason}\n"), 2),
+        ("sed", OperandFailure::Missing | OperandFailure::NotADirectory |
+            OperandFailure::PermissionDenied | OperandFailure::OpenFailed(_)) => (format!("sed: can't read {name}: {reason}\n"), 2),
         ("sed", _) => (format!("sed: read error on {name}: {reason}\n"), 4),
-        ("sort", OperandFailure::Missing) => {
+        ("sort", OperandFailure::PermissionDenied) => (format!("sort: open failed: {name}: {reason}\n"), 2),
+        ("sort", OperandFailure::Missing | OperandFailure::NotADirectory | OperandFailure::OpenFailed(_)) => {
             (format!("sort: cannot read: {name}: {reason}\n"), 2)
         }
         ("sort", _) => (format!("sort: read failed: {name}: {reason}\n"), 2),
@@ -1037,6 +1173,7 @@ pub(super) fn operand_failure(command: &str, name: &str, failure: &OperandFailur
             format!("awk: fatal: cannot open file `{name}' for reading: {reason}\n"),
             2,
         ),
+        ("ls", _) => (format!("ls: cannot access '{name}': {reason}\n"), 2),
         // `cd: null directory` names no operand — there is not one to name.
         (_, OperandFailure::NullDirectory) => (format!("{command}: {reason}\n"), 1),
         _ => (format!("{command}: {name}: {reason}\n"), 1),
@@ -1084,28 +1221,18 @@ pub(super) fn read_one_input(
             let failed = |failure| {
                 Ok(InputRead::Failed { name: path.to_string(), failure })
             };
-            // Ask the broker first. A denial is a real Flint error and still
-            // propagates; anything else means the path is not readable as a
-            // file, which is the tool's own ordinary failure to report.
-            //
-            // "You may not read this" and "this is not a file you can read" are
-            // different answers and must not share a path. That distinction is
-            // the security boundary, and it is the ONLY thing that still aborts.
-            match context.io.metadata(&resolved) {
-                Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
-                Err(_) => return failed(OperandFailure::Missing),
-                // Stat succeeding says the path exists, not that it can be read
-                // as a file. FLINT-DIRREAD-001 lived in exactly this gap.
-                Ok(metadata) if metadata.is_dir() => return failed(OperandFailure::IsDirectory),
-                Ok(_) => {}
-            }
-            match context.io.read(&resolved) {
-                Ok(bytes) => Ok(InputRead::Bytes(bytes)),
-                Err(error) if error.code == FlintErrorCode::IoDenied => Err(error),
-                // A regular file that still would not read — a permission
-                // failure, a vanished path, a device error. The reference
-                // reports these as command failures, so Flint does too.
-                Err(error) => failed(OperandFailure::Unreadable(os_reason(&error))),
+            let mut file = match context.io.open_read(&resolved) {
+                Ok(file) => file,
+                Err(error) => return failed(OperandFailure::from_open_error(error)?),
+            };
+            if file.metadata().is_dir() { return failed(OperandFailure::IsDirectory); }
+            let mut bytes = Vec::new();
+            match file.read_to_end(&mut bytes) {
+                Ok(_) => Ok(InputRead::Bytes(bytes)),
+                Err(error) => {
+                    let failure = OperandFailure::from_open_error(super::io::io_error("read", &resolved, error))?;
+                    failed(OperandFailure::Unreadable(failure.reason()))
+                }
             }
         }
     }
@@ -1174,8 +1301,12 @@ fn read_inputs(
     }
     let mut bytes = Vec::new();
     let mut failures = Vec::new();
+    let mut remaining_stdin = stdin;
     for value in values {
-        match read_one_input(Some(value), stdin, context)? {
+        let input = if matches!(value, "-" | "/dev/stdin") {
+            std::mem::take(&mut remaining_stdin)
+        } else { stdin };
+        match read_one_input(Some(value), input, context)? {
             InputRead::Bytes(read) => bytes.extend(read),
             InputRead::Failed { name, failure } => failures.push((name, failure)),
         }
@@ -1277,22 +1408,24 @@ fn list(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResu
     // directory operand and nothing else there is no header at all, which is
     // why the common case looks like a plain listing.
     let mut files: Vec<LsEntry> = Vec::new();
-    let mut directories: Vec<String> = Vec::new();
+    let mut directories: Vec<LsEntry> = Vec::new();
     let mut stderr = Vec::new();
     let mut failed = false;
+    let mut minor_failed = false;
     for target in &targets {
         let path = resolve_path(context.cwd, target);
         let facts = match LsFacts::read(context.io, &path) {
             Ok(facts) => facts,
-            Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
-            Err(_) => {
-                stderr.push(format!("ls: cannot access '{target}': No such file or directory"));
+            Err(error) => {
+                let failure = OperandFailure::from_open_error(error)?;
+                let reported = operand_failure("ls", target, &failure);
+                stderr.push(String::from_utf8_lossy(&reported.stderr).trim_end().to_string());
                 failed = true;
                 continue;
             }
         };
         if facts.is_dir && !plan.dir_self {
-            directories.push(target.clone());
+            directories.push(LsEntry { display: target.clone(), path, facts: Some(facts) });
         } else {
             files.push(LsEntry { display: target.clone(), path, facts: Some(facts) });
         }
@@ -1303,12 +1436,22 @@ fn list(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResu
         ls_sort(&mut files, &plan);
         sections.push((None, std::mem::take(&mut files)));
     }
-    directories.sort();
-    let labelled = sections.len() + directories.len() > 1;
-    for directory in &directories {
-        let path = resolve_path(context.cwd, directory);
+    ls_sort(&mut directories, &plan);
+    let labelled = targets.len() > 1;
+    for operand in &directories {
+        let directory = &operand.display;
+        let path = &operand.path;
         let mut entries = Vec::new();
-        for (name, followable) in ls_names(context, &path, &plan)? {
+        let names = match ls_names(context, &path, &plan) {
+            Ok(names) => names,
+            Err(error) => {
+                let failure = OperandFailure::from_open_error(error)?;
+                stderr.push(format!("ls: cannot open directory '{directory}': {}", failure.reason()));
+                failed = true;
+                continue;
+            }
+        };
+        for (name, followable) in names {
             let child = if name == "." {
                 path.clone()
             } else if name == ".." {
@@ -1319,8 +1462,13 @@ fn list(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResu
             let facts = if (plan.long || plan.time_sort) && followable {
                 match LsFacts::read(context.io, &child) {
                     Ok(facts) => Some(facts),
-                    Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
-                    Err(_) => continue,
+                    Err(error) => {
+                        let failure = OperandFailure::from_open_error(error)?;
+                        let display = format!("{}/{}", directory.trim_end_matches(['/', '\\']), name);
+                        stderr.push(format!("ls: cannot access '{display}': {}", failure.reason()));
+                        minor_failed = true;
+                        continue;
+                    }
                 }
             } else {
                 None
@@ -1357,6 +1505,8 @@ fn list(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResu
         // GNU uses 2 for "could not access", which is a different answer from
         // "listed nothing".
         result.status = 2;
+    } else if minor_failed {
+        result.status = 1;
     }
     return Ok(result);
 }
@@ -1387,11 +1537,11 @@ struct LsFacts {
 
 impl LsFacts {
     fn read(io: &super::io::FlintIo<'_>, path: &std::path::Path) -> Result<Self, FlintError> {
-        let metadata = io.metadata(path)?;
+        let metadata = io.metadata_for_stat(path)?;
         Ok(Self {
             is_dir: metadata.is_dir(),
-            is_symlink: metadata.file_type().is_symlink(),
-            readonly: metadata.permissions().readonly(),
+            is_symlink: metadata.is_symlink(),
+            readonly: metadata.readonly(),
             // The size column is CONTENT BYTES, and a directory has none.
             // Windows does report a number for one, but it is an allocation
             // artifact: `%TEMP%` came back as 33,898,496, which is neither the
@@ -1564,13 +1714,12 @@ fn ls_time(entry: &LsEntry, plan: &ValidatedLs) -> Result<String, FlintError> {
     let stamp: DateTime<Local> = DateTime::from(modified);
     Ok(match plan.time_style.as_deref() {
         Some("full-iso") => stamp.format("%Y-%m-%d %H:%M:%S%.9f %z").to_string(),
-        Some(custom) => stamp.format(custom.trim_start_matches('+')).to_string(),
+        Some(custom) => super::coreutils::render_date(&stamp, Some(custom.strip_prefix('+').unwrap_or(custom)))?,
         // GNU's default: recent entries carry a time, older ones carry a year
         // in the same column width.
         None => {
             let now: DateTime<Local> = Local::now();
-            let months = (now - stamp).num_days();
-            if (0..183).contains(&months) {
+            if stamp <= now && (now - stamp).num_seconds() < 15_778_476 {
                 stamp.format("%b %e %H:%M").to_string()
             } else {
                 stamp.format("%b %e  %Y").to_string()
@@ -1580,54 +1729,95 @@ fn ls_time(entry: &LsEntry, plan: &ValidatedLs) -> Result<String, FlintError> {
 }
 
 
+/// Only an explicitly tagged, non-partial IO failure is a shell operand
+/// failure. Authorization, timeout, transaction and unknown failures never
+/// enter this recovery channel.
+fn mutation_failure(error: &FlintError) -> bool {
+    error.code == FlintErrorCode::ExecutionFailed && error.mutation_operand.is_some()
+        && error.partial_mutations.is_empty()
+}
+fn append_operand_error(result: &mut CommandResult, message: String) {
+    result.status = 1;
+    result.stderr.extend(message.into_bytes());
+}
+fn mkdir_operand_path(path: &Path) -> PathBuf {
+    // mkdir accepts a terminal slash on an existing non-directory and
+    // reports EEXIST. Do not strip an interior dot or any volume root.
+    if path.file_name().is_some() {
+        PathBuf::from(path.to_string_lossy().trim_end_matches(['/', '\\']))
+    } else { path.to_path_buf() }
+}
+fn blocker_display(raw: &str, full: &Path, ancestor: &Path) -> String {
+    let Some(suffix) = full.strip_prefix(ancestor).ok() else { return raw.to_owned() };
+    let mut display = raw.trim_end_matches(['/', '\\']);
+    for _ in suffix.components() {
+        let Some(index) = display.rfind(['/', '\\']) else { return raw.to_owned() };
+        display = display[..index].trim_end_matches(['/', '\\']);
+    }
+    if display.is_empty() { raw.to_owned() } else { display.to_owned() }
+}
+fn mkdir_paths(parents: bool, paths: Vec<&str>, context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+    let mut result=CommandResult::success(Vec::new());
+    for value in paths {
+        if value.is_empty() {
+            append_operand_error(&mut result,"mkdir: cannot create directory '': No such file or directory\n".into());
+            continue;
+        }
+        let path = mkdir_operand_path(&resolve_path(context.cwd, value));
+        let outcome = if parents { context.io.create_dir_all(&path) } else { context.io.create_dir(&path) };
+        if let Err(error)=outcome {
+            if !mutation_failure(&error) {
+                return Err(error.with_partial_output(Vec::new(),result.stderr));
+            }
+            let display=if parents {
+                match &error.mutation_operand {
+                    Some(MutationOperand::BlockingAncestor(ancestor))=>blocker_display(value,&path,ancestor),
+                    _=>value.to_owned(),
+                }
+            } else { value.to_owned() };
+            let failure=OperandFailure::from_open_error(error)?;
+            append_operand_error(&mut result,format!("mkdir: cannot create directory '{display}': {}\n",failure.reason()));
+        }
+    }
+    Ok(result)
+}
 fn mkdir(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     let (parents, paths) = parse_mkdir_args(args)?;
-    for value in paths {
-        let path = resolve_path(context.cwd, value);
-        if parents {
-            context.io.create_dir_all(&path)?;
-        } else {
-            context.io.create_dir(&path)?;
-        }
+    if paths.is_empty() {
+        return Ok(CommandResult::failure("mkdir: missing operand\nTry 'mkdir --help' for more information.\n"));
     }
-    Ok(CommandResult::success(Vec::new()))
+    mkdir_paths(parents,paths,context)
 }
-
 fn mkdir_dos_alias(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     let parents = args.iter().any(|arg| arg == "-p" || arg == "--parents");
-    for value in operands(args, &[]) {
-        let path = resolve_path(context.cwd, value);
-        if parents {
-            context.io.create_dir_all(&path)?;
-        } else {
-            context.io.create_dir(&path)?;
-        }
-    }
-    Ok(CommandResult::success(Vec::new()))
+    mkdir_paths(parents,operands(args,&[]),context)
 }
-
-fn remove(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
-    let (force, recursive, paths) = parse_rm_args(args)?;
-    let mut first_io_error = None;
+fn remove_paths(force:bool, recursive:bool, paths:Vec<&str>, context:&mut BuiltinContext<'_>) -> Result<CommandResult,FlintError> {
+    let mut result=CommandResult::success(Vec::new());
     for value in paths {
-        let path = resolve_path(context.cwd, value);
-        if let Err(error) = context.io.remove(&path, recursive) {
-            if force && error.io_failure == Some(IoFailure::NotFound) {
-                continue;
+        if value.is_empty() {
+            if !force { append_operand_error(&mut result,"rm: cannot remove '': No such file or directory\n".into()); }
+            continue;
+        }
+        let path = resolve_path(context.cwd,value);
+        if let Err(error)=context.io.remove_command(&path,recursive) {
+            if !mutation_failure(&error) {
+                return Err(error.with_partial_output(Vec::new(),result.stderr));
             }
-            if error.io_failure.is_some() {
-                first_io_error.get_or_insert(error);
-            } else {
-                return Err(error);
-            }
+            if force && matches!(error.io_failure,Some(IoFailure::NotFound|IoFailure::NotADirectory)) { continue; }
+            let failure=OperandFailure::from_open_error(error)?;
+            append_operand_error(&mut result,format!("rm: cannot remove '{value}': {}\n",failure.reason()));
         }
     }
-    if let Some(error) = first_io_error {
-        return Err(error);
-    }
-    Ok(CommandResult::success(Vec::new()))
+    Ok(result)
 }
-
+fn remove(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+    let (force,recursive,paths)=parse_rm_args(args)?;
+    if paths.is_empty() && !force {
+        return Ok(CommandResult::failure("rm: missing operand\nTry 'rm --help' for more information.\n"));
+    }
+    remove_paths(force,recursive,paths,context)
+}
 fn remove_dos_alias(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     let recursive = args.iter().any(|arg| {
         arg == "--recursive" || arg.strip_prefix('-').is_some_and(|flags| flags.contains('r') || flags.contains('R'))
@@ -1635,74 +1825,192 @@ fn remove_dos_alias(args: &[String], context: &mut BuiltinContext<'_>) -> Result
     let force = args.iter().any(|arg| {
         arg == "--force" || arg.strip_prefix('-').is_some_and(|flags| flags.contains('f'))
     });
-    for value in operands(args, &[]) {
-        let path = resolve_path(context.cwd, value);
-        if let Err(error) = context.io.remove(&path, recursive) {
-            if !force || error.io_failure != Some(IoFailure::NotFound) {
-                return Err(error);
-            }
-        }
-    }
-    Ok(CommandResult::success(Vec::new()))
+    remove_paths(force,recursive,operands(args,&[]),context)
 }
 
-pub(crate) fn parse_cp_args(args: &[String]) -> Result<CpPlan, FlintError> {
+pub(crate) fn parse_copy_args(name: &str, args: &[String]) -> Result<CpPlan, FlintError> {
     let mut recursive = false;
     let mut paths = Vec::new();
     for arg in args {
-        if arg == "-r" {
+        if name == "cp" && arg == "-r" {
             recursive = true;
         } else if arg.starts_with('-') {
             return Err(FlintError::unsupported(
-                format!("cp flag {arg} (supported: -r)"),
+                format!("cp flag {arg} (supported: -r for cp)"),
                 0,
             ));
         } else {
             paths.push(arg.clone());
         }
     }
-    Ok(CpPlan {
-        recursive,
-        paths: (paths.len() == 2).then(|| (paths[0].clone(), paths[1].clone())),
-    })
-}
-
-fn copy(plan: &CpPlan, context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
-    let Some((source, destination)) = &plan.paths else {
-        return Ok(CommandResult::failure("cp: expected source and destination\n"));
-    };
-    let from = resolve_path(context.cwd, source);
-    let to = resolve_path(context.cwd, destination);
-    if plan.recursive {
-        context.io.copy_recursive(&from, &to)?;
+    let lone_operand = if paths.len()==1 {paths.first().cloned()}else{None};
+    let paths = if paths.len() >= 2 {
+        let destination = paths.pop().unwrap();
+        Some((paths, destination))
     } else {
-        context.io.copy(&from, &to)?;
-    }
-    Ok(CommandResult::success(Vec::new()))
+        None
+    };
+    Ok(CpPlan { recursive, paths, lone_operand })
 }
 
-fn copy_alias(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
-    reject_unknown_flags("cp", args, &[])?;
-    let values = operands(args, &[]);
-    if values.len() != 2 {
-        return Ok(CommandResult::failure("cp: expected source and destination\n"));
+impl CpPlan {
+    /// Resolve GNU's destination-directory rule through the broker, never
+    /// through an unapproved host filesystem lookup. A missing destination is
+    /// valid for one source only. Keep every write scoped to its actual leaf.
+    pub(crate) fn targets(&self, cwd: &Path, io: &FlintIo<'_>) -> Result<Option<Vec<(PathBuf, PathBuf)>>, FlintError> {
+        let Some((sources, destination)) = &self.paths else { return Ok(None) };
+        if destination.is_empty() { return Ok(None); }
+        let to = resolve_path(cwd, destination);
+        let is_directory = io.copy_destination_is_directory(&to)?;
+        if sources.len() > 1 && !is_directory {
+            return Ok(None);
+        }
+        let mut targets = Vec::with_capacity(sources.len());
+        for source in sources {
+            let from = resolve_path(cwd, source);
+            let target = if is_directory {
+                let leaf = from.file_name().ok_or_else(|| FlintError::runtime(
+                    FlintErrorCode::ExecutionFailed, "cp: source has no basename"))?;
+                to.join(leaf)
+            } else {
+                to.clone()
+            };
+            targets.push((from, target));
+        }
+        Ok(Some(targets))
     }
-    let from = resolve_path(context.cwd, values[0]);
-    let to = resolve_path(context.cwd, values[1]);
-    context.io.copy(&from, &to)?;
-    Ok(CommandResult::success(Vec::new()))
+}
+
+fn mutation_destination_display(cwd:&Path,destination:&str,from:&Path,to:&Path)->String {
+    if to==resolve_path(cwd,destination){destination.to_owned()}else{
+        format!("{}/{}",destination.trim_end_matches(['/', '\\']),from.file_name().unwrap_or_default().to_string_lossy())
+    }
+}
+fn copy(plan: &CpPlan, context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+    let Some((sources,destination))=&plan.paths else {
+        let message=if let Some(name)=&plan.lone_operand {
+            format!("cp: missing destination file operand after '{name}'\nTry 'cp --help' for more information.\n")
+        } else {"cp: missing file operand\nTry 'cp --help' for more information.\n".to_string()};
+        return Ok(CommandResult::failure(message));
+    };
+    if destination.is_empty() {
+        return Ok(CommandResult::failure(if sources.len()>1 {"cp: target '' is not a directory\n".into()}
+            else {"cp: cannot create regular file '': No such file or directory\n".to_string()}));
+    }
+    let targets=match plan.targets(context.cwd,context.io) {
+        Ok(Some(targets))=>targets,
+        Ok(None)=>return Ok(CommandResult::failure(format!("cp: target '{destination}' is not a directory\n"))),
+        Err(error) if mutation_failure(&error)=> {
+            let failure=OperandFailure::from_open_error(error)?;
+            return Ok(CommandResult::failure(format!("cp: failed to access '{destination}': {}\n",failure.reason())));
+        },
+        Err(error)=>return Err(error),
+    };
+    let mut completed=Vec::new();
+    let mut result=CommandResult::success(Vec::new());
+    for ((from,to),name) in targets.into_iter().zip(sources) {
+        if name.is_empty() {
+            append_operand_error(&mut result,"cp: cannot stat '': No such file or directory\n".into());
+            continue;
+        }
+        let copied=if plan.recursive {context.io.copy_recursive(&from,&to)}else{context.io.copy(&from,&to).map(|_|())};
+        if let Err(mut error)=copied {
+            if mutation_failure(&error) {
+                let display=mutation_destination_display(context.cwd,destination,&from,&to);
+                let role=error.mutation_operand.clone();
+                let kind=error.io_failure;
+                let failure=OperandFailure::from_open_error(error)?;
+                let message=match (role,kind) {
+                    (_,Some(IoFailure::SameFile))=>format!("cp: '{name}' and '{display}' are the same file\n"),
+                    (Some(MutationOperand::Source),Some(IoFailure::IsDirectory))=>format!("cp: -r not specified; omitting directory '{name}'\n"),
+                    (Some(MutationOperand::Source),_)=>format!("cp: cannot stat '{name}': {}\n",failure.reason()),
+                    (Some(MutationOperand::DirectoryDestination),Some(IoFailure::AlreadyExists))=>format!("cp: cannot overwrite non-directory '{display}' with directory '{name}'\n"),
+                    (Some(MutationOperand::DirectoryDestination),_)=>format!("cp: cannot create directory '{display}': {}\n",failure.reason()),
+                    _=>format!("cp: cannot create regular file '{display}': {}\n",failure.reason()),
+                };
+                append_operand_error(&mut result,message);
+                continue;
+            }
+            completed.append(&mut error.partial_mutations);
+            return Err(error.with_partial_mutations(completed).with_partial_output(Vec::new(),result.stderr));
+        }
+        completed.push(to);
+    }
+    Ok(result)
+}
+
+pub(super) fn move_targets(values: &[&str], cwd: &Path, io: &FlintIo<'_>) -> Result<Option<Vec<(PathBuf, PathBuf)>>, FlintError> {
+    if values.len()<2 {return Ok(None);}
+    let (destination,sources)=values.split_last().unwrap();
+    if destination.is_empty() { return Ok(None); }
+    let to=resolve_path(cwd,destination);
+    let directory=io.copy_destination_is_directory(&to)?;
+    if sources.len()>1 && !directory {return Ok(None);}
+    let mut result=Vec::with_capacity(sources.len());
+    for source in sources {
+        let from=resolve_path(cwd,source);
+        let target=if directory {
+            to.join(from.file_name().ok_or_else(||FlintError::runtime(FlintErrorCode::ExecutionFailed,"mv: source has no basename"))?)
+        } else {to.clone()};
+        result.push((from,target));
+    }
+    Ok(Some(result))
 }
 
 fn move_path(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     reject_unknown_flags("mv", args, &[])?;
     let values = operands(args, &[]);
-    if values.len() != 2 {
-        return Ok(CommandResult::failure("mv: expected source and destination\n"));
+    if values.is_empty() {return Ok(CommandResult::failure("mv: missing file operand\nTry 'mv --help' for more information.\n"));}
+    if values.len()==1 {return Ok(CommandResult::failure(format!("mv: missing destination file operand after '{}'\nTry 'mv --help' for more information.\n",values[0])));}
+    let destination=*values.last().unwrap();
+    if destination.is_empty() {
+        return Ok(CommandResult::failure(if values.len()>2 {"mv: target '' is not a directory\n".into()}
+            else {format!("mv: cannot move '{}' to '': No such file or directory\n",values[0])}));
     }
-    let from = resolve_path(context.cwd, values[0]);
-    let to = resolve_path(context.cwd, values[1]);
-    context.io.rename(&from, &to)?;
-    Ok(CommandResult::success(Vec::new()))
+    let targets=match move_targets(&values,context.cwd,context.io) {
+        Ok(Some(targets))=>targets,
+        Ok(None)=>return Ok(CommandResult::failure(format!("mv: target '{destination}' is not a directory\n"))),
+        Err(error) if mutation_failure(&error)=>{
+            let failure=OperandFailure::from_open_error(error)?;
+            return Ok(CommandResult::failure(format!("mv: failed to access '{destination}': {}\n",failure.reason())));
+        },
+        Err(error)=>return Err(error),
+    };
+    let mut completed=Vec::new();
+    let mut result=CommandResult::success(Vec::new());
+    for ((from,to),name) in targets.into_iter().zip(&values[..values.len()-1]) {
+        if name.is_empty() {
+            append_operand_error(&mut result,"mv: cannot stat '': No such file or directory\n".into());
+            continue;
+        }
+        let outcome=if *name==destination && from==to {
+            match context.io.check_same_rename_operand(&from) {
+                Ok(())=>{
+                    append_operand_error(&mut result,format!("mv: '{name}' and '{name}' are the same file\n"));
+                    continue;
+                }
+                Err(error)=>Err(error),
+            }
+        } else {context.io.rename(&from,&to)};
+        if let Err(error)=outcome {
+            if !mutation_failure(&error) {
+                return Err(error.with_partial_mutations(completed).with_partial_output(Vec::new(),result.stderr));
+            }
+            let display=mutation_destination_display(context.cwd,destination,&from,&to);
+            let role=error.mutation_operand.clone();
+            let failure=OperandFailure::from_open_error(error)?;
+            let message=match role {
+                Some(MutationOperand::Source)=>format!("mv: cannot stat '{name}': {}\n",failure.reason()),
+                Some(MutationOperand::DirectoryDestination)=>format!("mv: cannot overwrite non-directory '{display}' with directory '{name}'\n"),
+                Some(MutationOperand::SelfTree)=>format!("mv: cannot move '{name}' to a subdirectory of itself, '{display}'\n"),
+                _=>format!("mv: cannot move '{name}' to '{display}': {}\n",failure.reason()),
+            };
+            append_operand_error(&mut result,message);
+            continue;
+        }
+        completed.push(to);
+    }
+    Ok(result)
 }
 
 fn touch(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
@@ -1712,15 +2020,23 @@ fn touch(args: &[String], context: &mut BuiltinContext<'_>) -> Result<CommandRes
     // CREATED A FILE NAMED 202608040000 and stamped nothing -- exactly the
     // false-native behaviour this programme refuses to ship.
     let (raw_stamp, paths) = parse_touch_args(args)?;
-    let stamp = raw_stamp.map(parse_touch_stamp).transpose()?;
+    if paths.is_empty() {
+        return Ok(CommandResult::failure("touch: missing file operand\nTry 'touch --help' for more information.\n"));
+    }
+    let stamp = match raw_stamp.map(parse_touch_stamp).transpose() {
+        Ok(stamp) => stamp.unwrap_or_else(std::time::SystemTime::now),
+        Err(error) => return Ok(CommandResult::failure(&format!("{}\n", error.message))),
+    };
+    let mut result = CommandResult::success(Vec::new());
     for value in paths {
         let path = resolve_path(context.cwd, value);
-        context.io.write(&path, b"", true)?;
-        if let Some(stamp) = stamp {
-            context.io.set_file_times(&path, stamp)?;
+        if let Err(error) = context.io.set_file_times(&path, stamp) {
+            if !mutation_failure(&error) { return Err(error); }
+            let failure = OperandFailure::from_open_error(error)?;
+            append_operand_error(&mut result, format!("touch: cannot touch '{value}': {}\n", failure.reason()));
         }
     }
-    Ok(CommandResult::success(Vec::new()))
+    Ok(result)
 }
 
 /// `touch -t`: `[[CC]YY]MMDDhhmm[.ss]`, interpreted in LOCAL time like the
@@ -1775,67 +2091,74 @@ fn parse_touch_stamp(raw: &str) -> Result<std::time::SystemTime, FlintError> {
     }
 }
 
-fn option_number(args: &[String], default: usize) -> usize {
-    args.windows(2)
-        .find_map(|pair| (pair[0] == "-n").then(|| pair[1].parse().ok()).flatten())
-        .or_else(|| args.iter().find_map(|arg| arg.strip_prefix('-')?.parse().ok()))
-        .unwrap_or(default)
+/// Head/tail count modes share one parser with the effect declaration and
+/// nonexecuting validator. A signed argument to -n/-c is not the legacy
+/// -NUM spelling: head -n -1 excludes the last line; tail -n +1 starts at 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SliceCount { Take(usize), ExceptLast(usize), From(usize) }
+
+pub(super) struct HeadTailPlan<'a> {
+    pub(super) bytes: bool,
+    pub(super) count: SliceCount,
+    pub(super) file: Option<&'a str>,
+}
+
+pub(super) fn parse_head_tail<'a>(name:&str,args:&'a [String])->Result<HeadTailPlan<'a>,FlintError>{
+    let mut bytes=false;
+    let mut count=SliceCount::Take(10);
+    let mut file=None;
+    let mut options=true;
+    let mut i=0;
+    while i<args.len(){
+        let arg=args[i].as_str();i+=1;
+        if options&&arg=="--"{options=false;continue;}
+        if options&&arg.starts_with('-')&&arg!="-"{
+            let (unit,raw,legacy)=if matches!(arg,"-n"|"-c"|"--lines"|"--bytes"){
+                let raw=args.get(i).ok_or_else(||FlintError::unsupported("head/tail missing count",0))?;
+                i+=1;(arg=="-c"||arg=="--bytes",raw.as_str(),false)
+            }else if let Some(raw)=arg.strip_prefix("--lines="){(false,raw,false)}
+            else if let Some(raw)=arg.strip_prefix("--bytes="){(true,raw,false)}
+            else if let Some(raw)=arg.strip_prefix("-n"){(false,raw,false)}
+            else if let Some(raw)=arg.strip_prefix("-c"){(true,raw,false)}
+            else if arg[1..].bytes().all(|c|c.is_ascii_digit()){(false,&arg[1..],true)}
+            else{return Err(FlintError::unsupported(format!("{name} flag {arg}"),0));};
+            let digits=raw.strip_prefix(['+','-']).unwrap_or(raw);
+            if digits.is_empty()||!digits.bytes().all(|c|c.is_ascii_digit()){
+                return Err(FlintError::unsupported(format!("{name} count {raw}"),0));
+            }
+            let n=digits.parse::<usize>().map_err(|_|FlintError::unsupported(format!("{name} count out of range"),0))?;
+            bytes=unit;
+            count=if !legacy&&raw.starts_with('-')&&name=="head"{SliceCount::ExceptLast(n)}
+            else if !legacy&&raw.starts_with('+')&&name=="tail"{SliceCount::From(n.saturating_sub(1))}
+            else{SliceCount::Take(n)};
+        }else{
+            if file.replace(arg).is_some(){return Err(FlintError::unsupported("head/tail with multiple files",0));}
+        }
+    }
+    Ok(HeadTailPlan{bytes,count,file})
 }
 
 fn head_tail(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>, head: bool) -> Result<CommandResult, FlintError> {
-    reject_unknown_flags_allowing_counts(
-        if head { "head" } else { "tail" },
-        args,
-        &["-n", "--lines", "-c", "--bytes"],
-    )?;
-    let files = operands(args, &["-n", "--lines", "-c", "--bytes"]);
-    if files.len() > 1 {
-        return Err(FlintError::unsupported("head/tail with multiple files", 0));
-    }
-    let input = match read_one_input(files.first().copied(), stdin, context)? {
-        InputRead::Bytes(bytes) => bytes,
-        InputRead::Failed { name, failure } => {
-            return Ok(operand_failure(if head { "head" } else { "tail" }, &name, &failure))
-        }
+    let name=if head{"head"}else{"tail"};
+    let plan=parse_head_tail(name,args)?;
+    let input=match read_one_input(plan.file,stdin,context)?{
+        InputRead::Bytes(bytes)=>bytes,
+        InputRead::Failed{name:operand,failure}=>return Ok(operand_failure(name,&operand,&failure)),
     };
-    let byte_count = args
-        .windows(2)
-        .find_map(|pair| {
-            (pair[0] == "-c" || pair[0] == "--bytes")
-                .then(|| pair[1].parse::<usize>().ok())
-                .flatten()
-        })
-        .or_else(|| {
-            args.iter()
-                .find_map(|arg| arg.strip_prefix("-c")?.parse().ok())
-        });
-    if let Some(count) = byte_count {
-        let selected = if head {
-            input.iter().take(count).copied().collect::<Vec<u8>>()
-        } else {
-            input[input.len().saturating_sub(count)..].to_vec()
-        };
-        return Ok(CommandResult::success(selected));
-    }
-    let text = String::from_utf8_lossy(&input);
-    let lines = text.lines().collect::<Vec<_>>();
-    let n = option_number(args, 10);
-    let selected = if head {
-        lines.into_iter().take(n).collect::<Vec<_>>()
-    } else {
-        lines
-            .into_iter()
-            .rev()
-            .take(n)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
+    let slice=|len:usize|match plan.count{
+        SliceCount::Take(n) if head=>0..n.min(len),
+        SliceCount::Take(n)=>len.saturating_sub(n)..len,
+        SliceCount::ExceptLast(n)=>0..len.saturating_sub(n),
+        SliceCount::From(n)=>n.min(len)..len,
     };
-    let suffix = if selected.is_empty() { "" } else { "\n" };
-    Ok(CommandResult::success(
-        format!("{}{suffix}", selected.join("\n")).into_bytes(),
-    ))
+    if plan.bytes{return Ok(CommandResult::success(input[slice(input.len())].to_vec()));}
+    // Keep original byte boundaries, CRLF and an unterminated final line.
+    // GNU head/tail copy selected records without rewriting their contents.
+    let mut offsets=vec![0usize];
+    for (i,b) in input.iter().enumerate(){if *b==b'\n'{offsets.push(i+1);}}
+    if offsets.last().copied()!=Some(input.len()){offsets.push(input.len());}
+    let range=slice(offsets.len()-1);
+    Ok(CommandResult::success(input[offsets[range.start]..offsets[range.end]].to_vec()))
 }
 
 /// The interpretation `wc` will execute.
@@ -1938,19 +2261,22 @@ struct WcOperand {
 /// and an operand whose size cannot be known -- a directory -- falls back to
 /// GNU's 7, exactly as stdin does on the single-operand path. A MISSING operand
 /// is simply left out of the sum; it does not trigger the fallback.
-fn wc_many(plan: &ValidatedWc, context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
+fn wc_many(plan: &ValidatedWc, stdin: &[u8], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     let mut operands = Vec::with_capacity(plan.files.len());
+    let mut remaining_stdin=stdin;
     for file in &plan.files {
         // The shared single-operand reader, used per operand. `read_inputs`
         // concatenates, which is `cat`'s contract and would erase exactly the
         // per-file boundary this output is made of.
-        match read_one_input(Some(file.as_str()), &[], context)? {
+        let is_stdin=matches!(file.as_str(), "-" | "/dev/stdin");
+        let source=if is_stdin {std::mem::take(&mut remaining_stdin)} else {&[]};
+        match read_one_input(Some(file.as_str()), source, context)? {
             InputRead::Bytes(bytes) => {
                 let size = bytes.len();
                 operands.push(WcOperand {
                     name: file.clone(),
                     counts: Some(wc_counts(plan, &bytes)),
-                    size: Some(size),
+                    size: if is_stdin && !context.io.stdin_is_redirected() {None} else {Some(size)},
                     diagnostic: None,
                 });
             }
@@ -2057,7 +2383,7 @@ fn wc(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Result
     // a failure. It gets its own path so the single-operand behaviour, which is
     // certified by `wc-count-flags`, is not touched at all.
     if plan.files.len() > 1 {
-        return wc_many(&plan, context);
+        return wc_many(&plan, stdin, context);
     }
     let files: Vec<&str> = plan.files.iter().map(String::as_str).collect();
     // `wc` is the one tool here that still produces STDOUT after the operand
@@ -2126,10 +2452,9 @@ fn wc(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Result
     // an extra column for wrong padding on the same witness.
     //
     // `input` is the whole operand, so its length is that size. Stdin has no
-    // size Flint can see -- a pipe genuinely has none, and a redirect from a
-    // regular file has one Flint is not told (FLINT-WC-003) -- so it keeps
-    // GNU's unknown-size fallback of 7, which is right for the pipe.
-    let stdin_sourced = files.first().is_none_or(|name| *name == "-");
+    // size for a pipe, so use GNU's unknown-size fallback of 7. A regular-file
+    // redirect now carries stdin provenance (the FLINT-WC-003 repair).
+    let stdin_sourced = files.first().is_none_or(|name| matches!(*name,"-"|"/dev/stdin")) && !context.io.stdin_is_redirected();
     let width = if counts.len() < 2 {
         0
     } else if stdin_sourced || diagnostic.is_some() {
@@ -2186,6 +2511,42 @@ pub fn validate_sort_argv(args: &[String]) -> Result<ValidatedSort, FlintError> 
     })
 }
 
+pub(super) fn byte_records(input: &[u8]) -> impl Iterator<Item = &[u8]> {
+    input.split_inclusive(|byte| *byte == b'\n')
+        .map(|record| record.strip_suffix(b"\n").unwrap_or(record))
+}
+
+// GNU numeric sort compares the leading decimal number, not an i64
+// parsed from the entire record. Keep borrowed digit slices so the order
+// is exact even for values beyond machine integer or floating precision.
+#[derive(Clone, Copy)]
+struct DecimalKey<'a> { negative: bool, integer: &'a [u8], fraction: &'a [u8] }
+impl<'a> DecimalKey<'a> {
+    fn new(mut raw: &'a [u8]) -> Self {
+        while raw.first().is_some_and(|b| matches!(b, b' ' | b'\t')) { raw=&raw[1..]; }
+        let negative=raw.first()==Some(&b'-');
+        if negative {raw=&raw[1..];}
+        let digits=raw.iter().take_while(|b| b.is_ascii_digit()).count();
+        let mut integer=&raw[..digits];
+        while integer.first()==Some(&b'0') { integer=&integer[1..]; }
+        let mut fraction=if raw.get(digits)==Some(&b'.') {
+            let rest=&raw[digits+1..];
+            &rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]
+        } else { &raw[..0] };
+        while fraction.last()==Some(&b'0') { fraction=&fraction[..fraction.len()-1]; }
+        Self { negative: negative && (!integer.is_empty() || !fraction.is_empty()), integer, fraction }
+    }
+    fn cmp(self, other: Self) -> std::cmp::Ordering {
+        if self.negative != other.negative {
+            return other.negative.cmp(&self.negative);
+        }
+        let magnitude=self.integer.len().cmp(&other.integer.len())
+            .then_with(||self.integer.cmp(other.integer))
+            .then_with(||self.fraction.cmp(other.fraction));
+        if self.negative {magnitude.reverse()} else {magnitude}
+    }
+}
+
 fn sort_lines(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     let validated = validate_sort_argv(args)?;
     let files: Vec<&str> = validated.files.iter().map(String::as_str).collect();
@@ -2195,28 +2556,17 @@ fn sort_lines(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -
             return Ok(operand_failure("sort", &name, &failure))
         }
     };
-    let text = String::from_utf8_lossy(&input);
-    let mut lines = text.lines().collect::<Vec<_>>();
-    // Reads the validated interpretation rather than re-scanning argv, so a
-    // clustered `-rn` cannot be honoured here and missed elsewhere.
-    if validated.numeric {
-        lines.sort_by_key(|line| line.trim().parse::<i64>().unwrap_or(i64::MIN));
-    } else {
-        lines.sort();
-    }
-    // Declared and honoured. It was previously accepted and discarded, so
-    // `sort -u` returned duplicates with exit 0.
+    let mut lines=byte_records(&input).map(|line|(line,DecimalKey::new(line))).collect::<Vec<_>>();
+    lines.sort_by(|(a,ak),(b,bk)| {
+        let mut order=if validated.numeric {ak.cmp(*bk)} else {a.cmp(b)};
+        if validated.numeric && !validated.unique {order=order.then_with(||a.cmp(b));}
+        if validated.reverse {order.reverse()} else {order}
+    });
     if validated.unique {
-        lines.dedup();
+        lines.dedup_by(|(a,ak),(b,bk)| if validated.numeric {ak.cmp(*bk).is_eq()} else {a==b});
     }
-    if validated.reverse {
-        lines.reverse();
-    }
-    let output = if lines.is_empty() {
-        Vec::new()
-    } else {
-        format!("{}\n", lines.join("\n")).into_bytes()
-    };
+    let mut output=Vec::new();
+    for (line,_) in lines {output.extend_from_slice(line);output.push(b'\n');}
     Ok(CommandResult::success(output))
 }
 
@@ -2232,42 +2582,20 @@ fn uniq(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resu
             return Ok(operand_failure("uniq", &name, &failure))
         }
     };
-    let text = String::from_utf8_lossy(&input);
-
-    // FLINT-UNIQ-001. `-c` was in the accepted-flags list and honoured nowhere:
-    // `reject_unknown_flags` let it through and the run collapsed duplicates
-    // without counting them, at exit 0. Found by differential, not by reading —
-    // the flag looked handled because it appeared in the guard's known set.
-    //
-    // A flag listed as known and never read is the same defect as one that was
-    // never listed. The list says what is *accepted*; only the body says what
-    // is *honoured*.
-    //
-    // GNU prints the count right-aligned in a width-7 field, then a space, then
-    // the line.
     let counting = args.iter().any(|arg| arg == "-c" || arg == "--count");
-    let mut runs: Vec<(&str, usize)> = Vec::new();
-    for line in text.lines() {
+    let mut runs: Vec<(&[u8], usize)> = Vec::new();
+    for line in byte_records(&input) {
         match runs.last_mut() {
             Some((prior, count)) if *prior == line => *count += 1,
             _ => runs.push((line, 1)),
         }
     }
-    let rendered: Vec<String> = runs
-        .iter()
-        .map(|(line, count)| {
-            if counting {
-                format!("{count:>7} {line}")
-            } else {
-                (*line).to_string()
-            }
-        })
-        .collect();
-    let output = if rendered.is_empty() {
-        Vec::new()
-    } else {
-        format!("{}\n", rendered.join("\n")).into_bytes()
-    };
+    let mut output=Vec::new();
+    for (line,count) in runs {
+        if counting {output.extend_from_slice(format!("{count:>7} ").as_bytes());}
+        output.extend_from_slice(line);
+        output.push(b'\n');
+    }
     Ok(CommandResult::success(output))
 }
 
@@ -2603,14 +2931,6 @@ fn grep_only_matching(args: &[String]) -> (bool, Vec<String>) {
 /// non-overlapping matches left to right and steps over a zero-length match
 /// rather than looping on it, so the existing compiled pattern is reused as-is
 /// -- no second engine, no re-parse.
-fn match_spans<'a>(pattern: &regex::Regex, line: &'a str) -> Vec<&'a str> {
-    pattern
-        .find_iter(line)
-        .map(|m| m.as_str())
-        .filter(|m| !m.is_empty())
-        .collect()
-}
-
 /// `-a` in every spelling, including inside a cluster (`-an`, `-rao`).
 ///
 /// Returns the flag and the argv with it removed, so the guard never sees it
@@ -2659,6 +2979,15 @@ pub fn validate_grep_argv(args: &[String]) -> Result<ValidatedGrep, FlintError> 
     Ok(ValidatedGrep { include_patterns, exclude_patterns, only_matching, binary_as_text, ..spec })
 }
 
+pub(super) fn grep_dispatch_args(args: &[String]) -> Vec<String> {
+    grep_binary_as_text(
+        &grep_only_matching(&grep_without_filters(&grep_without_context(args))).1,
+    ).1
+}
+pub(super) fn grep_is_recursive(args: &[String]) -> bool {
+    let short = grep_short_flags(args);
+    short.contains('r') || short.contains('R') || args.iter().any(|arg| arg == "--recursive")
+}
 fn grep(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     // FLINT-FLAG-001: -A/-B/-C used to be collected into `short` and never
     // read, so context lines were silently absent at exit 0. -E/-F/-w/-o were
@@ -2676,10 +3005,8 @@ fn grep(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resu
     // The context options are removed before anything else reads the argv: a
     // bare `-A` is followed by its COUNT, and a count left in argv would be
     // taken for the pattern.
-    let args = &grep_binary_as_text(
-        &grep_only_matching(&grep_without_filters(&grep_without_context(args))).1,
-    )
-    .1[..];
+    let dispatch_args = grep_dispatch_args(args);
+    let args = &dispatch_args[..];
     // `-rn` is one argument carrying two flags. Models write it constantly, so
     // clusters are expanded rather than matched whole.
     let short = grep_short_flags(args);
@@ -2690,9 +3017,7 @@ fn grep(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resu
     let counted = flag('c', "--count");
     let names_only = flag('l', "--files-with-matches");
     let no_prefix = flag('h', "--no-filename");
-    let recursive = short.contains('r')
-        || short.contains('R')
-        || args.iter().any(|arg| arg == "--recursive");
+    let recursive = grep_is_recursive(args);
     // GNU semantics: nothing is skipped unless the caller says so. A built-in
     // ignore list would be convenient for repository search and would silently
     // disagree with the reference implementation, which is the one thing the
@@ -2729,8 +3054,7 @@ fn grep(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resu
     let source = if fixed {
         pattern_text.to_string()
     } else if extended {
-        reject_backreferences("grep -E", pattern_text)?;
-        pattern_text.to_string()
+        gnu_regex_to_rust("grep -E", pattern_text, true)?
     } else {
         bre_to_regex_for("grep", pattern_text)?
     };
@@ -2741,458 +3065,250 @@ fn grep(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resu
         )
     })?;
 
-    // No file operands: stdin, exactly as before.
-    if values.len() == 1 {
-        // `-l` answers with a NAME, and stdin has one: `(standard input)`.
-        // Every branch below built its own output and none of them applied
-        // this, so `printf 'x' | grep -l x` printed the matching LINE. Zero
-        // observed demand, but the binary branch below has to name stdin
-        // anyway, and one path naming it while the others do not is worse
-        // than either answer.
-        let as_names = |found: Vec<String>, selected: usize| {
-            if !names_only {
-                return found;
-            }
-            if selected == 0 { Vec::new() } else { vec![STDIN_DISPLAY.to_string()] }
-        };
-        // The reference applies the binary rule to stdin too, under the name
-        // `(standard input)`. Tested on the raw bytes, because the lossy
-        // decode below cannot tell a NUL apart from anything else afterwards.
-        if !binary_as_text && stdin.contains(&0) {
-            let text = String::from_utf8_lossy(stdin);
-            let selected = text
-                .lines()
-                .filter(|line| pattern.is_match(line) != invert)
-                .count();
-            let found = if selected == 0 {
-                Vec::new()
-            } else {
-                vec![format!("Binary file {STDIN_DISPLAY} matches")]
-            };
-            let found = as_names(found, selected);
-            return Ok(grep_result_counting(found, selected, counted, names_only, None, Vec::new()));
-        }
-        let text = String::from_utf8_lossy(stdin).into_owned();
-        if context_requested {
-            let window = context_window(&text, &pattern, invert, before_context, after_context);
-            let mut groups = ContextGroups::default();
-            let rendered = render_context(&window, None, numbered, &mut groups);
-            // `-c` counts MATCHES, not emitted lines: `grep -c -A2` on two
-            // matches is 2, not 6. Measured, because a context implementation
-            // that also inflated the count would look right on every fixture
-            // that does not combine the two.
-            let matches = window.iter().filter(|l| l.is_match).count();
-            let rendered = as_names(rendered, matches);
-            return Ok(grep_result_counting(rendered, matches, counted, names_only, None, Vec::new()));
-        }
-        if only_matching {
-            // Context is IGNORED under `-o`: a context line has no span to
-            // print, so the reference emits exactly what plain `-o` emits.
-            // Measured, not assumed.
-            let mut out = Vec::new();
-            let mut selected = 0usize;
-            for (index, line) in text.lines().enumerate() {
-                if pattern.is_match(line) == invert {
-                    continue;
-                }
-                selected += 1;
-                for span in match_spans(&pattern, line) {
-                    out.push(if numbered { format!("{}:{span}", index + 1) } else { span.to_string() });
-                }
-            }
-            let out = as_names(out, selected);
-            return Ok(grep_result_counting(out, selected, counted, names_only, None, Vec::new()));
-        }
-        let found = grep_lines(&text, &pattern, invert, numbered, None);
-        let selected = found.len();
-        let found = as_names(found, selected);
-        return Ok(grep_result_counting(found, selected, counted, names_only, None, Vec::new()));
+    // One input plan and one scanner, regardless of descriptor provenance.
+    enum Input {
+        File(SearchTarget),
+        Stdin,
+        DirectoryError(String),
+        Diagnostic(String),
     }
-
-    // Expand operands into a concrete, deterministically ordered file list. A
-    // directory without -r is an error in GNU grep, not a silent empty result.
+    let implicit_directory = recursive && values.len() == 1;
+    let explicit = &values[1..];
+    let follow_links = short.contains('R');
+    let counted = counted && !names_only;
+    let mut show_names = !no_prefix && explicit.len() > 1;
     let mut targets = Vec::new();
     let mut stderr = Vec::new();
-    for value in &values[1..] {
+    if implicit_directory {
+        show_names = !no_prefix;
+        let mut files = Vec::new();
+        search::collect_targets(context.io, context.cwd, "", &excluded, follow_links, &mut files, &mut stderr)?;
+        targets.extend(files.into_iter().map(Input::File));
+    } else if explicit.is_empty() {
+        targets.push(Input::Stdin);
+    }
+    for value in explicit {
+        if *value == "-" {
+            targets.push(Input::Stdin);
+            continue;
+        }
         let path = resolve_path(context.cwd, value);
         let metadata = match context.io.metadata(&path) {
             Ok(metadata) => metadata,
-            // An authorization denial is NOT an ordinary failure and must
-            // never be laundered into "No such file or directory" — the
-            // target may be right there. Same invariant the `cd` builtin and
-            // `read_one_input` pin: IoDenied stays fatal, everything else is
-            // an operand error a script may branch around.
-            Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
-            // Only a genuinely absent operand is "No such file or directory".
-            // Every other non-denial failure keeps its own reason through the
-            // shared operand diagnostic helper, so an invalid path, an
-            // unsupported object, or an OS refusal is never misreported as a
-            // missing file.
             Err(error) => {
-                let failure = match error.io_failure {
-                    Some(IoFailure::NotFound) => OperandFailure::Missing,
-                    Some(IoFailure::PermissionDenied) => OperandFailure::PermissionDenied,
-                    Some(IoFailure::NotADirectory) => OperandFailure::NotADirectory,
-                    Some(IoFailure::Other) | None => OperandFailure::Unreadable(os_reason(&error)),
-                };
-                let reported = operand_failure("grep", value, &failure);
-                stderr.push(
-                    String::from_utf8_lossy(&reported.stderr).trim_end().to_string(),
-                );
+                targets.push(Input::Diagnostic(grep_operand_diagnostic(value, error)?));
                 continue;
             }
         };
         if !metadata.is_dir() {
-            targets.push(SearchTarget { path, display: (*value).to_string() });
+            if grep_path_allowed(value, &include_patterns, &exclude_patterns) {
+                targets.push(Input::File(SearchTarget { path, display: (*value).to_string() }));
+            }
             continue;
         }
         if !recursive {
-            stderr.push(format!("grep: {value}: Is a directory"));
+            targets.push(Input::DirectoryError((*value).to_string()));
             continue;
         }
+        show_names = !no_prefix;
         let display = value.trim_end_matches(['/', '\\']).to_string();
-        search::collect_targets(context.io, &path, &display, &excluded, &mut targets)?;
+        let base = display.rsplit(['/', '\\']).next().unwrap_or(&display);
+        if excluded.iter().any(|p| super::io::glob_segment_matches_with(p, base, true)) { continue; }
+        let mut files = Vec::new();
+        let mut diagnostics = Vec::new();
+        match search::collect_targets(context.io, &path, &display, &excluded, follow_links, &mut files, &mut diagnostics) {
+            Ok(()) => {},
+            Err(error) => diagnostics.push(grep_operand_diagnostic(&display, error)?),
+        }
+        targets.extend(diagnostics.into_iter().map(Input::Diagnostic));
+        targets.extend(files.into_iter()
+            .filter(|target| grep_path_allowed(&target.display, &include_patterns, &exclude_patterns))
+            .map(Input::File));
     }
 
-    // The filters apply to EXPLICITLY NAMED operands too, not only to
-    // recursively discovered ones -- `grep -l hit --include='*.ts' a.rs`
-    // answers nothing, silently, at exit 1. Measured, because filtering only
-    // the recursive side is the intuitive guess and is wrong.
-    //
-    // EFFECT ORDER, deliberately: enumeration happens first and through the
-    // broker, and the filter then decides which ALREADY-AUTHORIZED candidates
-    // to open. A pattern never reaches a path Flint was not authorized to
-    // enumerate, and no authority is widened because a pattern might have
-    // matched something under it. The only thing filtering saves is opening a
-    // file that was already enumerable.
-    if !include_patterns.is_empty() || !exclude_patterns.is_empty() {
-        targets.retain(|target| {
-            grep_path_allowed(&target.display, &include_patterns, &exclude_patterns)
-        });
-    }
-
-    // GNU prefixes every line with the filename once more than one file is in
-    // play, and always under -r. `-h` suppresses it.
-    let show_names = !no_prefix && (targets.len() > 1 || recursive);
-    let mut found = Vec::new();
-    let mut per_file_counts = Vec::new();
-    let mut matched_files = Vec::new();
-    // `grep -c -A2` on two matches is 2, not six emitted lines. Counted from
-    // the matcher rather than from the rendered output.
-    let mut total_matches = 0usize;
-    // Carried ACROSS files: the reference puts `--` between the last group of
-    // one file and the first of the next.
+    let mut stdout = Vec::new();
     let mut groups = ContextGroups::default();
-
-    for target in &targets {
-        // -a treats *every* byte of a binary archive as regex input. A raw
-        // gigabyte .asar can contain one enormous logical line; reject it
-        // before a full scan, with a visible error and grep's exit status 2.
-        const MAX_GREPPED_RAW_TEXT_FILE_BYTES: u64 = 128 * 1024 * 1024;
-        if binary_as_text {
-            let metadata = context.io.metadata(&target.path)?;
-            if metadata.len() > MAX_GREPPED_RAW_TEXT_FILE_BYTES {
-                return Err(FlintError::runtime(
-                    FlintErrorCode::ExecutionFailed,
-                    format!(
-                        "grep: {}: -a raw-text input exceeds 128 MiB ({} bytes); extract the archive or search individual files",
-                        target.display,
-                        metadata.len()
-                    ),
-                ));
-            }
-        }
-        let outcome = search::match_file(
-            context.io,
-            target,
-            &pattern,
-            invert,
-            None,
-            0,
-            0,
-            0,
-            search::ContextSpec {
-                before: before_context,
-                after: after_context,
-                requested: context_requested,
-            },
-            if binary_as_text {
-                search::BinaryPolicy::AsText
-            } else {
-                search::BinaryPolicy::Report { exact_count: counted }
-            },
-        );
-        match outcome {
-            // FLINT-GREP-004. This arm used to announce `Binary file X matches`
-            // for EVERY binary file, and to report a count of 1 for it, without
-            // ever running the pattern -- the probe returned before the scan.
-            // So a binary that did not match still claimed it did, `-c` said 1
-            // where the reference says 0, `-l` named a file that never matched,
-            // and the exit status was 0 where the reference says 1. The count
-            // is now the real one.
-            FileOutcome::Binary { count } => {
-                total_matches += count;
-                per_file_counts.push((target.display.clone(), count));
-                if count > 0 {
-                    matched_files.push(target.display.clone());
-                    if !counted && !names_only {
-                        found.push(format!("Binary file {} matches", target.display));
-                    }
-                }
-            }
-            FileOutcome::Unreadable(reason) => {
-                stderr.push(format!("grep: {}: {reason}", target.display));
-            }
-            FileOutcome::Interrupted(error) => return Err(error),
-            FileOutcome::Text { hits, count, match_lines: _, context: window } => {
-                if count > 0 {
-                    matched_files.push(target.display.clone());
-                }
-                per_file_counts.push((target.display.clone(), count));
-                total_matches += count;
-                // Prefix formatting is grep's, not the matcher's: the shared
-                // core reports where a match is, each caller decides how to
-                // say it.
-                if only_matching {
-                    // Context is IGNORED under `-o`: a context line has no span
-                    // to print, so the reference emits exactly what plain `-o`
-                    // emits. Found by probing -- the context arm ran first and
-                    // printed whole lines.
-                    for hit in &hits {
-                        for span in match_spans(&pattern, &hit.text) {
-                            found.push(match (show_names, numbered) {
-                                (true, true) => format!("{}:{}:{span}", hit.display, hit.line),
-                                (true, false) => format!("{}:{span}", hit.display),
-                                (false, true) => format!("{}:{span}", hit.line),
-                                (false, false) => span.to_string(),
-                            });
-                        }
-                    }
-                } else if context_requested {
-                    found.extend(render_context(
-                        &window,
-                        Some(&target.display).filter(|_| show_names),
-                        numbered,
-                        &mut groups,
-                    ));
-                } else {
-                    found.extend(hits.into_iter().map(|hit| {
-                        match (show_names, numbered) {
-                            (true, true) => format!("{}:{}:{}", hit.display, hit.line, hit.text),
-                            (true, false) => format!("{}:{}", hit.display, hit.text),
-                            (false, true) => format!("{}:{}", hit.line, hit.text),
-                            (false, false) => hit.text,
-                        }
-                    }));
-                }
-            }
-        }
-    }
-
-    let counts = if counted && show_names {
-        Some(per_file_counts)
-    } else {
-        None
+    let mut any_match = false;
+    let mut stdin_remaining = stdin;
+    let spec = search::ContextSpec {
+        before: before_context, after: after_context,
+        requested: context_requested && !counted && !names_only,
     };
-    let rendered = if names_only { matched_files } else { found };
-    // `matches` means SELECTED LINES, and `total_matches` is the only value
-    // that always is one: `-c` counts lines even under `-o` (five matches on
-    // three lines answers 3), a zero-length match selects its line while
-    // emitting no span, and a BINARY file selects lines while emitting one
-    // message for the whole file -- `grep -c` on it must still answer the real
-    // count. Counting rendered output instead was right only by coincidence,
-    // and `-l` is the one case that genuinely counts FILES rather than lines.
-    let matches = if names_only { rendered.len() } else { total_matches };
-    Ok(grep_result_counting(rendered, matches, counted, names_only, counts, stderr))
-}
-
-/// The reference's context contract, in one place.
-///
-/// Two things it decides that a naive implementation gets wrong:
-///
-///  * `--` appears only between DISJOINT groups. Two windows that touch or
-///    overlap are one group and get no separator:
-///
-///      matches 3 and 6, -A1  ->  3 4 -- 6 7      (gap at line 5)
-///      matches 3 and 6, -A2  ->  3 4 5 6 7 8     (touching, merged)
-///
-///  * with a prefix, a MATCHING line uses `:` and a CONTEXT line uses `-`:
-///
-///      3:MATCH      6-line6      f:3:MATCH      f-6-line6
-///
-/// `previous_end` carries across files so the separator between the last group
-/// of one file and the first of the next is emitted too.
-fn render_context(
-    window: &[super::search::ContextLine],
-    name: Option<&String>,
-    numbered: bool,
-    state: &mut ContextGroups,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut first_of_file = true;
-    for entry in window {
-        if first_of_file && state.emitted_anything {
-            // A new file always begins a new group. Line numbers restart per
-            // file, so comparing this file's first line against the previous
-            // file's last one compares unrelated coordinates.
-            out.push("--".to_string());
-        } else if let Some(end) = state.last_line {
-            // Strictly greater than one line on means a real gap. Equal means
-            // contiguous, and the window builder already removed overlaps.
-            if entry.line > end + 1 {
-                out.push("--".to_string());
+    let mut grep_sizing = search::GrepReadSizing::new();
+    let max_hits = if counted || names_only || spec.requested { Some(0) } else { None };
+    // The implicit tree has the same path filtering rules as explicit trees.
+    for input in targets {
+        context.io.assert_within_deadline_public()?;
+        let (display, outcome) = match input {
+            Input::Diagnostic(diagnostic) => { stderr.push(diagnostic); continue; }
+            Input::DirectoryError(display) => {
+                stderr.push(format!("grep: {display}: Is a directory"));
+                if counted { grep_emit_line(&mut stdout, show_names.then_some(display.as_str()), None, b':', b"0"); }
+                continue;
             }
+            Input::Stdin => {
+                if !counted && !names_only && context.io.stdin_is_stdout_alias() {
+                    stderr.push("grep: input file '(standard input)' is also the output".to_string());
+                    continue;
+                }
+                let target = SearchTarget { path: PathBuf::new(), display: STDIN_DISPLAY.to_string() };
+                let bytes = std::mem::take(&mut stdin_remaining);
+                let policy = if binary_as_text { search::BinaryPolicy::AsText } else {
+                    search::BinaryPolicy::Report { exact_count: counted,
+                        input_size: context.io.stdin_is_redirected().then_some(bytes.len() as u64),
+                        stdin: true, sizing: &mut grep_sizing }
+                };
+                let outcome = search::match_open_file(context.io, &target, std::io::Cursor::new(bytes),
+                    &pattern, invert, max_hits, 0, 0, 0, spec, policy);
+                (target.display, outcome)
+            }
+            Input::File(target) => {
+                if !grep_path_allowed(&target.display, &include_patterns, &exclude_patterns) { continue; }
+                let file = match context.io.open_read(&target.path) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        stderr.push(grep_operand_diagnostic(&target.display, error)?);
+                        continue;
+                    }
+                };
+                if !counted && !names_only && file.is_stdout_alias() {
+                    stderr.push(format!("grep: input file '{}' is also the output", target.display));
+                    continue;
+                }
+                const MAX_GREPPED_RAW_TEXT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+                if binary_as_text && file.metadata().len() > MAX_GREPPED_RAW_TEXT_FILE_BYTES {
+                    return Err(FlintError::runtime(FlintErrorCode::ExecutionFailed, format!(
+                        "grep: {}: -a raw-text input exceeds 128 MiB ({} bytes); extract the archive or search individual files",
+                        target.display, file.metadata().len())));
+                }
+                let policy = if binary_as_text { search::BinaryPolicy::AsText } else {
+                    search::BinaryPolicy::Report { exact_count: counted,
+                        input_size: Some(file.metadata().len()), stdin: false, sizing: &mut grep_sizing }
+                };
+                let outcome = search::match_open_file(context.io, &target, file, &pattern, invert,
+                    max_hits, 0, 0, 0, spec, policy);
+                (target.display, outcome)
+            }
+        };
+        let name = show_names.then_some(display.as_str());
+        let count = match &outcome {
+            FileOutcome::Binary { count } | FileOutcome::Text { count, .. } => *count,
+            FileOutcome::Unreadable(reason) => {
+                stderr.push(format!("grep: {display}: {reason}"));
+                continue;
+            }
+            FileOutcome::Interrupted(_) => {
+                if let FileOutcome::Interrupted(error) = outcome { return Err(error); }
+                unreachable!()
+            }
+        };
+        any_match |= count > 0;
+        if names_only {
+            if count > 0 { grep_emit_line(&mut stdout, None, None, b':', display.as_bytes()); }
+            continue;
         }
-        first_of_file = false;
-        let sep = if entry.is_match { ':' } else { '-' };
-        out.push(match (name, numbered) {
-            (Some(name), true) => format!("{name}{sep}{}{sep}{}", entry.line, entry.text),
-            (Some(name), false) => format!("{name}{sep}{}", entry.text),
-            (None, true) => format!("{}{sep}{}", entry.line, entry.text),
-            (None, false) => entry.text.clone(),
-        });
-        state.last_line = Some(entry.line);
-        state.emitted_anything = true;
+        if counted {
+            grep_emit_line(&mut stdout, name, None, b':', count.to_string().as_bytes());
+            continue;
+        }
+        match outcome {
+            FileOutcome::Binary { .. } => {
+                if count > 0 { grep_emit_line(&mut stdout, None, None, b':', format!("Binary file {display} matches").as_bytes()); }
+            }
+            FileOutcome::Text { hits, context: window, binary_match, .. } => {
+                if spec.requested {
+                    let mut first_of_file = true;
+                    for entry in &window {
+                        let gap = (first_of_file && groups.emitted_anything)
+                            || groups.last_line.is_some_and(|end| !first_of_file && entry.line > end + 1);
+                        if gap { stdout.extend_from_slice(b"--\n"); }
+                        first_of_file = false;
+                        groups.last_line = Some(entry.line);
+                        groups.emitted_anything = true;
+                        let number = numbered.then_some(entry.line);
+                        let raw = entry.raw.as_deref().unwrap_or(entry.text.as_bytes());
+                        if only_matching {
+                            // Under -v, a context (unselected) record may
+                            // contain a span of the original expression.
+                            for span in grep_raw_spans(&pattern, &entry.text, raw) {
+                                grep_emit_line(&mut stdout, name, number, if entry.is_match { b':' } else { b'-' }, span);
+                            }
+                        } else {
+                            grep_emit_line(&mut stdout, name, number, if entry.is_match { b':' } else { b'-' }, raw);
+                        }
+                    }
+                } else {
+                    for hit in &hits {
+                        let raw = hit.raw.as_deref().unwrap_or(hit.text.as_bytes());
+                        let number = numbered.then_some(hit.line);
+                        if only_matching {
+                            if !invert {
+                                for span in grep_raw_spans(&pattern, &hit.text, raw) {
+                                    grep_emit_line(&mut stdout, name, number, b':', span);
+                                }
+                            }
+                        } else {
+                            grep_emit_line(&mut stdout, name, number, b':', raw);
+                        }
+                    }
+                }
+                if binary_match {
+                    grep_emit_line(&mut stdout, None, None, b':', format!("Binary file {display} matches").as_bytes());
+                    if spec.requested { groups.emitted_anything = true; }
+                }
+            }
+            _ => unreachable!(),
+        }
     }
-    out
+    let errored = !stderr.is_empty();
+    Ok(CommandResult {
+        status: if errored { 2 } else if any_match { 0 } else { 1 },
+        native_status: None,
+        stdout,
+        stderr: if errored { (stderr.join("\n") + "\n").into_bytes() } else { Vec::new() },
+        network: None,
+    })
 }
 
-/// Where the last emitted group ended, for deciding separators.
+pub(super) fn grep_operand_diagnostic(value: &str, error: FlintError) -> Result<String, FlintError> {
+    let failure = OperandFailure::from_open_error(error)?;
+    let result = operand_failure("grep", value, &failure);
+    Ok(String::from_utf8_lossy(&result.stderr).trim_end().to_string())
+}
+
+fn grep_emit_line(out: &mut Vec<u8>, name: Option<&str>, number: Option<usize>, sep: u8, raw: &[u8]) {
+    if let Some(name) = name { out.extend_from_slice(name.as_bytes()); out.push(sep); }
+    if let Some(number) = number { out.extend_from_slice(number.to_string().as_bytes()); out.push(sep); }
+    out.extend_from_slice(raw);
+    out.push(b'\n');
+}
+
+/// Regex matching retains its validated Unicode dialect; when a selected line
+/// has invalid UTF-8, map emitted spans back to original bytes instead of
+/// leaking the presentation replacement character into redirects and pipes.
+fn grep_raw_spans<'a>(pattern: &regex::Regex, text: &str, raw: &'a [u8]) -> Vec<&'a [u8]> {
+    if text.as_bytes() == raw {
+        return pattern.find_iter(text).filter(|m| !m.is_empty()).map(|m| &raw[m.start()..m.end()]).collect();
+    }
+    let mut boundaries = vec![0usize; text.len()+1];
+    let (mut t, mut r) = (0, 0);
+    for chunk in raw.utf8_chunks() {
+        for offset in 0..=chunk.valid().len() { boundaries[t+offset] = r+offset; }
+        t += chunk.valid().len(); r += chunk.valid().len();
+        if !chunk.invalid().is_empty() {
+            boundaries[t] = r;
+            r += chunk.invalid().len();
+            t += '\u{fffd}'.len_utf8();
+            boundaries[t] = r;
+        }
+    }
+    pattern.find_iter(text).filter(|m| !m.is_empty()).map(|m| &raw[boundaries[m.start()]..boundaries[m.end()]]).collect()
+}
+
 #[derive(Default)]
 struct ContextGroups {
     last_line: Option<usize>,
     emitted_anything: bool,
-}
-
-/// The same selection the file reader performs, over a string already in hand.
-///
-/// stdin arrives as bytes rather than through the broker, so it cannot use the
-/// file path -- but it must produce the identical stream, so the dedup rule
-/// lives in both and is asserted equal by the differential.
-fn context_window(
-    text: &str,
-    pattern: &regex::Regex,
-    invert: bool,
-    before: usize,
-    after: usize,
-) -> Vec<super::search::ContextLine> {
-    use super::search::ContextLine;
-    let mut out: Vec<ContextLine> = Vec::new();
-    let mut window: std::collections::VecDeque<(usize, &str)> = std::collections::VecDeque::new();
-    let mut emitted_through = 0usize;
-    let mut after_remaining = 0usize;
-    for (offset, line) in text.lines().enumerate() {
-        let index = offset + 1;
-        if pattern.is_match(line) != invert {
-            for (number, body) in window.iter() {
-                if *number > emitted_through {
-                    out.push(ContextLine { line: *number, text: (*body).to_string(), is_match: false });
-                    emitted_through = *number;
-                }
-            }
-            out.push(ContextLine { line: index, text: line.to_string(), is_match: true });
-            emitted_through = index;
-            after_remaining = after;
-        } else if after_remaining > 0 {
-            out.push(ContextLine { line: index, text: line.to_string(), is_match: false });
-            emitted_through = index;
-            after_remaining -= 1;
-        }
-        window.push_back((index, line));
-        while window.len() > before {
-            window.pop_front();
-        }
-    }
-    out
-}
-
-fn grep_lines(
-    text: &str,
-    pattern: &regex::Regex,
-    invert: bool,
-    numbered: bool,
-    name: Option<&str>,
-) -> Vec<String> {
-    let mut found = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        if pattern.is_match(line) != invert {
-            found.push(match (name, numbered) {
-                (Some(name), true) => format!("{name}:{}:{line}", index + 1),
-                (Some(name), false) => format!("{name}:{line}"),
-                (None, true) => format!("{}:{line}", index + 1),
-                (None, false) => line.to_string(),
-            });
-        }
-    }
-    found
-}
-
-fn grep_result_counting(
-    found: Vec<String>,
-    matches: usize,
-    counted: bool,
-    names_only: bool,
-    per_file_counts: Option<Vec<(String, usize)>>,
-    stderr: Vec<String>,
-) -> CommandResult {
-    // Selection, not output. `grep -oE 'x*' <<< abc` prints nothing and exits
-    // 0: the line matched, the span was empty, and the reference distinguishes
-    // "found nothing" from "printed nothing".
-    let matched = matches > 0;
-    let stdout = if counted {
-        match per_file_counts {
-            Some(counts) => counts
-                .iter()
-                .map(|(name, count)| format!("{name}:{count}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n",
-            None => format!("{matches}\n"),
-        }
-    } else if !found.is_empty() {
-        // Keyed on OUTPUT, not on selection. `grep -oE 'x*'` selects its line
-        // and emits no span; joining an empty list and appending a newline
-        // printed a blank line where the reference prints nothing.
-        let mut body = found.join("\n");
-        body.push('\n');
-        body
-    } else {
-        String::new()
-    };
-    let _ = names_only;
-    // FLINT-GREP-002. `grep`'s status is three-valued, and this was two-valued:
-    //
-    //   0  a line was selected
-    //   1  no line was selected
-    //   2  an error occurred          <- was reported as 1, i.e. "no match"
-    //
-    // Every diagnostic above — a missing operand, a directory operand — was
-    // written to stderr and then dropped on the floor when the status was
-    // computed, so `grep x d` claimed it had searched and found nothing. That
-    // is a different answer from "I could not search", and `|| fallback`
-    // cannot tell them apart.
-    //
-    // Unlike the other tools in this class grep never aborted: it already
-    // continued past the directory. Its defect was only ever the status, which
-    // is why the shared read-path repair does not touch it.
-    let errored = !stderr.is_empty();
-    CommandResult {
-        status: if errored {
-            2
-        } else if matched {
-            0
-        } else {
-            1
-        },
-        native_status: None,
-        stdout: stdout.into_bytes(),
-        stderr: if stderr.is_empty() {
-            Vec::new()
-        } else {
-            (stderr.join("\n") + "\n").into_bytes()
-        },
-        network: None,
-    }
 }
 
 /// `-i` / `-i.bak` / `--in-place[=SUF]`. Returns the backup suffix when one was
@@ -3823,6 +3939,13 @@ fn sed_emit(
     Ok(CommandResult::success(Vec::new()))
 }
 
+// Sed pattern space is LF-delimited. A CR preceding LF is data, not
+// part of the delimiter: only an explicit program may remove it.
+// This also preserves CR in untouched records and in addressed output.
+fn sed_records(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    byte_records(text)
+}
+
 fn sed(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Result<CommandResult, FlintError> {
     // FLINT-SED-001. `-i` used to be skipped by `operands` and read nowhere
     // else, so `sed -i 's/x/y/' f` computed the substitution, wrote it to
@@ -3849,10 +3972,15 @@ fn sed(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resul
     let input = match read_one_input(values.get(1).copied(), stdin, context)? {
         InputRead::Bytes(bytes) => bytes,
         InputRead::Failed { name, failure } => {
+            if in_place.is_some() && matches!(failure, OperandFailure::IsDirectory) {
+                let mut result=CommandResult::failure(format!("sed: couldn't edit {name}: not a regular file\n"));
+                result.status=4;
+                return Ok(result);
+            }
             return Ok(operand_failure("sed", &name, &failure))
         }
     };
-    let text = String::from_utf8_lossy(&input);
+    let text = input.as_slice();
 
     let rendered = match program {
         SedProgram::Missing => unreachable!("handled above"),
@@ -3872,14 +4000,11 @@ fn sed(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resul
         }
         SedProgram::AddressedClauses(ref clauses) => render_addressed(&text, clauses)?,
         SedProgram::DeleteLine(line_number) => {
-            let kept = text
-                .lines()
-                .enumerate()
-                .filter_map(|(index, line)| (index + 1 != line_number).then_some(line))
+            let lines: Vec<&[u8]> = sed_records(&text).collect();
+            let kept = lines.iter().enumerate()
+                .filter_map(|(index, line)| (index + 1 != line_number).then_some((index + 1, *line)))
                 .collect::<Vec<_>>();
-            if kept.is_empty() { Vec::new() } else { format!("{}
-", kept.join("
-")).into_bytes() }
+            render_emissions(&kept, lines.len(), !text.is_empty() && !text.ends_with(b"\n"))
         }
     };
     sed_emit(rendered, &in_place, &values, &input, context)
@@ -3895,11 +4020,11 @@ fn sed(args: &[String], stdin: &[u8], context: &mut BuiltinContext<'_>) -> Resul
 /// The first command replaced every `a`; the second then replaced the FIRST
 /// `1` -- of the text the first command had already rewritten. Running the
 /// commands against the ORIGINAL line instead would answer `1lph1`.
-fn apply_substitutions(text: &str, commands: &[Substitution]) -> Result<Vec<u8>, FlintError> {
+fn apply_substitutions(text: &[u8], commands: &[Substitution]) -> Result<Vec<u8>, FlintError> {
     let compiled = commands
         .iter()
         .map(|command| {
-            let pattern = regex::RegexBuilder::new(&bre_to_regex(&command.pattern)?)
+            let pattern = regex::bytes::RegexBuilder::new(&bre_to_regex(&command.pattern)?)
                 .case_insensitive(command.insensitive)
                 .build()
                 .map_err(|error| {
@@ -3911,23 +4036,21 @@ fn apply_substitutions(text: &str, commands: &[Substitution]) -> Result<Vec<u8>,
             Ok((pattern, bre_replacement(&command.replacement), command.global))
         })
         .collect::<Result<Vec<_>, FlintError>>()?;
-    let output = text
-        .lines()
-        .map(|line| {
-            let mut space = line.to_string();
-            for (pattern, replacement, global) in &compiled {
-                space = if *global {
-                    pattern.replace_all(&space, replacement.as_str()).into_owned()
-                } else {
-                    pattern.replace(&space, replacement.as_str()).into_owned()
-                };
-            }
-            space
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + if text.ends_with('\n') { "\n" } else { "" };
-    Ok(output.into_bytes())
+    let mut output=Vec::new();
+    for (index,line) in sed_records(text).enumerate() {
+        if index>0 {output.push(b'\n');}
+        let mut space=line.to_vec();
+        for (pattern,replacement,global) in &compiled {
+            space=if *global {
+                pattern.replace_all(&space,replacement.as_bytes()).into_owned()
+            } else {
+                pattern.replace(&space,replacement.as_bytes()).into_owned()
+            };
+        }
+        output.extend_from_slice(&space);
+    }
+    if text.ends_with(b"\n") {output.push(b'\n');}
+    Ok(output)
 }
 
 /// A clause with its regex compiled, and its RANGE STATE.
@@ -3948,7 +4071,7 @@ struct SedMatcher {
 enum SedTest {
     Line(usize),
     Last,
-    Regex(regex::Regex),
+    Regex(regex::bytes::Regex),
 }
 
 impl SedTest {
@@ -3961,7 +4084,7 @@ impl SedTest {
             // are not; reusing the extended reading here would turn every
             // literal `(` in the corpus into a group.
             SedAddress::Regex(pattern) => SedTest::Regex(
-                regex::Regex::new(&bre_to_regex(pattern)?).map_err(|error| {
+                regex::bytes::Regex::new(&bre_to_regex(pattern)?).map_err(|error| {
                     FlintError::runtime(
                         FlintErrorCode::ExecutionFailed,
                         format!("sed: invalid address: {error}"),
@@ -3971,7 +4094,7 @@ impl SedTest {
         })
     }
 
-    fn matches(&self, line: &str, number: usize, total: usize) -> bool {
+    fn matches(&self, line: &[u8], number: usize, total: usize) -> bool {
         match self {
             SedTest::Line(target) => number == *target,
             SedTest::Last => number == total,
@@ -3989,10 +4112,10 @@ impl SedTest {
 ///
 ///   sed -n '/START/,/END/p;/START/,/END/p'  ->  every line of every block
 ///                                               printed TWICE
-fn render_addressed(text: &str, clauses: &[SedClause]) -> Result<Vec<u8>, FlintError> {
-    let lines: Vec<&str> = text.lines().collect();
+fn render_addressed(text: &[u8], clauses: &[SedClause]) -> Result<Vec<u8>, FlintError> {
+    let lines: Vec<&[u8]> = sed_records(text).collect();
     let total = lines.len();
-    let final_line_unterminated = !text.is_empty() && !text.ends_with('\n');
+    let final_line_unterminated = !text.is_empty() && !text.ends_with(b"\n");
 
     let mut matchers: Vec<SedMatcher> = Vec::with_capacity(clauses.len());
     for clause in clauses {
@@ -4007,7 +4130,7 @@ fn render_addressed(text: &str, clauses: &[SedClause]) -> Result<Vec<u8>, FlintE
     // `d` prints what it does NOT select, so the two actions are one pass with
     // opposite senses rather than two implementations.
     let deleting = matchers.iter().any(|matcher| matcher.action == SedAction::Delete);
-    let mut emitted: Vec<(usize, &str)> = Vec::new();
+    let mut emitted: Vec<(usize, &[u8])> = Vec::new();
 
     for (index, line) in lines.iter().enumerate() {
         let number = index + 1;
@@ -4087,10 +4210,10 @@ fn render_addressed(text: &str, clauses: &[SedClause]) -> Result<Vec<u8>, FlintE
 ///   printf 'a\nb\nc' | sed -n '1,2p'    ->  a\nb\n   (4 bytes)
 ///
 /// Measured with `od -c`, because `$( )` strips exactly the byte in question.
-fn render_line_selection(text: &str, spans: &[LineSpan]) -> Vec<u8> {
-    let lines: Vec<&str> = text.lines().collect();
-    let final_line_unterminated = !text.is_empty() && !text.ends_with('\n');
-    let mut emitted: Vec<(usize, &str)> = Vec::new();
+fn render_line_selection(text: &[u8], spans: &[LineSpan]) -> Vec<u8> {
+    let lines: Vec<&[u8]> = sed_records(text).collect();
+    let final_line_unterminated = !text.is_empty() && !text.ends_with(b"\n");
+    let mut emitted: Vec<(usize, &[u8])> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let number = index + 1;
         for span in spans {
@@ -4110,13 +4233,13 @@ fn render_line_selection(text: &str, spans: &[LineSpan]) -> Vec<u8> {
 /// none. `printf 'a\nb\nc' | sed -n '3p;3p'` answers `c\nc`, so the same
 /// record keeps its newline on the first copy and loses it on the second.
 fn render_emissions(
-    emitted: &[(usize, &str)],
+    emitted: &[(usize, &[u8])],
     total: usize,
     final_line_unterminated: bool,
 ) -> Vec<u8> {
     let mut output = Vec::new();
     for (position, (number, line)) in emitted.iter().enumerate() {
-        output.extend_from_slice(line.as_bytes());
+        output.extend_from_slice(line);
         let last_emission = position + 1 == emitted.len();
         if !(last_emission && *number == total && final_line_unterminated) {
             output.push(b'\n');
@@ -5584,19 +5707,18 @@ fn awk_compare(
 /// wrong answer, not a missing feature.
 ///
 /// A refusal here is loud and recoverable; a wrong branch is neither.
+pub(crate) fn parse_test_invocation(name: &str, args: &[String]) -> Result<TestPlan, FlintError> {
+    let args = if name == "[" {
+        if args.last().is_none_or(|word| word != "]") {
+            return Err(FlintError::unsupported("[: missing closing ]", 0));
+        }
+        &args[..args.len()-1]
+    } else { args };
+    parse_test_args(args)
+}
+
 pub(crate) fn parse_test_args(args: &[String]) -> Result<TestPlan, FlintError> {
-    let args = args
-        .iter()
-        .filter(|arg| arg.as_str() != "]")
-        .collect::<Vec<_>>();
-    if args.first().is_some_and(|arg| {
-        arg.starts_with('-') && !matches!(arg.as_str(), "-e" | "-f" | "-d" | "-s")
-    }) {
-        return Err(FlintError::unsupported(
-            format!("test option {}", args[0]),
-            0,
-        ));
-    }
+    let args = args.iter().collect::<Vec<_>>();
     match args.as_slice() {
         [] => Ok(TestPlan::NoArgs),
         [operator, path] if matches!(operator.as_str(), "-e" | "-f" | "-d" | "-s") => {
@@ -5653,8 +5775,9 @@ fn test(plan: &TestPlan, context: &mut BuiltinContext<'_>) -> Result<CommandResu
         TestPlan::NoArgs => false,
         TestPlan::Single(value) => !value.is_empty(),
         TestPlan::File { operator, path } => {
+            if path.is_empty() { return Ok(CommandResult::failure("")); }
             let path = resolve_path(context.cwd, path);
-            match context.io.metadata(&path) {
+            match context.io.metadata_for_stat(&path) {
                 Ok(metadata) => match operator.as_str() {
                     "-e" => true,
                     "-f" => metadata.is_file(),
@@ -5662,7 +5785,7 @@ fn test(plan: &TestPlan, context: &mut BuiltinContext<'_>) -> Result<CommandResu
                     "-s" => metadata.len() > 0,
                     _ => false,
                 },
-                Err(error) if error.io_failure == Some(IoFailure::NotFound) => false,
+                Err(error) if matches!(error.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory)) => false,
                 Err(error) => return Err(error),
             }
         }
@@ -5767,58 +5890,119 @@ fn reject_backreferences(command: &str, pattern: &str) -> Result<(), FlintError>
     Ok(())
 }
 
-fn bre_to_regex_for(_command: &str, pattern: &str) -> Result<String, FlintError> {
-    let mut out = String::with_capacity(pattern.len() + 8);
-    let mut chars = pattern.chars().peekable();
-    let mut in_class = false;
-    while let Some(ch) = chars.next() {
-        if in_class {
+fn bre_to_regex_for(command: &str, pattern: &str) -> Result<String, FlintError> {
+    gnu_regex_to_rust(command, pattern, false)
+}
+
+fn gnu_regex_to_rust(command: &str, pattern: &str, extended: bool) -> Result<String, FlintError> {
+    reject_backreferences(command, pattern)?;
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len()+8);
+    let mut i=0;
+    let mut depth=0usize;
+    let mut branch_start=true;
+    // GNU BRE treats a leading repetition operator as a literal, including
+    // immediately after a leading ^, a group opener or an alternation.
+    // This is separate from whether ^ is syntactically an anchor.
+    let mut can_repeat=false;
+    let mut bre_interval=false;
+    let sed = command == "sed";
+    while i<chars.len() {
+        let ch=chars[i];i+=1;
+        if ch=='[' {
             out.push(ch);
-            if ch == ']' {
-                in_class = false;
+            if chars.get(i)==Some(&'^') {out.push('^');i+=1;}
+            if chars.get(i)==Some(&']') {out.push_str(r"\]");i+=1;}
+            while i<chars.len() {
+                let c=chars[i];i+=1;
+                if c=='[' && chars.get(i).is_some_and(|x|matches!(x,':'|'.'|'=')) {
+                    let delimiter=chars[i];out.push(c);out.push(delimiter);i+=1;
+                    while i<chars.len(){
+                        let k=chars[i];out.push(k);i+=1;
+                        if k==delimiter&&chars.get(i)==Some(&']'){out.push(']');i+=1;break;}
+                    }
+                    continue;
+                }
+                // GNU grep does not treat backslash as a class escape:
+                // [\d] denotes the two literal characters backslash and d.
+                // GNU sed preprocesses escape sequences separately.
+                if c=='\\' && !sed {out.push_str(r"\\");}
+                else {out.push(c);}
+                if c==']'{break;}
             }
+            branch_start=false;
+            can_repeat=true;
             continue;
         }
-        if ch == '[' {
-            in_class = true;
-            out.push('[');
-            if chars.peek() == Some(&'^') {
-                out.push(chars.next().unwrap());
-            }
-            // A `]` immediately after `[` or `[^` is a literal member.
-            if chars.peek() == Some(&']') {
-                out.push('\\');
-                out.push(']');
-                chars.next();
-            }
-        } else if matches!(ch, '(' | ')' | '{' | '}' | '+' | '?' | '|') {
-            // Ordinary characters in BRE.
-            out.push('\\');
-            out.push(ch);
-        } else if ch == '\\' {
-            match chars.next() {
-                // ...and their escaped forms are the operators.
-                Some(next @ ('(' | ')' | '{' | '}' | '+' | '?' | '|')) => out.push(next),
-                // Rust's engine has no backreferences by design. Refusing is
-                // the entire point of this change: an expression that cannot be
-                // honoured must not report success.
-                Some(next @ '1'..='9') => {
-                    return Err(FlintError::unsupported(
-                        format!("sed backreference (no backreference support): \\{next}"),
-                        0,
-                    ))
-                }
-                Some(next) => {
-                    out.push('\\');
+        if ch=='\\' {
+            let Some(&next)=chars.get(i) else {
+                // Keep previous behavior for a terminal backslash.
+                out.push_str(r"\\");break;
+            };
+            i+=1;
+            match next {
+                // GNU buffer and word-edge assertions.
+                '\x60'=>{out.push_str(r"\A");branch_start=false;}
+                '\''=>{out.push_str(r"\z");branch_start=false;}
+                '<'=>{out.push_str(r"\b{start}");branch_start=false;}
+                '>'=>{out.push_str(r"\b{end}");branch_start=false;}
+                '('|')'|'|' if !extended=>{
                     out.push(next);
+                    if next=='(' {depth+=1;}else if next==')'{depth=depth.saturating_sub(1);}
+                    branch_start=matches!(next,'('|'|');
+                    can_repeat=next==')';
+                    continue;
                 }
-                None => {
-                    out.push('\\');
-                    out.push('\\');
+                '+'|'?' if !extended=>{
+                    if !can_repeat {out.push('\\');}
+                    out.push(next);branch_start=false;
                 }
+                '{' if !extended=>{
+                    // A BRE interval needs a preceding atom. A leading
+                    // escaped brace is literal, just like a leading \+.
+                    bre_interval=can_repeat;
+                    if !bre_interval {out.push('\\');}
+                    out.push('{');branch_start=false;
+                }
+                '}' if !extended=>{
+                    if !bre_interval {out.push('\\');}
+                    out.push('}');bre_interval=false;branch_start=false;
+                }
+                // GNU grep has only these letter escapes. Do not leak Rust
+                // syntax (\d, \r, \p, \A, etc.) into its BRE/ERE dialect.
+                // Sed has its own recognized control/numeric escapes.
+                x if x.is_alphanumeric()
+                    && !matches!(x,'w'|'W'|'s'|'S'|'b'|'B')
+                    && !(sed && (matches!(x,'a'|'f'|'n'|'r'|'t'|'v'|'x') ||
+                        (matches!(x,'d'|'o') && chars.get(i).is_some_and(|c|c.is_ascii_digit())))) =>
+                    {out.push_str(&regex::escape(&x.to_string()));branch_start=false;}
+                // GNU accepts an escaped non-operator as a literal. In
+                // particular Rust rejects backslash + non-ASCII punctuation.
+                x if !x.is_ascii()=>{out.push_str(&regex::escape(&x.to_string()));branch_start=false;}
+                x=>{out.push('\\');out.push(x);branch_start=false;}
             }
-        } else {
-            out.push(ch);
+            can_repeat=true;
+            continue;
+        }
+        if !extended {
+            let leading_anchor=ch=='^' && branch_start;
+            match ch {
+                '*' if !can_repeat=>out.push_str(r"\*"),
+                '^' if !branch_start=>out.push_str(r"\^"),
+                '$' if i<chars.len() && !(chars.get(i)==Some(&'\\')&&matches!(chars.get(i+1),Some(')'|'|')))=>out.push_str(r"\$"),
+                '('|')'|'{'|'}'|'+'|'?'|'|'=>{out.push('\\');out.push(ch);}
+                _=>out.push(ch),
+            }
+            branch_start=false;
+            can_repeat=!leading_anchor;
+        }else{
+            match ch {
+                '('=>{depth+=1;out.push(ch);branch_start=true;}
+                ')' if depth==0=>{out.push_str(r"\)");branch_start=false;}
+                ')'=>{depth-=1;out.push(ch);branch_start=false;}
+                '|'=>{out.push(ch);branch_start=true;}
+                _=>{out.push(ch);branch_start=false;}
+            }
         }
     }
     Ok(out)
@@ -5843,6 +6027,7 @@ fn bre_replacement(replacement: &str) -> String {
                     out.push('}');
                 }
                 Some('&') => out.push('&'),
+                Some('$') => out.push_str("$$"),
                 Some('n') => out.push('\n'),
                 Some('t') => out.push('\t'),
                 Some(next) => out.push(next),

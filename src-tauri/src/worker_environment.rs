@@ -1154,6 +1154,35 @@ fn acquire_preparation_permit(
     }
 }
 
+/// Test-only scenario gate. A test binary contains many independent fixture
+/// hosts, but production has one process-wide admission/cancellation registry.
+/// Serialize adversarial scenarios across both environment and agent lifecycle
+/// tests so a parked publisher or deliberately full queue cannot stall another
+/// test. Independent Git/worktree setup may run concurrently before this gate.
+/// Never take the gate inside the real admission mechanism: concurrency within
+/// each scenario must continue to exercise the real permit and cancellation.
+#[cfg(test)]
+static PREPARATION_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+fn serialize_preparation_tests() -> std::sync::MutexGuard<'static, ()> {
+    PREPARATION_TEST_SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Keep the gate until scratch cleanup completes (fields drop in order).
+#[cfg(test)]
+pub(crate) struct PreparationFixtureScope {
+    _temp: tempfile::TempDir,
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl PreparationFixtureScope {
+    pub(crate) fn new(temp: tempfile::TempDir) -> Self {
+        Self { _temp: temp, _serial: serialize_preparation_tests() }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn hold_preparation_permit_for_test(max_permits: usize) -> PreparationPermit {
     acquire_preparation_permit(
@@ -2999,9 +3028,10 @@ mod tests {
             );
         };
         git(&["init", "--initial-branch", "main"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "test"]);
-        git(&["config", "core.autocrlf", "false"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &root, &[("user.email", "test@example.com"), ("user.name", "test"), ("core.autocrlf", "false")],
+            |key, value| { git(&["config", key, value]); },
+        );
         (temp, root)
     }
 
@@ -3477,52 +3507,13 @@ mod tests {
 
     // ---- P5: transactional private copying ----
 
-    /// Fixture: committed repo, ignored dependency content, a run workspace
-    /// whose checkout is a real Git worktree of that repo.
-    /// Serializes the tests that drive real preparations against each other.
-    ///
-    /// The admission queue, the active-run set and the cancellation registry
-    /// are process-wide on purpose: the host cap is per HOST, and one running
-    /// app is one host. The test binary is not. It runs many "hosts" as threads
-    /// inside one process, so they all share the one queue — and one test parks
-    /// a preparation deliberately (proving a duplicate start is rejected while
-    /// the first is still live), holding that queue against every other test in
-    /// the file until it cancels. Three runs of the suite stalled exactly there.
-    ///
-    /// Deliberately NOT enforced inside `acquire_preparation_permit`: three
-    /// tests exist to prove the permit's own concurrent behaviour, and they
-    /// still need real concurrency between their own threads. The turn-taking
-    /// belongs between tests, not inside the mechanism under test.
-    static PREPARATION_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn serialize_preparation_tests() -> std::sync::MutexGuard<'static, ()> {
-        // Poisoning carries no meaning here — the guard orders tests, it does
-        // not protect data. Propagating it would turn one genuine failure into
-        // a cascade of poison errors in every test that ran after it, hiding
-        // the one result that mattered.
-        PREPARATION_TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// The fixture's scratch directory and the turn it holds, dropped together.
-    ///
-    /// Bundled rather than returned as a fourth tuple element so a test cannot
-    /// take the directory and forget the turn: every test built on this fixture
-    /// is serialized by construction, including ones not yet written. Field
-    /// order is the drop order — the directory is removed before the turn is
-    /// released, so the next test never starts while this one's tree is still
-    /// being torn down.
-    struct PreparationFixtureScope {
-        _temp: TempDir,
-        _serial: std::sync::MutexGuard<'static, ()>,
-    }
-
-    fn preparation_fixture(
+    /// Independently allocate and seed a real Git worktree before entering
+    /// the preparation test gate. This setup does not acquire the full-tree
+    /// preparation permit or install preparation/cancellation hooks.
+    fn preparation_fixture_setup(
         label: &str,
         run_id: &str,
-    ) -> (PreparationFixtureScope, std::path::PathBuf, CodeDwellerPaths) {
-        let serial = serialize_preparation_tests();
+    ) -> (TempDir, std::path::PathBuf, CodeDwellerPaths) {
         let (temp, repo) = init_repo(label);
         write(&repo, "App.ts", "committed\n");
         write(&repo, ".gitignore", "build/\n");
@@ -3536,14 +3527,15 @@ mod tests {
             temp.path().join("source"),
         );
         sessions_fixture_with_repo(&paths, &repo, run_id);
-        (
-            PreparationFixtureScope {
-                _temp: temp,
-                _serial: serial,
-            },
-            repo,
-            paths,
-        )
+        (temp, repo, paths)
+    }
+
+    fn preparation_fixture(
+        label: &str,
+        run_id: &str,
+    ) -> (PreparationFixtureScope, std::path::PathBuf, CodeDwellerPaths) {
+        let (temp, repo, paths) = preparation_fixture_setup(label, run_id);
+        (PreparationFixtureScope::new(temp), repo, paths)
     }
 
     fn sessions_fixture_with_repo(
@@ -3613,6 +3605,7 @@ mod tests {
 
         let record = prepare_environment_full(&paths, "sess-env-prep-2", &ProvisionalLimits::default(), &InheritanceAuthorization::automatic()).unwrap();
         assert_eq!(record.state, EnvironmentState::Failed, "{record:?}");
+        assert_eq!(record.failure_kind, Some(PreparationFailureKind::Collision), "{record:?}");
         assert!(
             record
                 .blocker_details
@@ -3798,25 +3791,6 @@ mod tests {
         // The type space stays distinct: this is NOT CopyFailed/Cancelled.
         assert_ne!(record.failure_kind, Some(PreparationFailureKind::CopyFailed));
         assert_ne!(record.failure_kind, Some(PreparationFailureKind::Cancelled));
-    }
-
-    #[test]
-    fn collision_failures_carry_their_own_type() {
-        let (_temp, repo, paths) = preparation_fixture("env-prep-collide-kind", "sess-env-collide-1");
-        let meta = crate::worker_workspace::load_meta(&paths, "sess-env-collide-1")
-            .unwrap()
-            .unwrap();
-        let colliding = std::path::Path::new(&meta.worktree_path).join("build/sdk/lib.dat");
-        std::fs::create_dir_all(colliding.parent().unwrap()).unwrap();
-        std::fs::write(&colliding, "worker-created-content\n").unwrap();
-
-        let record = prepare_environment_full(&paths, "sess-env-collide-1", &ProvisionalLimits::default(), &InheritanceAuthorization::automatic()).unwrap();
-        assert_eq!(record.failure_kind, Some(PreparationFailureKind::Collision));
-        assert_eq!(
-            std::fs::read_to_string(&colliding).unwrap(),
-            "worker-created-content\n"
-        );
-        let _ = repo;
     }
 
     #[test]
@@ -4324,11 +4298,11 @@ mod tests {
         run_id: &str,
         files: usize,
     ) -> (PreparationFixtureScope, std::path::PathBuf, CodeDwellerPaths) {
-        let (temp, repo, paths) = preparation_fixture(label, run_id);
+        let (temp, repo, paths) = preparation_fixture_setup(label, run_id);
         for index in 0..files {
             write(&repo, &format!("build/many/f{index}.dat"), &format!("content-{index}\n"));
         }
-        (temp, repo, paths)
+        (PreparationFixtureScope::new(temp), repo, paths)
     }
 
     #[test]

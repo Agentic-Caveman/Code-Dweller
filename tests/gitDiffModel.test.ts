@@ -56,6 +56,12 @@ describe("parseGitDiffLines", () => {
 });
 
 describe("parseGitDiffFiles", () => {
+  test("header-shaped source lines remain edits and retain the actual file identity", () => {
+    const diff = ["--- a/calendar.html", "+++ b/calendar.html", "@@ -80,2 +80,1 @@", "--- old note", "-second note", "+++ new note"].join("\n");
+    expect(parseGitDiffLines(diff).map((line) => line.type)).toEqual(["meta", "meta", "hunk", "rem", "rem", "add"]);
+    expect(parseGitDiffFiles(diff)[0]).toMatchObject({ path: "calendar.html", added: 1, removed: 2 });
+    expect(parseGitDiffFiles(["@@ -1,1 +1,1 @@", "--- old", "+++ new"].join("\n"))[0]).toMatchObject({ oldPath: null, newPath: null, added: 1, removed: 1 });
+  });
   test("models multiple files with independent counts and hidden metadata", () => {
     const files = parseGitDiffFiles([
       'diff --git "a/src/old name.ts" "b/src/new name.ts"',

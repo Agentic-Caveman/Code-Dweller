@@ -1,9 +1,10 @@
-// Public release gate against independently pinned, verified runtime lanes.
+// Public release gate against one upstream revision and five verified runtime lanes.
 // Compare the five published manifests to their locked hashes and inventories;
 // do not re-download or re-hash immutable DLLs on every release gate run.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { validateRuntimeLicenseLock } from "./runtime-license-policy.mjs";
 
 export const ORIGIN = "https://dl.agenticcaveman.com";
 export const LANES = Object.freeze(["cuda", "cpu", "vulkan", "sycl", "rocm"]);
@@ -33,6 +34,16 @@ export function validateRuntimeLock(lock) {
     })
     && Object.keys(lock.lanes).length === LANES.length,
   "invalid or incomplete five-lane release lock");
+  const baseline = lock.lanes.cuda;
+  const mismatched = LANES.filter((lane) => {
+    const pin = lock.lanes[lane];
+    return pin.upstreamTag !== baseline.upstreamTag || pin.upstreamCommit !== baseline.upstreamCommit
+      || pin.sourceArchitectureSha256 !== baseline.sourceArchitectureSha256
+      || pin.sourceArchitectureCount !== baseline.sourceArchitectureCount;
+  });
+  requireThat(mismatched.length === 0,
+    "llama.cpp upstream version parity violation: all five lanes must share the same tag, commit and architecture source. "
+      + LANES.map((lane) => `${lane}=${lock.lanes[lane].upstreamTag}@${lock.lanes[lane].upstreamCommit}`).join(", "));
 }
 
 export function verifyPinnedManifest(bytes, lane, lock = LOCK) {
@@ -118,6 +129,8 @@ export function verifyPinnedManifest(bytes, lane, lock = LOCK) {
 
 export async function verifyPublishedRuntime({ lock = LOCK, fetchImpl = fetch,
   output = console } = {}) {
+  validateRuntimeLock(lock);
+  validateRuntimeLicenseLock(lock);
   const result = [];
   for (const lane of LANES) {
     const url = ORIGIN + "/llama/" + lane + "/manifest.json";

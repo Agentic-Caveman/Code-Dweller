@@ -69,42 +69,34 @@ describe("pinned published llama.cpp compatibility sources", () => {
       .rejects.toThrow(/HTTP 404/);
   });
 
-  test("intersects independently pinned architectures and fetches shared source only once", async () => {
+  test("uses a shared upstream architecture source once and rejects mixed-version catalog locks", async () => {
     const lock = structuredClone(LOCK);
     const required = ["qwen35", "deepseek41", "lfm3", "llama", "clip"];
-    const source = (names: string[]) => names.map((name, i) =>
+    const source = required.map((name, i) =>
       `    { LLM_ARCH_TEST_${i}, "${name}" },`).join("\n");
-    const oldSource = source([...required, "old-extra"]);
-    const newSource = source([...required, "new-extra"]);
-    const oldCommit = "a".repeat(40), newCommit = "b".repeat(40);
-    for (const lane of LANES) {
-      const text = lane === "cuda" ? newSource : oldSource;
-      Object.assign(lock.lanes[lane], {
-        upstreamCommit: lane === "cuda" ? newCommit : oldCommit,
-        upstreamTag: lane === "cuda" ? "b12815" : "v0.8.0",
-        sourceArchitectureSha256: createHash("sha256").update(text).digest("hex"),
-        sourceArchitectureCount: required.length + 1,
-      });
-    }
+    const commit = "a".repeat(40);
+    const digest = createHash("sha256").update(source).digest("hex");
+    for (const lane of LANES) Object.assign(lock.lanes[lane], {
+      upstreamCommit: commit, upstreamTag: "v1.1.1",
+      sourceArchitectureSha256: digest, sourceArchitectureCount: required.length,
+    });
     const calls: string[] = [];
-    const mock = async (url: string) => {
-      calls.push(url);
-      return new Response(url.includes(newCommit) ? newSource : oldSource);
-    };
+    const mock = async (url: string) => { calls.push(url); return new Response(source); };
     expect(await loadPinnedArchitectures(mock as typeof fetch, lock)).toEqual(new Set(required));
-    expect(calls).toHaveLength(2);
-    calls.length = 0;
-    expect(await loadPinnedArchitectures(mock as typeof fetch, lock, ["cuda"])).toEqual(new Set([...required, "new-extra"]));
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toContain(newCommit);
+    calls.length = 0;
     const map = await loadCatalogArchitectures(mock as typeof fetch, lock);
-    expect(map.get("cuda").has("new-extra")).toBe(true);
-    expect(map.get("cpu").has("new-extra")).toBe(false);
-    expect(await loadCandidateArchitectures(newCommit, createHash("sha256").update(newSource).digest("hex"), required.length + 1, mock as typeof fetch))
-      .toEqual(new Map([[`candidate:${newCommit.slice(0, 12)}`, new Set([...required, "new-extra"])]]));
-    await expect(loadCandidateArchitectures(newCommit, "f".repeat(64), required.length + 1, mock as typeof fetch)).rejects.toThrow(/hash mismatch/);
-    lock.lanes.cpu.sourceArchitectureSha256 = "f".repeat(64);
-    await expect(loadPinnedArchitectures(mock as typeof fetch, lock)).rejects.toThrow(/hash mismatch/);
+    expect(calls).toHaveLength(1);
+    for (const lane of LANES) expect(map.get(lane)).toEqual(new Set(required));
+    expect(await loadCandidateArchitectures(commit, digest, required.length, mock as typeof fetch))
+      .toEqual(new Map([[`candidate:${commit.slice(0, 12)}`, new Set(required)]]));
+    await expect(loadCandidateArchitectures(commit, "f".repeat(64), required.length, mock as typeof fetch)).rejects.toThrow(/hash mismatch/);
+    lock.lanes.cpu.upstreamCommit = "b".repeat(40);
+    calls.length = 0;
+    await expect(loadPinnedArchitectures(mock as typeof fetch, lock)).rejects.toThrow(/upstream version parity violation/);
+    expect(calls).toHaveLength(0);
+    await expect(loadCatalogArchitectures(mock as typeof fetch, lock)).rejects.toThrow(/upstream version parity violation/);
+    expect(calls).toHaveLength(0);
   });
 });
 

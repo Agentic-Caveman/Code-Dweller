@@ -1,0 +1,10 @@
+{
+  "agreementVersion": "runtime-distribution-2026-12-10-v1",
+  "manifests": {
+    "cuda": "d536c0b89185e528ef612dbcb043a355d48f1cd6267d97fc9b2ee48e5c3c9535",
+    "cpu": "0931cd41c2577a2bfa52d08db2fce9fadfc98416883802f4b436a55a57c812ee",
+    "vulkan": "00557d862e5f3b0ad345b33c22cb839fd8032088d82a3e1d09433066dbd31ec7",
+    "sycl": "0f4523ddcfdd93c883e07295777c671f35ed45444dfae2c96422f2d6d3417cda",
+    "rocm": "9789cfd17517efdb3ffddcbcc227a7c53d6ff5f9463924dbf6960e0158d5b090"
+  }
+}

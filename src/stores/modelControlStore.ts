@@ -28,6 +28,7 @@ import type { ExplorerSort } from "../components/mcc/explorerViews";
 export type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations" | "Optimization";
 import { loadModelProfile, saveModelProfile } from "../ipc/modelProfiles";
 import {
+  cancelModelLoad,
   getSidecarStatus,
   loadEmbeddingModel,
   loadModel,
@@ -39,7 +40,39 @@ import {
   type ReloadPolicy,
   type SidecarStatus } from "../ipc/sidecar";
 import { inferenceActiveRuns, inferenceCancel, inferenceCancelAll } from "../ipc/inference";
-import { resolveKvContext } from "../components/modelControlSettings";
+import { isAdaptivePlacement, resolveKvContext, samePlacementProfile } from "../components/modelControlSettings";
+import { currentPlacementEvidence, placementEvidence, type PlacementEvidence } from "../ipc/placementOptimization";
+
+interface MccLoadOperation {
+  id: string;
+  cancelled: boolean;
+  dispatched: boolean;
+  settled: boolean;
+}
+
+export async function requestMccLoadCancellation(
+  operation: MccLoadOperation | null,
+  current: () => MccLoadOperation | null,
+  cancel = cancelModelLoad,
+): Promise<void> {
+  if (!operation || operation.cancelled || operation.settled) return;
+  operation.cancelled = true;
+  if (!operation.dispatched) return;
+  // An IPC can arrive before its load command has registered. Retry only
+  // while this exact dispatch owns the MCC load button.
+  while (current() === operation && !operation.settled) {
+    if (await cancel(operation.id).catch(() => false)) return;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+
+interface MccPlacementRecovery {
+  modelId: string;
+  profile: ModelProfile;
+  failureStatus: "no_feasible_placement" | "calibration_failed";
+  failureDetail: string | null;
+  nearMiss: PlacementEvidence["nearMiss"];
+}
 
 interface ModelControlStore {
   activeTab: ModelControlTab;
@@ -73,6 +106,15 @@ interface ModelControlStore {
   updateProfile: (patch: Partial<ModelProfile>) => void;
   setOffloadLayers: (layers: number) => void;
   setTensorSplitText: (value: string) => void;
+  // The MCC command outlives its tab and panel. Keep its identity, progress,
+  // evidence and recovery together in application state, not React state.
+  mccLoadOperation: (MccLoadOperation & { modelId: string }) | null;
+  mccLoadElapsedSeconds: number;
+  mccLoadEvidence: PlacementEvidence | null;
+  mccPlacementRecovery: MccPlacementRecovery | null;
+  clearMccPlacementRecovery: () => void;
+  loadMccModel: (modelId: string, reload: boolean, policy?: ReloadPolicy) => Promise<boolean>;
+  cancelMccLoad: () => Promise<void>;
   loadSelectedModel: (sessionId: string | null, profileSnapshot?: ModelProfile, loadOperationId?: string) => Promise<SidecarStatus>;
   reloadSelectedModel: (sessionId: string | null, policy?: ReloadPolicy, profileSnapshot?: ModelProfile, loadOperationId?: string) => Promise<ReloadDisposition>;
   /** Runs currently blocking a graceful eject, surfaced by the last attempt. */
@@ -172,7 +214,7 @@ function profileForLaunch(profile: ModelProfile, gpuCount: number): ModelProfile
   const kv = resolveKvContext(profile);
   const launchProfile: ModelProfile = {
     ...profile,
-    fitTarget: profile.gpuLayersMode === "adaptive" ? 0 : profile.fitTarget ?? 0,
+    fitTarget: isAdaptivePlacement(profile.gpuLayersMode) ? 0 : profile.fitTarget ?? 0,
     kvMode: kv.mode,
     parallel: kv.parallel,
     parallelSlots: undefined,
@@ -299,6 +341,83 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   downloads: {},
   statusMessage: null,
   error: null,
+  mccLoadOperation: null,
+  mccLoadElapsedSeconds: 0,
+  mccLoadEvidence: null,
+  mccPlacementRecovery: null,
+  clearMccPlacementRecovery: () => set({ mccPlacementRecovery: null }),
+  cancelMccLoad: () => requestMccLoadCancellation(get().mccLoadOperation, () => get().mccLoadOperation),
+
+  loadMccModel: async (modelId, reload, policy = "afterCompletion") => {
+    if (get().mccLoadOperation || get().selectedModelId !== modelId) return false;
+    const operation = { id: crypto.randomUUID(), modelId, cancelled: false, dispatched: false, settled: false };
+    const attemptedProfile = get().profile;
+    const startedAt = performance.now();
+    let previousAttemptId: string | null | undefined;
+    let stopped = false;
+    let loadFailed = false;
+    let pollTimer: ReturnType<typeof setTimeout> | undefined;
+    const readAttempt = async () => {
+      if (previousAttemptId === undefined) return null;
+      const evidence = currentPlacementEvidence(await placementEvidence(modelId), modelId, previousAttemptId);
+      if (evidence && get().mccLoadOperation === operation) set({ mccLoadEvidence: evidence });
+      return evidence;
+    };
+    const poll = async () => {
+      try {
+        if (previousAttemptId !== undefined) {
+          const evidence = currentPlacementEvidence(await placementEvidence(modelId), modelId, previousAttemptId);
+          if (!stopped && evidence && get().mccLoadOperation === operation) set({ mccLoadEvidence: evidence });
+        }
+      } catch { /* Status retrieval must never prevent model loading. */ }
+      finally { if (!stopped) pollTimer = setTimeout(poll, 500); }
+    };
+    set({ mccLoadOperation: operation, mccLoadEvidence: null, mccLoadElapsedSeconds: 0,
+      mccPlacementRecovery: null, error: null });
+    const progressTimer = setInterval(() => {
+      set({ mccLoadElapsedSeconds: Math.floor((performance.now() - startedAt) / 1000) });
+    }, 1000);
+    try {
+      if (isAdaptivePlacement(attemptedProfile.gpuLayersMode)) {
+        try { previousAttemptId = (await placementEvidence(modelId)).attempt?.id ?? null; }
+        catch { /* Unknown prior identity: do not show stale evidence. */ }
+      }
+      if (operation.cancelled || get().selectedModelId !== modelId) return false;
+      operation.dispatched = true;
+      if (previousAttemptId !== undefined) void poll();
+      // MCC residency never binds an individual chat session.
+      if (reload) await get().reloadSelectedModel(null, policy, attemptedProfile, operation.id);
+      else await get().loadSelectedModel(null, attemptedProfile, operation.id);
+      return true;
+    } catch (error) {
+      loadFailed = true;
+      const message = describeError(error);
+      if (message.includes("Model load cancelled")) set({ statusMessage: "Model load cancelled", error: null });
+      else set({ error: message });
+      return false;
+    } finally {
+      operation.settled = true;
+      stopped = true;
+      clearTimeout(pollTimer);
+      clearInterval(progressTimer);
+      if (operation.dispatched) {
+        const evidence = await readAttempt().catch(() => null);
+        const live = get();
+        const attempt = evidence?.attempt;
+        const status = attempt?.status;
+        // Recovery is a user decision, not a capacity verdict. A quantified
+        // memory deficit is useful evidence but is not required for escalation.
+        if (loadFailed && !operation.cancelled && (status === "no_feasible_placement" || status === "calibration_failed")
+          && live.selectedModelId === modelId && samePlacementProfile(live.profile, attemptedProfile)) {
+          set({ mccPlacementRecovery: {
+            modelId, profile: attemptedProfile, failureStatus: status,
+            failureDetail: attempt?.detail ?? null, nearMiss: evidence?.nearMiss ?? null,
+          } });
+        }
+      }
+      if (get().mccLoadOperation === operation) set({ mccLoadOperation: null });
+    }
+  },
 
   refresh: async (pollNvidia?: boolean) => {
     const nextState = await getModelControlState(pollNvidia);

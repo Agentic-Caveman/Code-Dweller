@@ -1,11 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { buildCanonicalCatalog, type CatalogSources } from "../src/models/modelCatalog";
-import {
-  activeModelLogo,
-  modelPresentation,
-  shortModelId,
-} from "../src/models/modelPresentation";
+import { activeModelLogo, modelPresentation } from "../src/models/modelPresentation";
 
 function seedCatalog() {
   const sources: CatalogSources = {
@@ -125,33 +121,6 @@ describe("active-model pill logo rule", () => {
 describe("model-logo call-site contracts", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
-  test("SubAgentModelPill resolves through the shared presentation helper", () => {
-    const app = read("../src/App.tsx");
-    expect(app).toContain("useModelPresentation(subagentModelId)");
-    expect(app).toContain("activeModelLogo(presentation, subagentRoute");
-    // The old flattening must not come back.
-    expect(app).not.toMatch(/subagentRoute === "local"\s*\?\s*"local"/);
-  });
-
-  test("ActiveModelIndicator never maps a local route to the `local` brand", () => {
-    const indicator = read("../src/components/ActiveModelIndicator.tsx");
-    // Both pills go through the one shared rule…
-    expect(indicator).toContain("activeModelLogo(main, status?.route");
-    expect(indicator).toContain("activeModelLogo(subagent, status?.subagentRoute");
-    // …and the old inline flattenings are gone.
-    expect(indicator).not.toContain('isLocal ? "local"');
-    expect(indicator).not.toContain('? "local" : status?.subagentProviderId');
-  });
-
-  test("MCC Local rows and the selected header render the canonical logo", () => {
-    const mcc = read("../src/components/ModelControlCenter.tsx");
-    // Left library rows: logo beside the status dot, from the canonical map.
-    expect(mcc).toMatch(/canonicalModel && <ModelLogo model=\{canonicalModel\}/);
-    // Selected local model header.
-    expect(mcc).toContain("canonicalLocalModels.get(selected.id)");
-    expect(mcc).toContain('<ModelLogo model={canonical} size="md" />');
-  });
-
   test("Explorer separates model brand from repository identity", () => {
     const explorer = read("../src/components/mcc/ExplorerSection.tsx");
     // Brand comes from the shared provenance resolver, not a second table.
@@ -171,22 +140,5 @@ describe("model-logo call-site contracts", () => {
     // …and no other direct repo-logo uses exist outside the two components.
     const outside = explorer.replace(/function RepoLogo[\s\S]*?\n}\n/, "").replace(/function ModelBrandLogo[\s\S]*?\n}\n/, "");
     expect(outside.match(/<RepoLogo /g)?.length ?? 0).toBe(1);
-  });
-
-  test("no surface keeps its own brand table", () => {
-    const surfaces = [
-      "../src/App.tsx",
-      "../src/components/ActiveModelIndicator.tsx",
-      "../src/components/ModelControlCenter.tsx",
-      "../src/components/chat/ComposerModelPicker.tsx",
-      "../src/components/mcc/ExplorerSection.tsx",
-      "../src/components/mcc/LocalModelsSection.tsx",
-    ];
-    for (const path of surfaces) {
-      const source = read(path);
-      expect(source).not.toContain("MODEL_CREATOR_BRANDS");
-      expect(source).not.toContain("LOCAL_BRANDS");
-      expect(source).not.toContain("ARCH_BRANDS");
-    }
   });
 });

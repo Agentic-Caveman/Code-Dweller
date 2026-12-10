@@ -1005,6 +1005,17 @@ pub fn emit_execution_event<R: tauri::Runtime>(
     paths: &CodeDwellerPaths,
     event: &ExecutionEvent,
 ) -> CommandResult<()> {
+    emit_execution_event_with_command_evidence(app, paths, event, None)
+}
+
+/// Extend the existing durable start event without forwarding command text
+/// to the renderer, session timeline, or model context.
+pub(crate) fn emit_execution_event_with_command_evidence<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    event: &ExecutionEvent,
+    command_evidence: Option<Value>,
+) -> CommandResult<()> {
     if matches!(event.event_type,
         ExecutionEventType::ToolCallStarted
         | ExecutionEventType::ToolExecuted
@@ -1038,7 +1049,16 @@ pub fn emit_execution_event<R: tauri::Runtime>(
     }
 
     if is_durable_execution_event_value(&value) {
-        append_daily_log_line(paths, &value)?;
+        if let Some(evidence) = command_evidence {
+            // Only this existing run_command start lifecycle may carry
+            // the private evidence extension. Keep value itself unchanged.
+            debug_assert_eq!(event.event_type, ExecutionEventType::ToolCallStarted);
+            let mut durable = value.clone();
+            durable["commandEvidence"] = evidence;
+            append_daily_log_line(paths, &durable)?;
+        } else {
+            append_daily_log_line(paths, &value)?;
+        }
     }
     // A compact per-session index avoids rescanning megabytes of unrelated
     // runtime logs whenever a user opens a chat. The daily log remains the
@@ -1467,6 +1487,11 @@ pub enum ToolCallLookup {
 enum ToolCallLookupScope<'a> {
     Global,
     Session(&'a str),
+    Attempt {
+        session_id: &'a str,
+        request_id: &'a str,
+        attempt_id: Option<&'a str>,
+    },
     Caller {
         session_id: &'a str,
         request_id: Option<&'a str>,
@@ -1474,9 +1499,10 @@ enum ToolCallLookupScope<'a> {
     },
 }
 
-/// Global compatibility lookup for id-only evidence consumers. User-visible
-/// result reads should use one of the scoped wrappers below.
-pub fn lookup_tool_call_evidence(
+/// Test helper for id-only evidence lookup. Production result reads use
+/// the ownership-scoped wrappers below.
+#[cfg(test)]
+pub(crate) fn lookup_tool_call_evidence(
     paths: &CodeDwellerPaths,
     tool_call_id: &str,
 ) -> Result<ToolCallLookup, String> {
@@ -1522,6 +1548,28 @@ pub(crate) fn lookup_tool_call_evidence_for_caller(
             session_id,
             request_id: request_id.map(str::trim).filter(|value| !value.is_empty()),
             agent_id: agent_id.map(str::trim).filter(|value| !value.is_empty()),
+        },
+    )
+}
+
+/// Managed terminal delivery must not mistake another attempt's receipt,
+/// or a display-only record, for durable completion of this attempt.
+pub(crate) fn lookup_managed_attempt_evidence(
+    paths: &CodeDwellerPaths,
+    tool_call_id: &str,
+    session_id: &str,
+    request_id: &str,
+    attempt_id: Option<&str>,
+    prefer_exact: bool,
+) -> Result<ToolCallLookup, String> {
+    if session_id.trim().is_empty() || request_id.trim().is_empty() {
+        return Err("managed command evidence requires session and request ids".to_string());
+    }
+    lookup_tool_call_evidence_mode(
+        paths, tool_call_id, prefer_exact,
+        ToolCallLookupScope::Attempt {
+            session_id, request_id,
+            attempt_id: attempt_id.filter(|value| !value.is_empty()),
         },
     )
 }
@@ -1860,8 +1908,10 @@ fn lookup_tool_call_evidence_mode(
                 return Ok(ToolCallLookup::Found(value));
             }
         }
-        if let Some(value) = display_found {
-            return Ok(ToolCallLookup::Found(value));
+        if !prefer_exact || !matches!(scope, ToolCallLookupScope::Attempt { .. }) {
+            if let Some(value) = display_found {
+                return Ok(ToolCallLookup::Found(value));
+            }
         }
     }
     Ok(if saw_started {
@@ -1884,6 +1934,10 @@ fn record_matches_lookup_scope(record: &Value, scope: ToolCallLookupScope<'_>) -
     match scope {
         ToolCallLookupScope::Global => true,
         ToolCallLookupScope::Session(session_id) => record_field(record, "sessionId") == Some(session_id),
+        ToolCallLookupScope::Attempt { session_id, request_id, attempt_id } =>
+            record_field(record, "sessionId") == Some(session_id)
+                && record_field(record, "requestId") == Some(request_id)
+                && record_field(record, "attemptId").filter(|value| !value.is_empty()) == attempt_id,
         ToolCallLookupScope::Caller { session_id, request_id, agent_id } => {
             if record_field(record, "sessionId") != Some(session_id) {
                 return false;

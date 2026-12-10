@@ -1,3 +1,4 @@
+import { isAdaptivePlacement } from "./modelControlSettings";
 import type { ModelControlState, ModelGpuInfo, ModelLibraryEntry } from "../ipc/modelControl";
 import type { ModelProfile } from "../ipc/sidecar";
 import { modelKvCostPerTokenBytes, BYTES_PER_MIB, resolveKvContext } from "./vramModel";
@@ -205,7 +206,7 @@ export function buildVramMeterRows(
 
     const displayUsedMb = liveUsedMb + estimatedAdditionalMb;
     const configuredReserveMiB = Number(profile.fitTarget ?? 0);
-    const reserveMiB = profile.gpuLayersMode !== "adaptive"
+    const reserveMiB = !isAdaptivePlacement(profile.gpuLayersMode)
       && !loaded
       && !loadInProgress
       && offloadFraction > 0

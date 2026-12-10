@@ -730,12 +730,28 @@ pub fn get_workspace_root(
     // be able to report nothing. Answering with the operating fallback here is
     // what would put the source root in the picker as though the user had
     // chosen it.
+    let root = picker_root_for_session(paths.inner(), &state, session_id.as_deref());
     Ok(WorkspaceRootState {
-        root: chosen_root_for_session(paths.inner(), &state, session_id.as_deref())
-            .map(|path| path.to_string_lossy().to_string()),
+        root: root.map(|path| path.to_string_lossy().to_string()),
         persisted: true,
         dialog_available: false,
     })
+}
+
+/// A durable session's selected root is presentation state; its assigned
+/// execution root is independently resolved by read_only_root. During custody
+/// the effective root is intentionally shown by the workspace viewer.
+fn picker_root_for_session(paths: &CodeDwellerPaths, state: &CodeModeState, session_id: Option<&str>) -> Option<PathBuf> {
+    if let Some(session) = session_id.and_then(|id|
+        crate::sessions::read_session_workspace_state(paths, id).ok().flatten()) {
+        if session.active_takeover_run_id.is_none() {
+            if session.workspace_selection == Some(crate::sessions::WorkspaceSelection::JustChatting) {
+                return None;
+            }
+            return session.workspace_root.as_deref().and_then(crate::sessions::canonical_session_root);
+        }
+    }
+    chosen_root_for_session(paths, state, session_id)
 }
 
 /// Host-controlled workspace override for one session (takeover custody).
@@ -1282,21 +1298,76 @@ pub fn read_additional_citation_file(
     })
 }
 
-/// Read a citation that the HUMAN explicitly clicked in a message, including
-/// a delegated run's report. This is a read-only Files viewer command, never
-/// an agent tool or a grant to the run that authored the citation. The file
-/// must be inside the originating session's project, its Main parent's
-/// project, or one of the user's existing Main-authorized folder roots.
-/// The source->Main relationship is read from durable session state, not a
-/// caller-provided parent ID or a model-authored citation.
+/// Host-only navigation for the human. Session identity determines relative
+/// path resolution and panel ownership, never the user's filesystem authority.
+/// These commands are not agent tools and do not issue or extend grants.
+fn citation_ui_allowed(label: &str) -> bool {
+    label == "main" || ["panel-files-", "panel-artifacts-", "panel-agent-runs-", "panel-live-diff-", "panel-project-root-"]
+        .iter().any(|prefix| label.starts_with(prefix))
+}
+
+fn require_citation_ui(webview: &tauri::Webview) -> CommandResult<()> {
+    if !citation_ui_allowed(webview.label()) {
+        return Err(CommandError::PermissionFailed("Local citation navigation is restricted to Code Dweller UI webviews".into()));
+    }
+    Ok(())
+}
+
 #[tauri::command(async)]
 pub fn read_user_citation_file(
+    webview: tauri::Webview,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     source_session_id: String,
     path: String,
 ) -> CommandResult<WorkspaceFileContent> {
+    require_citation_ui(&webview)?;
     let file = user_citation_target(&paths, &state, &source_session_id, &path)?;
+    read_user_citation_preview(&file)
+}
+
+/// Only an explicit click calls this command. Directories open in the platform
+/// file manager; files return a read-only preview and are never executed.
+#[tauri::command(async)]
+pub fn open_user_citation(
+    webview: tauri::Webview,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    source_session_id: String,
+    path: String,
+) -> CommandResult<Option<WorkspaceFileContent>> {
+    require_citation_ui(&webview)?;
+    let target = user_citation_target(&paths, &state, &source_session_id, &path)?;
+    open_user_citation_target(&target, open_user_citation_directory)
+}
+
+fn open_user_citation_target(
+    target: &Path,
+    open_directory: impl FnOnce(&Path) -> CommandResult<()>,
+) -> CommandResult<Option<WorkspaceFileContent>> {
+    if target.is_dir() {
+        open_directory(target)?;
+        return Ok(None);
+    }
+    read_user_citation_preview(target).map(Some)
+}
+
+/// Metadata-only resolution for explicit copy/reveal/default-app menu actions.
+#[tauri::command(async)]
+pub fn resolve_user_citation_path(
+    webview: tauri::Webview,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    source_session_id: String,
+    path: String,
+) -> CommandResult<String> {
+    require_citation_ui(&webview)?;
+    let target = user_citation_target(&paths, &state, &source_session_id, &path)?;
+    Ok(strip_extended_prefix(&target).to_string_lossy().to_string())
+}
+
+fn read_user_citation_preview(file: &Path) -> CommandResult<WorkspaceFileContent> {
+    let path = strip_extended_prefix(file).to_string_lossy().replace('\\', "/");
     let metadata = fs::metadata(&file).map_err(|error| {
         CommandError::ToolFailed(format!("Read cited file metadata: {error}"))
     })?;
@@ -1310,8 +1381,16 @@ pub fn read_user_citation_file(
             message: Some("File too large for the read-only citation viewer".into()),
         });
     }
-    let content = fs::read_to_string(&file)
+    let mut content = String::new();
+    fs::File::open(file).and_then(|f| f.take(MAX_WORKSPACE_PREVIEW_BYTES + 1).read_to_string(&mut content))
         .map_err(|error| CommandError::ToolFailed(format!("Read cited file: {error}")))?;
+    if content.len() as u64 > MAX_WORKSPACE_PREVIEW_BYTES {
+        return Ok(WorkspaceFileContent {
+            path, content: String::new(), read_only: true, too_large: true,
+            size_bytes: content.len() as u64, limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
+            message: Some("File too large for the read-only citation viewer".into()),
+        });
+    }
     Ok(WorkspaceFileContent {
         path, content, read_only: true, too_large: false,
         size_bytes: metadata.len(), limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
@@ -1319,21 +1398,24 @@ pub fn read_user_citation_file(
     })
 }
 
-/// A human's Files context-menu action uses the same user-viewing boundary
-/// as clicking a citation. It does not execute under a delegated agent's
-/// workspace grants or expose arbitrary paths to the agent tool registry.
-#[tauri::command]
+/// Explicit human menu actions share the navigation resolver; agent tools
+/// continue using their independent workspace and containment checks.
+#[tauri::command(async)]
 pub fn act_on_user_citation_file(
+    webview: tauri::Webview,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     source_session_id: String,
     path: String,
     action: String,
 ) -> CommandResult<()> {
+    require_citation_ui(&webview)?;
     let file = user_citation_target(&paths, &state, &source_session_id, &path)?;
-    if !file.is_file() {
-        return Err(CommandError::ToolFailed("Citation does not point to a file".into()));
+    if !matches!(action.as_str(), "reveal" | "open-default") {
+        return Err(CommandError::ToolFailed("Unsupported user citation action".into()));
     }
+    if file.is_dir() { return open_user_citation_directory(&file); }
+    let file = strip_extended_prefix(&file);
     match action.as_str() {
         "reveal" => {
             #[cfg(target_os = "windows")]
@@ -1353,47 +1435,62 @@ pub fn act_on_user_citation_file(
     Ok(())
 }
 
+fn open_user_citation_directory(path: &Path) -> CommandResult<()> {
+    let path = strip_extended_prefix(path);
+    #[cfg(target_os = "windows")]
+    let result = Command::new("explorer.exe").arg(&path).spawn();
+    #[cfg(target_os = "macos")]
+    let result = Command::new("open").arg(&path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = Command::new("xdg-open").arg(&path).spawn();
+    result.map_err(|error| CommandError::ToolFailed(format!("Open cited directory: {error}")))?;
+    Ok(())
+}
+
+fn validate_local_citation_path(path: &Path) -> CommandResult<()> {
+    if !path.is_absolute() {
+        return Err(CommandError::ToolFailed("Citation does not resolve to an absolute local path".into()));
+    }
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) {
+        return Err(CommandError::ToolFailed("Citation requires a local filesystem path, not a device or network namespace".into()));
+    }
+    Ok(())
+}
+
 fn user_citation_target(
     paths: &CodeDwellerPaths,
     state: &CodeModeState,
     source_session_id: &str,
     raw_path: &str,
 ) -> CommandResult<PathBuf> {
+    // Validate that the originating transcript exists. This is not a grant
+    // lookup, and the workspace is used only to interpret relative references.
+    crate::sessions::read_session_file(&crate::sessions::session_path(paths, source_session_id)?)?;
+    #[cfg(windows)]
+    let requested = PathBuf::from(raw_path.replace('/', "\\"));
+    #[cfg(not(windows))]
     let requested = PathBuf::from(raw_path);
-    if !requested.is_absolute() {
-        return Err(CommandError::ToolFailed("User citation viewer requires an explicit absolute file path".into()));
-    }
-    let main_id = crate::sessions::citation_viewer_main_session(paths, source_session_id)?;
+    let requested = if requested.is_absolute() {
+        requested
+    } else {
+        if requested.as_os_str().is_empty() || requested.has_root()
+            || matches!(requested.components().next(), Some(std::path::Component::Prefix(_))) {
+            return Err(CommandError::ToolFailed("Citation requires an unambiguous local path".into()));
+        }
+        read_only_root(paths, state, Some(source_session_id))?.join(requested)
+    };
+    validate_local_citation_path(&requested)?;
     let canonical_file = requested.canonicalize()
-        .map_err(|error| CommandError::ToolFailed(format!("Cited file is unavailable: {error}")))?;
-    let authorized_by_root = |root: &Path| root.canonicalize().ok().is_some_and(|canonical_root| {
-        crate::path_safety::contains(&canonical_root, &canonical_file)
-    });
-
-    // A user viewing a private worker's own source is not subject to that
-    // worker's execution policy. The user sees its read-only file preview.
-    if read_only_root(paths, state, Some(source_session_id))
-        .ok().is_some_and(|root| authorized_by_root(&root))
-        || (main_id != source_session_id && read_only_root(paths, state, Some(&main_id))
-            .ok().is_some_and(|root| authorized_by_root(&root)))
-    {
-        return Ok(canonical_file);
+        .map_err(|error| CommandError::ToolFailed(format!("Cited path is unavailable: {error}")))?;
+    validate_local_citation_path(&canonical_file)?;
+    let metadata = fs::metadata(&canonical_file)
+        .map_err(|error| CommandError::ToolFailed(format!("Read cited path metadata: {error}")))?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(CommandError::ToolFailed("Citation does not point to a regular file or directory".into()));
     }
-    // User-added folders are intentionally Main-owned; resolve against that
-    // approval after establishing the durable source->Main relationship.
-    if crate::tracked_folders::read_roots_for_main(paths, &main_id)?
-        .iter().any(|root| authorized_by_root(root))
-    {
-        return Ok(canonical_file);
-    }
-    if authorized_added_citation_target(raw_path, &crate::path_authority::list_additional_roots(&main_id))
-        .is_ok()
-    {
-        return Ok(canonical_file);
-    }
-    Err(CommandError::ToolFailed(
-        "Cited file is outside the user's authorized viewing folders".into(),
-    ))
+    Ok(canonical_file)
 }
 
 /// OS actions on an explicit absolute citation must pass the same owning Main
@@ -2943,6 +3040,9 @@ fn legacy_chosen_root_for_session(
     state: &CodeModeState,
     session_id: &str,
 ) -> Option<PathBuf> {
+    if let Ok(Some(session)) = crate::sessions::read_session_workspace_state(paths, session_id) {
+        return session.workspace_root.as_deref().and_then(crate::sessions::canonical_session_root);
+    }
     if let Some(root) = state.workspace_roots.lock().unwrap().get(session_id) {
         return root.clone();
     }
@@ -3558,19 +3658,10 @@ fn collect_status_files(
 /// `git status --porcelain`. Never fabricates line counts for these — the
 /// tree only surfaces the boolean `untracked` marker.
 pub(crate) fn git_untracked_paths(root: &Path) -> Result<std::collections::HashSet<String>, String> {
-    let Some(stdout) = run_git(root, &["status", "--porcelain", "--untracked-files=all"])? else {
+    if !passive_git_available(root).map_err(|error| format!("{error:?}"))? {
         return Ok(std::collections::HashSet::new());
-    };
-    Ok(stdout
-        .lines()
-        .filter_map(|line| {
-            if !line.starts_with("??") {
-                return None;
-            }
-            let path = line.get(3..)?.trim();
-            Some(path.replace('\\', "/"))
-        })
-        .collect())
+    }
+    Ok(git_untracked_paths_for_scope(root, None)?.into_iter().collect())
 }
 
 pub(crate) fn git_branch(root: &Path) -> Result<String, String> {
@@ -3581,21 +3672,12 @@ pub(crate) fn git_branch(root: &Path) -> Result<String, String> {
 }
 
 fn git_diff_stats(root: &Path) -> Result<BTreeMap<String, (u32, u32)>, String> {
-    let Some(stdout) = run_git(root, &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--numstat", "--"])? else {
+    let Some(stdout) = run_git(root, &["diff", "--relative", "--no-ext-diff", "--no-textconv", "HEAD", "--numstat", "-z", "--"])? else {
         return Ok(BTreeMap::new());
     };
-    let mut stats = BTreeMap::new();
-    for line in stdout.lines() {
-        let parts = line.split('\t').collect::<Vec<_>>();
-        if parts.len() < 3 {
-            continue;
-        }
-        let added = parts[0].parse::<u32>().unwrap_or(0);
-        let removed = parts[1].parse::<u32>().unwrap_or(0);
-        let path = parts[2].replace('\\', "/");
-        stats.insert(path, (added, removed));
-    }
-    Ok(stats)
+    Ok(parse_git_numstat(&stdout).into_iter().map(|(path, (added, removed))| {
+        (path, (added.min(u32::MAX as u64) as u32, removed.min(u32::MAX as u64) as u32))
+    }).collect())
 }
 
 fn diff_counts(old_content: &str, new_content: &str) -> (u32, u32) {
@@ -4767,7 +4849,7 @@ mod tests {
     }
 
     #[test]
-    fn user_clicked_worker_citation_reads_main_approved_folder_without_granting_worker_access() {
+    fn user_clicked_citations_open_local_files_and_directories_without_agent_grants() {
         let _roots_guard = crate::path_authority::additional_roots_test_guard();
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
@@ -4776,6 +4858,7 @@ mod tests {
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(&approved).unwrap();
         fs::create_dir_all(&outside).unwrap();
+        write(&project, "src/local.rs", "local source");
         write(&approved, "src/App.css", "table { border-collapse: collapse; }");
         write(&outside, "src/App.css", "secret");
         let paths = CodeDwellerPaths::from_roots(
@@ -4800,11 +4883,31 @@ mod tests {
         );
         assert!(crate::path_authority::list_additional_roots(&worker_id).is_empty(),
             "opening a user citation must not grant the worker Main's folders");
-        assert!(user_citation_target(&paths, &state, &worker_id,
-            &outside.join("src/App.css").to_string_lossy()).is_err(),
-            "the user viewer must still enforce user-approved roots");
+        let outside_file = outside.join("src/App.css");
+        let resolved = user_citation_target(&paths, &state, &worker_id,
+            &outside_file.to_string_lossy()).unwrap();
+        assert_eq!(resolved, outside_file.canonicalize().unwrap());
+        let preview = open_user_citation_target(&resolved, |_| panic!("file must not launch Explorer"))
+            .unwrap().expect("regular file returns a preview");
+        assert!(preview.read_only);
+        assert_eq!(preview.content, "secret");
+        let directory = user_citation_target(&paths, &state, &worker_id, &outside.to_string_lossy()).unwrap();
+        assert!(open_user_citation_target(&directory, |path| {
+            assert_eq!(path, outside.canonicalize().unwrap());
+            Ok(())
+        }).unwrap().is_none(), "directory must route to Explorer, not the file viewer");
+        let relative = user_citation_target(&paths, &state, "sess-user-parent", "src/local.rs").unwrap();
+        assert_eq!(relative, project.join("src/local.rs").canonicalize().unwrap());
+        assert!(path_inside_root(&project.canonicalize().unwrap(), &outside_file.to_string_lossy()).is_err(),
+            "workspace access still rejects a path outside the agent root");
+        assert!(crate::path_authority::list_additional_roots(&worker_id).is_empty());
+        assert_eq!(crate::path_authority::list_additional_roots("sess-user-parent").len(), 1);
         assert!(user_citation_target(&paths, &state, &worker_id, "App.css").is_err());
         assert!(user_citation_target(&paths, &state, "sess-unknown", &target.to_string_lossy()).is_err());
+        assert!(citation_ui_allowed("main"));
+        assert!(citation_ui_allowed("panel-files-test"));
+        assert!(!citation_ui_allowed("panel-browser-test"));
+        assert!(!citation_ui_allowed("agent-test"));
         crate::path_authority::reset_additional_roots_for_tests();
     }
 
@@ -5617,15 +5720,78 @@ line three
     fn temp_repo(label: &str) -> PathBuf {
         let root = temp_dir(label);
         git(&root, &["init", "--initial-branch=main"]);
-        git(&root, &["config", "user.email", "test@example.com"]);
-        git(&root, &["config", "user.name", "Code Dweller Test"]);
-        git(&root, &["config", "commit.gpgsign", "false"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &root, &[("user.email", "test@example.com"), ("user.name", "Code Dweller Test"), ("commit.gpgsign", "false")],
+            |key, value| { git(&root, &["config", key, value]); },
+        );
         write(&root, "src/app.ts", "line one\nline two\n");
         write(&root, "src/util.ts", "util one\n");
         write(&root, "readme.md", "hello\n");
         git(&root, &["add", "."]);
         git(&root, &["commit", "-m", "initial"]);
         root
+    }
+
+    #[test]
+    fn nested_workspace_git_diff_uses_the_same_relative_scope_for_index_and_body() {
+        let root = temp_repo("nested-git-diff");
+        let selected = root.join("src");
+        write(&root, "src/app.ts", "line one\nline two\nthird\n");
+        write(&root, "readme.md", "outside change\n");
+        write(&root, "src/new [literal].txt", "new scoped file\n");
+        write(&root, "outside.txt", "outside untracked\n");
+        let all = git_diff_page_for_scope(&selected, &GitDiffScope::All, Some(64 * 1024), None, &[]).unwrap();
+        assert_eq!(all.file_index.len(), 2, "{:?}", all.file_index);
+        assert!(all.file_index.iter().any(|f| f.path == "app.ts" && f.added_lines == 1));
+        assert!(all.file_index.iter().any(|f| f.path == "new [literal].txt"));
+        assert!(all.diff.contains("diff --git a/app.ts b/app.ts") && all.diff.contains("+third"));
+        assert!(!all.diff.contains("readme.md") && !all.diff.contains("outside.txt"));
+        for file in &all.file_index {
+            let page = git_diff_page_for_scope(&selected, &GitDiffScope::File { path: file.path.clone() }, None, None, &[]).unwrap();
+            assert_eq!(page.file_index.len(), 1);
+            assert_eq!(page.file_index[0].path, file.path);
+            assert_eq!(page.file_index[0].added_lines, file.added_lines);
+            assert_eq!(page.file_index[0].removed_lines, file.removed_lines);
+            assert!(!page.diff.is_empty());
+        }
+        let tree = build_tree(&selected, &BTreeMap::new()).unwrap();
+        assert!(tree.files.iter().all(|f| f.path == "app.ts" || f.path == "new [literal].txt"));
+        assert_eq!(tree.aggregate_added, 1);
+        let status = git_status_for_root(&selected).unwrap();
+        assert_eq!((status.unstaged_count, status.untracked_count), (1, 1));
+        assert_eq!(status.added_lines, Some(2));
+        let action = git_action_state_for_scope(&selected, None, None, true).unwrap();
+        assert!(!action.can_commit && !action.can_push);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nested_workspace_diff_views_and_cross_boundary_renames_stay_scoped() {
+        let root = temp_repo("nested-git-views");
+        let selected = root.join("src");
+        git(&root, &["mv", "readme.md", "src/moved.md"]);
+        write(&root, "src/app.ts", "line one\nline two\nthird\n");
+        git(&root, &["add", "src/app.ts"]);
+        write(&root, "src/util.ts", "util one\nsecond\n");
+        write(&root, "outside.txt", "untracked outside\n");
+        for (view, expected) in [(GitDiffView::Uncommitted, 3), (GitDiffView::Staged, 2), (GitDiffView::Unstaged, 1)] {
+            let all = git_diff_page_for_scope_view(&selected, &GitDiffScope::All, None, None, &[], view, None).unwrap();
+            assert_eq!(all.file_index.len(), expected);
+            assert!(all.file_index.iter().all(|f| !f.path.starts_with("src/") && f.path != "readme.md" && f.path != "outside.txt"));
+            assert!(!all.diff.contains("readme.md") && !all.diff.contains("outside.txt"));
+            for file in &all.file_index {
+                let body = git_diff_page_for_scope_view(&selected, &GitDiffScope::File {path: file.path.clone()}, None, None, &[], view, None).unwrap();
+                assert_eq!(body.file_index.len(), 1);
+                assert_eq!(body.file_index[0].added_lines, file.added_lines);
+                assert_eq!(body.file_index[0].removed_lines, file.removed_lines);
+                assert!(!body.diff.is_empty());
+            }
+        }
+        git(&root, &["commit", "-m", "scoped change"]);
+        let committed = git_diff_page_for_scope_view(&selected, &GitDiffScope::All, None, None, &[], GitDiffView::Committed, None).unwrap();
+        assert_eq!(committed.file_index.len(), 2);
+        assert!(!committed.diff.contains("readme.md") && !committed.diff.contains("outside.txt"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -5639,9 +5805,10 @@ line three
         assert_eq!((tree.aggregate_added, tree.aggregate_removed), (0, 0));
 
         git(&root, &["init", "--initial-branch=main"]);
-        git(&root, &["config", "user.email", "test@example.com"]);
-        git(&root, &["config", "user.name", "Code Dweller Test"]);
-        git(&root, &["config", "commit.gpgsign", "false"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &root, &[("user.email", "test@example.com"), ("user.name", "Code Dweller Test"), ("commit.gpgsign", "false")],
+            |key, value| { git(&root, &["config", key, value]); },
+        );
         git(&root, &["add", "notes.txt"]);
         git(&root, &["commit", "-m", "initial"]);
         assert!(passive_git_available(&root).unwrap());
@@ -5995,6 +6162,7 @@ line three
         crate::sessions::select_session_just_chatting(&paths, session_id).unwrap();
         let state = CodeModeState::default();
 
+        assert!(picker_root_for_session(&paths, &state, Some(session_id)).is_none());
         let resolved = read_only_root(&paths, &state, Some(session_id)).unwrap();
         assert_eq!(normalized(&resolved), normalized(&paths.the_cave));
         let listing = build_directory_listing(&resolved, "").unwrap();
@@ -6003,6 +6171,13 @@ line three
         let status = crate::workspace_assignment::workspace_status_for_session(&paths, session_id).unwrap();
         assert!(status.assignment.is_none(), "browsing must not bind a Main workspace");
         assert!(!status.policy.unwrap().bound);
+
+        crate::workspace_assignment::bind_session_for_project_operation(
+            &paths, session_id, Some(&paths.the_cave.to_string_lossy()),
+            crate::workspace_assignment::ProjectOperation::MainTurn,
+        ).unwrap();
+        assert!(picker_root_for_session(&paths, &state, Some(session_id)).is_none());
+        assert_eq!(normalized(&read_only_root(&paths, &state, Some(session_id)).unwrap()), normalized(&paths.the_cave));
 
         let _ = fs::remove_dir_all(data_root);
         let _ = fs::remove_dir_all(source_root);
@@ -7149,9 +7324,10 @@ line three
     fn git_action_state_supports_the_first_commit_without_writing_on_read() {
         let root = temp_dir("git-first-commit");
         git(&root, &["init", "--initial-branch=main"]);
-        git(&root, &["config", "user.name", "Test"]);
-        git(&root, &["config", "user.email", "test@example.com"]);
-        git(&root, &["config", "commit.gpgsign", "false"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &root, &[("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")],
+            |key, value| { git(&root, &["config", key, value]); },
+        );
         write(&root, "first.txt", "one\ntwo\n");
         let state = git_action_state_for_root(&root).unwrap();
         assert_eq!(state.status.current_branch, "main");
@@ -8241,9 +8417,10 @@ line three
     fn git_human_review_supports_staged_first_commit_with_unstaged_work_preserved() {
         let root = temp_dir("git-human-review-first-commit");
         git(&root, &["init", "--initial-branch=main"]);
-        git(&root, &["config", "user.email", "test@example.com"]);
-        git(&root, &["config", "user.name", "Code Dweller Test"]);
-        git(&root, &["config", "commit.gpgsign", "false"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &root, &[("user.email", "test@example.com"), ("user.name", "Code Dweller Test"), ("commit.gpgsign", "false")],
+            |key, value| { git(&root, &["config", key, value]); },
+        );
         let session_id = "sess-human-first-commit";
         let paths = session_git_paths(&root, "git-human-first-commit", session_id);
         write(&root, "notes.txt", "staged first line\n");
@@ -8390,7 +8567,7 @@ pub(crate) fn git_diff_page_for_scope_view(
         .map_err(CommandError::GitFailed)?;
 
     if matches!(scope, GitDiffScope::File { .. }) {
-        let Some(descriptor) = descriptors.first() else {
+        let Some(descriptor) = descriptors.iter().find(|descriptor| Some(descriptor.path.as_str()) == path.as_deref()) else {
             return Ok(WorkspaceGitDiff {
                 scope_kind: scope_kind.to_string(),
                 view: view.name().to_owned(),
@@ -8577,7 +8754,7 @@ fn git_diff_file_descriptors_view(
     } else {
         git_diff_view_args(root, view, &head_oid)?
     };
-    let mut name_status_args = vec!["diff".to_string(), "--no-ext-diff".to_string()];
+    let mut name_status_args = vec!["diff".to_string(), "--relative".to_string(), "--no-ext-diff".to_string(), "--no-textconv".to_string()];
     if matches!(view, GitDiffView::Unstaged | GitDiffView::Staged) {
         name_status_args.push("--no-renames".to_string());
     } else if matches!(view, GitDiffView::Uncommitted) {
@@ -8589,17 +8766,18 @@ fn git_diff_file_descriptors_view(
     name_status_args.extend(compare.iter().cloned());
     name_status_args.extend(["--name-status", "-z", "--"].iter().map(|value| value.to_string()));
     if let Some(path) = path {
-        name_status_args.push(path.to_string());
+        name_status_args.push(literal_git_pathspec(path));
     }
     let name_status = if initial && matches!(view, GitDiffView::Uncommitted) {
         let mut args = vec!["ls-files", "--cached", "-z", "--"];
-        if let Some(path) = path { args.push(path); }
+        let literal = path.map(literal_git_pathspec);
+        if let Some(path) = literal.as_deref() { args.push(path); }
         run_git_checked(root, &args)?.split('\0').filter(|path| !path.is_empty() && root.join(path).is_file())
             .map(|path| format!("A\0{path}\0")).collect::<String>()
     } else { run_git_checked(root, &name_status_args.iter().map(String::as_str).collect::<Vec<_>>())? };
     let mut descriptors = parse_git_name_status(&name_status);
 
-    let mut numstat_args = vec!["diff".to_string(), "--no-ext-diff".to_string()];
+    let mut numstat_args = vec!["diff".to_string(), "--relative".to_string(), "--no-ext-diff".to_string(), "--no-textconv".to_string()];
     if matches!(view, GitDiffView::Unstaged | GitDiffView::Staged) {
         numstat_args.push("--no-renames".to_string());
     } else if matches!(view, GitDiffView::Uncommitted) {
@@ -8608,7 +8786,7 @@ fn git_diff_file_descriptors_view(
     numstat_args.extend(compare.iter().cloned());
     numstat_args.extend(["--numstat", "-z", "--"].iter().map(|value| value.to_string()));
     if let Some(path) = path {
-        numstat_args.push(path.to_string());
+        numstat_args.push(literal_git_pathspec(path));
     }
     let stats = if initial && matches!(view, GitDiffView::Uncommitted) {
         HashMap::new()
@@ -8844,6 +9022,12 @@ fn materialize_git_diff_view(root: &Path, descriptor: &GitDiffFileDescriptor, he
         command.args(["--no-index", "--no-color", "--", "/dev/null"]);
         command.arg(&descriptor.path);
     } else {
+        command.arg("--relative");
+        if matches!(view, GitDiffView::Unstaged | GitDiffView::Staged) {
+            command.arg("--no-renames");
+        } else if matches!(view, GitDiffView::Uncommitted) {
+            command.arg("--find-renames");
+        }
         command.args(git_diff_view_args(root, view, head_oid)?);
         command.args(["--no-color", "--"]);
         command.arg(literal_git_pathspec(&descriptor.path));
@@ -9323,10 +9507,9 @@ pub(crate) fn git_diff_for_scope_excluding_paths(
         GitDiffScope::All => ("all", None),
     };
     let head_oid = run_git_checked(root, &["rev-parse", "HEAD"]).map_err(CommandError::GitFailed)?.trim().to_string();
-    let mut args = vec!["diff", head_oid.as_str(), "--no-color", "--"];
-    if let Some(path) = path.as_deref() {
-        args.push(path);
-    }
+    let mut args = vec!["diff", "--relative", head_oid.as_str(), "--no-color", "--"];
+    let literal = path.as_deref().map(literal_git_pathspec);
+    if let Some(path) = literal.as_deref() { args.push(path); }
     let mut diff = run_git_checked(root, &args).map_err(CommandError::GitFailed)?;
     for untracked_path in git_untracked_paths_for_scope(root, path.as_deref())
         .map_err(CommandError::GitFailed)?
@@ -9368,9 +9551,8 @@ pub(crate) fn git_diff_for_scope_excluding_paths(
 /// and other valid path characters intact.
 fn git_untracked_paths_for_scope(root: &Path, path: Option<&str>) -> Result<Vec<String>, String> {
     let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
-    if let Some(path) = path {
-        args.push(path);
-    }
+    let literal = path.map(literal_git_pathspec);
+    if let Some(path) = literal.as_deref() { args.push(path); }
     let stdout = run_git_checked(root, &args)?;
     Ok(stdout
         .split('\0')
@@ -9380,8 +9562,14 @@ fn git_untracked_paths_for_scope(root: &Path, path: Option<&str>) -> Result<Vec<
 }
 
 fn git_status_core_for_root(root: &Path) -> CommandResult<WorkspaceGitStatus> {
+    git_status_core(root, false)
+}
+
+fn git_status_core(root: &Path, scoped: bool) -> CommandResult<WorkspaceGitStatus> {
     ensure_git_repo(root)?;
-    let raw = run_git_checked(root, &["status", "--porcelain=v2", "--branch"])
+    let mut args = vec!["status", "--porcelain=v2", "--branch"];
+    if scoped { args.extend(["--", "."]); }
+    let raw = run_git_checked(root, &args)
         .map_err(CommandError::GitFailed)?;
     let mut current_branch = String::new();
     let mut detached = false;
@@ -9444,7 +9632,7 @@ fn git_status_core_for_root(root: &Path) -> CommandResult<WorkspaceGitStatus> {
 }
 
 pub(crate) fn git_status_for_root(root: &Path) -> CommandResult<WorkspaceGitStatus> {
-    let mut status = git_status_core_for_root(root)?;
+    let mut status = git_status_core(root, true)?;
     let (_, files) = git_diff_file_descriptors(root, None, &[], false).map_err(CommandError::GitFailed)?;
     status.added_lines = Some(files.iter().map(|file| file.added_lines).sum());
     status.removed_lines = Some(files.iter().map(|file| file.removed_lines).sum());
@@ -10216,12 +10404,14 @@ fn git_action_state_for_scope(
     let (_, descriptors) =
         git_diff_file_descriptors(root, None, &[], true).map_err(CommandError::GitFailed)?;
     let cached = parse_git_numstat(
-        &run_git_checked(root, &["diff", "--cached", "--numstat", "-z", "--"])
+        &run_git_checked(root, &["diff", "--relative", "--no-ext-diff", "--no-textconv", "--cached", "--numstat", "-z", "--"])
             .map_err(CommandError::GitFailed)?,
     );
     // A porcelain rename record carries two paths, but committing only its
     // destination silently leaves the source deletion behind. Expose both
     // sides as independently reviewable changes so selection is exact.
+    let prefix = run_git_checked(root, &["rev-parse", "--show-prefix"]).map_err(CommandError::GitFailed)?;
+    let prefix = prefix.trim_end_matches(['\r', '\n']);
     let raw = run_git_checked(root, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
         .map_err(CommandError::GitFailed)?;
     let mut parts = raw.split('\0').filter(|part| !part.is_empty());
@@ -10240,8 +10430,10 @@ fn git_action_state_for_scope(
             || y == b'U'
             || (x == b'A' && y == b'A')
             || (x == b'D' && y == b'D');
-        let path = record[3..].replace('\\', "/");
-        flags.insert(path, (x != b' ' && x != b'?', y != b' ' || x == b'?'));
+        let repo_path = record[3..].replace('\\', "/");
+        let Some(path) = repo_path.strip_prefix(prefix) else { continue; };
+        if path.is_empty() { continue; }
+        flags.insert(path.to_string(), (x != b' ' && x != b'?', y != b' ' || x == b'?'));
         if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
             parts.next();
         }

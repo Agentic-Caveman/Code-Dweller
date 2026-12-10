@@ -125,7 +125,7 @@ function authorizedFileActions(target: WorkspaceFileTarget | CodeEditorTarget, o
       id: "reveal", label: "Reveal in Explorer", icon: FolderOpen, category: "workspace", order,
       requiredAuthority: "workspace.read", enabled, disabledReason: enabled ? undefined : "Workspace actions need an active session.",
       run: async () => { const path = await resolvePath();
-        if (path.additional) await codeModeActOnUserCitationFile(path.absolute, sessionId!, "reveal");
+        if (path.additional || (target.kind === "workspace-file" && target.source === "reference")) await codeModeActOnUserCitationFile(path.absolute, sessionId!, "reveal");
         else await codeModeRevealWorkspacePath(path.relative, sessionId);
       },
     }),
@@ -133,7 +133,7 @@ function authorizedFileActions(target: WorkspaceFileTarget | CodeEditorTarget, o
       id: "open-default", label: "Open in default app", icon: ExternalLink, category: "workspace", order: order + 1,
       requiredAuthority: "workspace.read", enabled, disabledReason: enabled ? undefined : "Workspace actions need an active session.",
       run: async () => { const path = await resolvePath();
-        if (path.additional) await codeModeActOnUserCitationFile(path.absolute, sessionId!, "open-default");
+        if (path.additional || (target.kind === "workspace-file" && target.source === "reference")) await codeModeActOnUserCitationFile(path.absolute, sessionId!, "open-default");
         else await codeModeOpenWorkspaceFileDefault(path.relative, sessionId);
       },
     }),
@@ -195,10 +195,8 @@ function workspaceFileActions(target: WorkspaceFileTarget): ContextMenuActionDes
       run: async () => {
         if (!sessionId || !chat) throw new Error("This file has no owning chat to receive its context.");
         const path = await authorizedSourcePath(target.path, sessionId);
+        const file = await codeModeReadUserCitationFile(path.absolute, sessionId);
         await navigator.clipboard.writeText(`@${path.relative}`);
-        const file = path.additional
-          ? await codeModeReadUserCitationFile(path.absolute, sessionId)
-          : await codeModeReadWorkspaceFile(path.relative, sessionId);
         if (file.tooLarge) throw new Error("Cited file is too large to attach to the composer.");
         await chat.getState().addSmartPasteAttachment(file.content, path.relative.split(/[\\/]/).pop() ?? path.relative);
       },

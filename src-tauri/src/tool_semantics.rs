@@ -25,8 +25,7 @@ use std::collections::HashMap;
 const MAX_DIFF_CHARS: usize = 20_000;
 /// Context lines carried around each change run in the unified diff.
 const DIFF_CONTEXT_LINES: usize = 2;
-/// LCS guard: beyond this many changed-region lines per side, hunks are
-/// skipped (counts only) rather than paying O(n*m) on a huge rewrite.
+/// Use the small dynamic-programming matrix only for bounded middles.
 const MAX_LCS_LINES: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,10 +165,8 @@ fn diff_lines(old_lines: &[&str], new_lines: &[&str]) -> (u32, u32, Option<Strin
         return (0, 0, None, false);
     }
 
-    // Rendering may intentionally fall back to a coarse replacement body for
-    // an oversized changed middle, but counts must never inherit that
-    // approximation. Keep the visual bound separate from exact edit metrics.
-    let (added, removed) = line_diff_counts(old_lines, new_lines);
+    // Count the very same edit operations that are rendered.
+    let (added, removed) = diff_op_counts(&ops);
 
     let body = render_unified(old_lines, new_lines, prefix, &ops);
     let sanitized = sanitize_content(&body);
@@ -183,68 +180,8 @@ fn diff_lines(old_lines: &[&str], new_lines: &[&str]) -> (u32, u32, Option<Strin
 }
 
 pub(crate) fn line_diff_counts(old_lines: &[&str], new_lines: &[&str]) -> (u32, u32) {
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix < old_lines.len() - prefix
-        && suffix < new_lines.len() - prefix
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
-    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
-    if old_mid.is_empty() {
-        return (new_mid.len() as u32, 0);
-    }
-    if new_mid.is_empty() {
-        return (0, old_mid.len() as u32);
-    }
-    if old_mid.len() <= MAX_LCS_LINES && new_mid.len() <= MAX_LCS_LINES {
-        let (_, ops) = line_diff_ops(old_lines, new_lines);
-        return diff_op_counts(&ops);
-    }
-
-    // Hunt-Szymanski gives the exact LCS length without allocating the
-    // O(n*m) matrix the renderer deliberately avoids. Its position index is
-    // linear in the new side; sparse code/text edits stay fast even for tens
-    // of thousands of lines.
-    let lcs = exact_lcs_len_hunt_szymanski(old_mid, new_mid);
-    (
-        new_mid.len().saturating_sub(lcs) as u32,
-        old_mid.len().saturating_sub(lcs) as u32,
-    )
-}
-
-fn exact_lcs_len_hunt_szymanski(old_lines: &[&str], new_lines: &[&str]) -> usize {
-    let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (index, line) in new_lines.iter().copied().enumerate() {
-        positions.entry(line).or_default().push(index);
-    }
-
-    // Longest increasing subsequence over matching positions. Matching
-    // positions for each old line are visited in reverse so one old line
-    // cannot advance the subsequence more than once.
-    let mut tails = Vec::<usize>::new();
-    for line in old_lines.iter().copied() {
-        let Some(matches) = positions.get(line) else {
-            continue;
-        };
-        for &position in matches.iter().rev() {
-            let slot = tails.partition_point(|&tail| tail < position);
-            if slot == tails.len() {
-                tails.push(position);
-            } else {
-                tails[slot] = position;
-            }
-        }
-    }
-    tails.len()
+    let (_, ops) = line_diff_ops(old_lines, new_lines);
+    diff_op_counts(&ops)
 }
 
 fn line_diff_ops(old_lines: &[&str], new_lines: &[&str]) -> (usize, Vec<DiffOp>) {
@@ -272,15 +209,8 @@ fn line_diff_ops(old_lines: &[&str], new_lines: &[&str]) -> (usize, Vec<DiffOp>)
         return (prefix, Vec::new());
     }
 
-    // Ops over the middle window: true = kept (context), else add/remove.
     let ops = if old_mid.len() > MAX_LCS_LINES || new_mid.len() > MAX_LCS_LINES {
-        // Rewrite too large for LCS: treat the whole middle as replaced. Counts
-        // are exact for that interpretation; the diff body is still rendered
-        // (and will usually hit the char cap).
-        let mut ops = Vec::with_capacity(old_mid.len() + new_mid.len());
-        ops.extend(std::iter::repeat_n(DiffOp::Remove, old_mid.len()));
-        ops.extend(std::iter::repeat_n(DiffOp::Add, new_mid.len()));
-        ops
+        large_lcs_ops(old_mid, new_mid)
     } else {
         lcs_ops(old_mid, new_mid)
     };
@@ -336,167 +266,152 @@ fn lcs_ops(old: &[&str], new: &[&str]) -> Vec<DiffOp> {
     ops
 }
 
-/// Render `ops` (which cover the changed middle window starting at line
-/// `prefix`) as a unified diff with `DIFF_CONTEXT_LINES` of context, using the
-/// full line arrays so context outside the window is available.
-fn render_unified(
-    old_lines: &[&str],
-    new_lines: &[&str],
-    prefix: usize,
-    ops: &[DiffOp],
-) -> String {
-    // Expand ops to (op, old_index, new_index) rows over the middle window.
-    struct Row {
-        op: DiffOp,
-        old_index: Option<usize>,
-        new_index: Option<usize>,
+/// Exact large-region alignment. Sparse matching uses Hunt-Szymanski
+/// reconstruction; dense matching uses a linear-space LCS reconstruction to
+/// avoid retaining a quadratic number of match nodes. Neither invents edits.
+fn large_lcs_ops(old: &[&str], new: &[&str]) -> Vec<DiffOp> {
+    let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (j, line) in new.iter().copied().enumerate() {
+        positions.entry(line).or_default().push(j);
     }
-    let mut rows = Vec::with_capacity(ops.len());
-    let mut oi = prefix;
-    let mut ni = prefix;
-    for op in ops {
-        match op {
-            DiffOp::Keep => {
-                rows.push(Row {
-                    op: *op,
-                    old_index: Some(oi),
-                    new_index: Some(ni),
-                });
-                oi += 1;
-                ni += 1;
-            }
-            DiffOp::Remove => {
-                rows.push(Row {
-                    op: *op,
-                    old_index: Some(oi),
-                    new_index: None,
-                });
-                oi += 1;
-            }
-            DiffOp::Add => {
-                rows.push(Row {
-                    op: *op,
-                    old_index: None,
-                    new_index: Some(ni),
-                });
-                ni += 1;
+    let pairs = old.iter().fold(0usize, |sum, line| {
+        sum.saturating_add(positions.get(line).map_or(0, Vec::len))
+    });
+    let mut matches = Vec::new();
+    if pairs <= 2_000_000 {
+        // Each tail points to an immutable predecessor chain. Reverse traversal
+        // of positions ensures one old line cannot match multiple new lines.
+        let mut tails: Vec<usize> = Vec::new();
+        let mut nodes: Vec<(usize, usize, Option<usize>)> = Vec::new();
+        for (i, line) in old.iter().enumerate() {
+            if let Some(indices) = positions.get(line) {
+                for &j in indices.iter().rev() {
+                    let slot = tails.partition_point(|&node| nodes[node].1 < j);
+                    if slot < tails.len() && nodes[tails[slot]].1 == j {
+                        continue;
+                    }
+                    let prev = slot.checked_sub(1).map(|k| tails[k]);
+                    let node = nodes.len();
+                    nodes.push((i, j, prev));
+                    if slot == tails.len() { tails.push(node); } else { tails[slot] = node; }
+                }
             }
         }
+        let mut next = tails.last().copied();
+        while let Some(node) = next {
+            let (i, j, prev) = nodes[node];
+            matches.push((i, j));
+            next = prev;
+        }
+        matches.reverse();
+    } else {
+        drop(positions);
+        dense_lcs_matches(old, new, 0, 0, &mut matches);
     }
+    let mut ops = Vec::with_capacity(old.len() + new.len());
+    let (mut i, mut j) = (0, 0);
+    for (oi, nj) in matches {
+        ops.extend(std::iter::repeat_n(DiffOp::Remove, oi - i));
+        ops.extend(std::iter::repeat_n(DiffOp::Add, nj - j));
+        ops.push(DiffOp::Keep);
+        i = oi + 1;
+        j = nj + 1;
+    }
+    ops.extend(std::iter::repeat_n(DiffOp::Remove, old.len() - i));
+    ops.extend(std::iter::repeat_n(DiffOp::Add, new.len() - j));
+    ops
+}
 
-    // Group change runs into hunks with context, merging runs whose context
-    // regions touch or overlap.
-    let change_positions: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.op != DiffOp::Keep)
-        .map(|(index, _)| index)
+/// Last DP row, optionally scanning both inputs backwards.
+fn lcs_row(old: &[&str], new: &[&str], reverse: bool) -> Vec<usize> {
+    let mut row = vec![0usize; new.len() + 1];
+    for i in 0..old.len() {
+        let a = old[if reverse { old.len() - 1 - i } else { i }];
+        let mut diagonal = 0;
+        for j in 0..new.len() {
+            let b = new[if reverse { new.len() - 1 - j } else { j }];
+            let previous = row[j + 1];
+            row[j + 1] = if a == b { diagonal + 1 } else { previous.max(row[j]) };
+            diagonal = previous;
+        }
+    }
+    row
+}
+
+fn dense_lcs_matches(old: &[&str], new: &[&str], oi: usize, nj: usize, out: &mut Vec<(usize, usize)>) {
+    let prefix = old.iter().zip(new).take_while(|(a,b)| a == b).count();
+    out.extend((0..prefix).map(|k| (oi + k, nj + k)));
+    let (old, new) = (&old[prefix..], &new[prefix..]);
+    let (oi, nj) = (oi + prefix, nj + prefix);
+    let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a,b)| a == b).count();
+    let (a, b) = (&old[..old.len()-suffix], &new[..new.len()-suffix]);
+    if !a.is_empty() && !b.is_empty() {
+        if a.len() == 1 {
+            if let Some(j) = b.iter().position(|line| *line == a[0]) { out.push((oi, nj + j)); }
+        } else {
+            let mid = a.len() / 2;
+            let left = lcs_row(&a[..mid], b, false);
+            let right = lcs_row(&a[mid..], b, true);
+            let split = (0..=b.len()).max_by_key(|&j| left[j] + right[b.len()-j]).unwrap();
+            drop(left);
+            drop(right);
+            dense_lcs_matches(&a[..mid], &b[..split], oi, nj, out);
+            dense_lcs_matches(&a[mid..], &b[split..], oi + mid, nj + split, out);
+        }
+    }
+    out.extend((0..suffix).map(|k| (oi + a.len() + k, nj + b.len() + k)));
+}
+
+/// Unsanitized unified diff for session-owned evidence. The caller applies its
+/// existing byte cap; tool semantics separately applies its existing redaction.
+pub(crate) fn unified_line_diff(old: &[&str], new: &[&str]) -> String {
+    let (prefix, ops) = line_diff_ops(old, new);
+    render_unified(old, new, prefix, &ops)
+}
+
+/// Render actual change runs with two lines of context on both sides. Track
+/// both cursors independently, including insertions/deletions at hunk edges.
+fn render_unified(old: &[&str], new: &[&str], prefix: usize, middle: &[DiffOp]) -> String {
+    if middle.is_empty() { return String::new(); }
+    let before = prefix.min(DIFF_CONTEXT_LINES);
+    let consumed_old = middle.iter().filter(|&&op| op != DiffOp::Add).count();
+    let after = (old.len() - prefix - consumed_old).min(DIFF_CONTEXT_LINES);
+    let ops: Vec<_> = std::iter::repeat_n(DiffOp::Keep, before)
+        .chain(middle.iter().copied())
+        .chain(std::iter::repeat_n(DiffOp::Keep, after))
         .collect();
-    if change_positions.is_empty() {
-        return String::new();
-    }
-
-    let mut hunks: Vec<(usize, usize)> = Vec::new(); // inclusive row ranges
-    for &pos in &change_positions {
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for (pos, op) in ops.iter().enumerate() {
+        if *op == DiffOp::Keep { continue; }
         let start = pos.saturating_sub(DIFF_CONTEXT_LINES);
-        let end = (pos + DIFF_CONTEXT_LINES).min(rows.len() - 1);
+        let end = (pos + DIFF_CONTEXT_LINES + 1).min(ops.len());
         match hunks.last_mut() {
-            Some((_, last_end)) if start <= *last_end + 1 => *last_end = (*last_end).max(end),
+            Some((_, last_end)) if start <= *last_end => *last_end = (*last_end).max(end),
             _ => hunks.push((start, end)),
         }
     }
-
     let mut out = String::new();
+    let (mut oi, mut nj, mut cursor) = (prefix - before, prefix - before, 0);
     for (start, end) in hunks {
-        // Leading context can extend before the middle window into the common
-        // prefix; that context lives in the full arrays.
-        let extra_before = if start == 0 {
-            DIFF_CONTEXT_LINES.min(prefix)
-        } else {
-            0
-        };
-        let first = &rows[start];
-        let old_start = first
-            .old_index
-            .or(first.new_index)
-            .unwrap_or(prefix)
-            .saturating_sub(extra_before);
-        let new_start = first
-            .new_index
-            .or(first.old_index)
-            .unwrap_or(prefix)
-            .saturating_sub(extra_before);
-
-        let mut old_count = 0usize;
-        let mut new_count = 0usize;
-        let mut body = String::new();
-        for offset in 0..extra_before {
-            let line = old_lines[old_start + offset];
-            body.push(' ');
-            body.push_str(line);
-            body.push('\n');
-            old_count += 1;
-            new_count += 1;
+        for op in &ops[cursor..start] {
+            oi += usize::from(*op != DiffOp::Add);
+            nj += usize::from(*op != DiffOp::Remove);
         }
-        let mut trailing_context_budget = None;
-        for row in &rows[start..=end] {
-            match row.op {
-                DiffOp::Keep => {
-                    body.push(' ');
-                    body.push_str(old_lines[row.old_index.unwrap()]);
-                    body.push('\n');
-                    old_count += 1;
-                    new_count += 1;
-                }
-                DiffOp::Remove => {
-                    body.push('-');
-                    body.push_str(old_lines[row.old_index.unwrap()]);
-                    body.push('\n');
-                    old_count += 1;
-                }
-                DiffOp::Add => {
-                    body.push('+');
-                    body.push_str(new_lines[row.new_index.unwrap()]);
-                    body.push('\n');
-                    new_count += 1;
-                }
+        let old_count = ops[start..end].iter().filter(|&&op| op != DiffOp::Add).count();
+        let new_count = ops[start..end].iter().filter(|&&op| op != DiffOp::Remove).count();
+        // Unified diff uses the preceding line as the anchor for empty ranges.
+        out.push_str(&format!("@@ -{},{} +{},{} @@\n",
+            oi + usize::from(old_count > 0), old_count,
+            nj + usize::from(new_count > 0), new_count));
+        for op in &ops[start..end] {
+            match op {
+                DiffOp::Keep => { out.push(' '); out.push_str(old[oi]); oi += 1; nj += 1; }
+                DiffOp::Remove => { out.push('-'); out.push_str(old[oi]); oi += 1; }
+                DiffOp::Add => { out.push('+'); out.push_str(new[nj]); nj += 1; }
             }
+            out.push('\n');
         }
-        // Trailing context from the common suffix when the hunk reaches the end
-        // of the middle window.
-        if end == rows.len() - 1 {
-            let last = &rows[end];
-            let next_old = last.old_index.map(|i| i + 1).unwrap_or_else(|| {
-                // Pure-add tail: old side resumes right after the last consumed old line.
-                rows[..=end]
-                    .iter()
-                    .rev()
-                    .find_map(|row| row.old_index.map(|i| i + 1))
-                    .unwrap_or(prefix)
-            });
-            trailing_context_budget = Some(next_old);
-        }
-        if let Some(next_old) = trailing_context_budget {
-            let mut taken = 0usize;
-            while taken < DIFF_CONTEXT_LINES && next_old + taken < old_lines.len() {
-                let line = old_lines[next_old + taken];
-                body.push(' ');
-                body.push_str(line);
-                body.push('\n');
-                old_count += 1;
-                new_count += 1;
-                taken += 1;
-            }
-        }
-
-        out.push_str(&format!(
-            "@@ -{},{} +{},{} @@\n",
-            old_start + 1,
-            old_count,
-            new_start + 1,
-            new_count
-        ));
-        out.push_str(&body);
+        cursor = end;
     }
     out
 }
@@ -641,8 +556,7 @@ mod tests {
         let old_lines = old.iter().map(String::as_str).collect::<Vec<_>>();
         let new_lines = new.iter().map(String::as_str).collect::<Vec<_>>();
 
-        // Rendering may use a bounded replacement body, but the numeric count
-        // must still preserve the one real shared line.
+        // Both the numeric count and preview must preserve the shared line.
         assert_eq!(
             line_diff_counts(&old_lines, &new_lines),
             (MAX_LCS_LINES as u32, MAX_LCS_LINES as u32)
@@ -662,6 +576,56 @@ mod tests {
         let old_lines = old.lines().collect::<Vec<_>>();
         let new_lines = new.lines().collect::<Vec<_>>();
         assert_eq!(line_diff_counts(&old_lines, &new_lines), (18, 0));
+    }
+
+    #[test]
+    fn large_sparse_hunks_preserve_exact_counts_and_coordinates() {
+        let old: String = (1..=5000).map(|i| format!("line{i}\n")).collect();
+        let new = old.replace("line5\n", "inserted\nline5\n")
+            .replace("line4500\nline4501\n", "replacement\n");
+        let view = edit("large.txt", Some(&old), &new);
+        assert_eq!((view.added, view.removed), (2, 2));
+        let diff = view.diff.unwrap();
+        assert_eq!(diff.lines().filter(|l| l.starts_with('+')).count(), 2);
+        assert_eq!(diff.lines().filter(|l| l.starts_with('-')).count(), 2);
+        assert!(diff.contains("@@ -3,4 +3,5 @@"), "{diff}");
+        assert!(diff.contains("@@ -4498,6 +4499,5 @@"), "{diff}");
+        assert!(!diff.contains("line2000"));
+    }
+
+    #[test]
+    fn large_dense_alignment_preserves_repeated_lines() {
+        let old = "first old\n".to_string() + &"repeat\n".repeat(2100) + "last old\n";
+        let new = "first new\n".to_string() + &"repeat\n".repeat(2100) + "last new\n";
+        let view = edit("dense.txt", Some(&old), &new);
+        assert_eq!((view.added, view.removed), (2, 2));
+        let diff = view.diff.unwrap();
+        assert_eq!(diff.lines().filter(|l| l.starts_with('+')).count(), 2);
+        assert_eq!(diff.lines().filter(|l| l.starts_with('-')).count(), 2);
+        assert_eq!(diff.matches("@@ -").count(), 2);
+    }
+
+    #[test]
+    fn exact_large_alignment_matches_small_dp_for_repeated_sequences() {
+        for a in 0..64 {
+            for b in 0..64 {
+                let old: Vec<_> = (0..6).map(|i| if a & (1 << i) == 0 { "x" } else { "y" }).collect();
+                let new: Vec<_> = (0..6).map(|i| if b & (1 << i) == 0 { "x" } else { "y" }).collect();
+                let expected = diff_op_counts(&lcs_ops(&old, &new));
+                assert_eq!(diff_op_counts(&large_lcs_ops(&old, &new)), expected);
+                let mut matches = Vec::new();
+                dense_lcs_matches(&old, &new, 0, 0, &mut matches);
+                assert_eq!(matches.len(), old.len() - expected.1 as usize);
+                assert!(matches.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1));
+                assert!(matches.iter().all(|&(i,j)| old[i] == new[j]));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_length_ranges_use_correct_unified_anchors() {
+        assert_eq!(unified_line_diff(&[], &["new"]), "@@ -0,0 +1,1 @@\n+new\n");
+        assert_eq!(unified_line_diff(&["old"], &[]), "@@ -1,1 +0,0 @@\n-old\n");
     }
 
     #[test]
@@ -697,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn giant_rewrite_skips_lcs_but_keeps_counts() {
+    fn giant_rewrite_keeps_exact_counts() {
         let old: String = (0..MAX_LCS_LINES + 10).map(|i| format!("old{i}\n")).collect();
         let new: String = (0..MAX_LCS_LINES + 10).map(|i| format!("new{i}\n")).collect();
         let view = edit("big.txt", Some(&old), &new);

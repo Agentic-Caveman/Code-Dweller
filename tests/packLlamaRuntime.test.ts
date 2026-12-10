@@ -13,6 +13,7 @@ const names = [
   ...["x64", "sse42", "sandybridge", "haswell", "skylakex", "cannonlake", "cascadelake", "icelake", "alderlake"].map((v) => `ggml-cpu-${v}.dll`),
   "LICENSE.llama.cpp.txt", "LICENSE-NVIDIA-CUDA", "LICENSE-NVIDIA-CCCL", "LICENSE-NVIDIA-NVTX", "vcomp140.dll",
   "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+  "LICENSE-MICROSOFT-VC-RUNTIME.txt", "THIRD-PARTY-RUNTIME-NOTICES.txt",
 ];
 
 function fixture(run: (args: { src: string; root: string; pack: (...extra: string[]) => ReturnType<typeof spawnSync> }) => void) {
@@ -23,6 +24,7 @@ function fixture(run: (args: { src: string; root: string; pack: (...extra: strin
     mkdirSync(join(root, "scripts"));
     const script = join(root, "scripts", "pack-llama-runtime.mjs");
     copyFileSync(resolve(import.meta.dir, "../scripts/pack-llama-runtime.mjs"), script);
+    copyFileSync(resolve(import.meta.dir, "../scripts/runtime-license-policy.mjs"), join(root, "scripts", "runtime-license-policy.mjs"));
     for (const name of names) writeFileSync(join(src, name), `fixture ${name}`);
     writeFileSync(join(root, "cuda.manifest.json"), JSON.stringify({ upstreamTag: "b12815", upstreamCommit: sourceCommit }));
     writeFileSync(join(src, "placement-management.json"), JSON.stringify({
@@ -81,4 +83,12 @@ test("b12815 packaging rejects a missing required Visual C++ runtime", () => fix
   const result = pack();
   expect(result.status).not.toBe(0);
   expect(result.stderr.toString()).toContain("vcruntime140_1.dll");
+}));
+
+// The production packer must reject incomplete notices even with otherwise valid capability receipts.
+test("packaging rejects a missing runtime vendor notice", () => fixture(({ src, pack }) => {
+  rmSync(join(src, "LICENSE-MICROSOFT-VC-RUNTIME.txt"));
+  const result = pack();
+  expect(result.status).not.toBe(0);
+  expect(result.stderr.toString()).toContain("LICENSE-MICROSOFT-VC-RUNTIME.txt");
 }));

@@ -119,10 +119,11 @@ export function useDependencyInstall(componentId: string) {
   /** The same lifecycle action for every registered managed component.
    * Installer-specific steps stay in Rust; no card chooses a package manager.
    * A rejected command has to terminate the optimistic spinner immediately. */
-  const install = useCallback(async () => {
+  const install = useCallback(async (runtimeVendorTermsAcceptedSha256?: string) => {
     beginInstall();
     try {
-      await installDependency(componentId);
+      if (runtimeVendorTermsAcceptedSha256 === undefined) await installDependency(componentId);
+      else await installDependency(componentId, runtimeVendorTermsAcceptedSha256);
     } catch (error) {
       setProgress({
         component: componentId,

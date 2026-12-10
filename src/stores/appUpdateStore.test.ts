@@ -4,9 +4,10 @@ const mocks = vi.hoisted(() => ({
   check: vi.fn(),
   getVersion: vi.fn(async () => "0.1.0"),
   relaunch: vi.fn(async () => undefined),
+  invoke: vi.fn(),
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true }));
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: mocks.getVersion }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: mocks.check }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: mocks.relaunch }));
@@ -15,9 +16,11 @@ import { useAppUpdateStore } from "./appUpdateStore";
 
 beforeEach(() => {
   mocks.check.mockReset();
+  mocks.getVersion.mockReset().mockResolvedValue("0.1.0");
   mocks.relaunch.mockClear();
+  mocks.invoke.mockReset().mockResolvedValue("packaged");
   useAppUpdateStore.setState({
-    phase: "idle", currentVersion: null, availableVersion: null,
+    phase: "idle", updateMode: null, currentVersion: null, availableVersion: null,
     notes: null, error: null, downloaded: 0, total: null, dismissedVersion: null,
     lastCheckAt: null,
   });
@@ -25,6 +28,41 @@ beforeEach(() => {
 });
 
 describe("app update lifecycle", () => {
+  it("announces a newer release for source builds without retaining or installing its artifact", async () => {
+    mocks.invoke.mockResolvedValue("source");
+    const update = { version: "0.2.0", body: "Fixes", close: vi.fn(), downloadAndInstall: vi.fn() };
+    mocks.check.mockResolvedValueOnce(update).mockRejectedValueOnce(new Error("offline"));
+    await useAppUpdateStore.getState().checkForUpdates(true);
+    expect(useAppUpdateStore.getState()).toMatchObject({ updateMode: "source", phase: "available", availableVersion: "0.2.0" });
+    expect(update.close).toHaveBeenCalledOnce();
+    await useAppUpdateStore.getState().installUpdate();
+    expect(update.downloadAndInstall).not.toHaveBeenCalled();
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    await useAppUpdateStore.getState().checkForUpdates(true);
+    expect(useAppUpdateStore.getState()).toMatchObject({ phase: "available", availableVersion: "0.2.0" });
+  });
+
+  it.each(["0.2.0", "0.3.0"])("clears a source notice when the rebuilt version %s is current or ahead", async (version) => {
+    mocks.invoke.mockResolvedValue("source");
+    const update = { version: "0.2.0", close: vi.fn(), downloadAndInstall: vi.fn() };
+    mocks.check.mockResolvedValueOnce(update).mockResolvedValueOnce(null);
+    await useAppUpdateStore.getState().checkForUpdates();
+    expect(useAppUpdateStore.getState().phase).toBe("available");
+    mocks.getVersion.mockResolvedValue(version);
+    await useAppUpdateStore.getState().checkForUpdates();
+    expect(useAppUpdateStore.getState()).toMatchObject({ currentVersion: version, phase: "current", availableVersion: null });
+    expect(update.downloadAndInstall).not.toHaveBeenCalled();
+  });
+
+  it("fails closed if the native update mode cannot be determined", async () => {
+    mocks.invoke.mockResolvedValue("unknown");
+    await useAppUpdateStore.getState().checkForUpdates();
+    expect(useAppUpdateStore.getState().phase).toBe("error");
+    expect(mocks.check).not.toHaveBeenCalled();
+    await useAppUpdateStore.getState().installUpdate();
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+  });
+
   it("allows repeated silent checks after a previous successful check", async () => {
     mocks.check.mockResolvedValue(null);
     await useAppUpdateStore.getState().checkForUpdates(true);

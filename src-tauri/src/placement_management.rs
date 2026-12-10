@@ -46,6 +46,7 @@ pub(crate) struct Prepared {
     expected_pipeline: Option<bool>,
     expected_cpu_layers: u32,
     host_model_mib: Option<f64>,
+    file_backed_model_bytes: Option<u64>,
     gpu_model_mib: Vec<f64>,
     allocation_pci: Vec<crate::sidecar::PciId>,
 }
@@ -124,6 +125,7 @@ impl Prepared {
     pub(crate) fn expected_cpu_layers(&self)->u32 { self.expected_cpu_layers }
 
     pub(crate) fn host_model_mib(&self)->Option<f64> { self.host_model_mib }
+    pub(crate) fn file_backed_model_bytes(&self)->Option<u64> { self.file_backed_model_bytes }
 
     pub(crate) fn expected_gpu_model_mib(&self)->&[f64] { &self.gpu_model_mib }
 
@@ -212,9 +214,12 @@ fn valid_key(key: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn hash_file(path: &Path) -> Option<String> {
+pub(crate) fn hash_file(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
-    let mut hash = Sha256::new();
+    // Runtime manifests cover hundreds of MiB of DLLs. Use the optimized
+    // SHA-256 implementation already shipped by rustls, even in debug builds.
+    // Keep full content verification rather than trusting timestamps or sizes.
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut bytes = [0; 64 * 1024];
     loop {
         let n = file.read(&mut bytes).ok()?;
@@ -223,7 +228,7 @@ fn hash_file(path: &Path) -> Option<String> {
         }
         hash.update(&bytes[..n]);
     }
-    Some(format!("{:x}", hash.finalize()))
+    Some(hash.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn runtime_supported(launch: &Launch) -> bool {
@@ -278,6 +283,7 @@ fn canonical_flag(flag: &str) -> &str {
         "-t" => "--threads",
         "-tb" => "--threads-batch",
         "-s" => "--seed",
+        "-lzm" => "--lazy-mode",
         _ => flag,
     }
 }
@@ -315,6 +321,9 @@ fn eligible(args: &[String], environment_override: bool) -> Option<Eligible> {
         "--cache-reuse",
         "--seed",
         "--load-mode",
+        "--lazy-mode",
+        "--lookup-cache-ram-mib",
+        "--lookup-cache-gpu-mib",
         "--spec-type",
         "--spec-draft-model",
         "--spec-draft-ngl",
@@ -394,6 +403,9 @@ fn eligible(args: &[String], environment_override: bool) -> Option<Eligible> {
         i += 2;
     }
     let value = |flag, default| values.get(flag).copied().unwrap_or(default);
+    let ram_cache: u32 = value("--lookup-cache-ram-mib","0").parse().ok()?;
+    let gpu_cache: u32 = value("--lookup-cache-gpu-mib","0").parse().ok()?;
+    if ram_cache>i32::MAX as u32 || gpu_cache>i32::MAX as u32 || (value("--lazy-mode","auto")=="hybrid")!=(ram_cache>0 || gpu_cache>0) {return None;}
     let context: u32 = value("--ctx-size", "0").parse().ok()?;
     let pipeline_parallelism = match value("--pipeline-parallelism", "auto") {
         "auto" => None,
@@ -409,6 +421,7 @@ fn eligible(args: &[String], environment_override: bool) -> Option<Eligible> {
         || parallel == 0 || request_context < 256
         || value("--log-verbosity", "3").parse::<u32>().ok()? < 3
         || value("--fit", "on") != "on"
+        || !matches!(value("--lazy-mode", "auto"), "auto" | "on" | "off" | "ram" | "ssd" | "hybrid")
         || value("--split-mode", "layer") != "layer"
         || !matches!(value("--n-gpu-layers", "auto"), "auto" | "-1")
         || !matches!(
@@ -424,10 +437,11 @@ fn eligible(args: &[String], environment_override: bool) -> Option<Eligible> {
     }
     if values.get("--mmproj").is_some_and(|p| !local_file(p)) { return None; }
     let types: Vec<_> = value("--spec-type", "none").split(',').collect();
-    let draft = types.iter().any(|t| matches!(*t, "draft-simple" | "draft-eagle3" | "draft-dflash" | "draft-dflash2" | "draft-dspark" | "draft-lilicorr"));
+    let draft_type = types.iter().any(|t| matches!(*t, "draft-simple" | "draft-eagle3" | "draft-dflash" | "draft-dflash2" | "draft-dspark" | "draft-lilicorr"));
     let mtp = types.contains(&"draft-mtp");
+    let draft = values.contains_key("--spec-draft-model");
     if types.iter().any(|t| !matches!(*t, "none" | "draft-simple" | "draft-eagle3" | "draft-dflash" | "draft-dflash2" | "draft-dspark" | "draft-lilicorr" | "draft-mtp" | "ngram-simple" | "ngram-map-k" | "ngram-map-k4v" | "ngram-mod" | "ngram-cache"))
-        || (draft && mtp) || (draft != values.contains_key("--spec-draft-model"))
+        || (draft_type && mtp) || (draft_type && !draft) || (draft && !draft_type && !mtp)
         || (draft && !local_file(value("--spec-draft-model", ""))) {
         return None;
     }
@@ -562,6 +576,10 @@ pub(crate) struct ContextScreen {
     #[serde(default,skip_serializing_if="Option::is_none")]
     host_allocation: Option<u64>,
     #[serde(default,skip_serializing_if="Option::is_none")]
+    file_backed_lookup_bytes: Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    file_backed_model_bytes: Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
     effective_batch: Option<u32>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     effective_ubatch: Option<u32>,
@@ -595,6 +613,8 @@ pub(crate) struct ContextBatchResult {
     pub architecture: String,
     pub native_context: u32,
     pub weight_loads: u32,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub draft_weight_loads: Option<u32>,
     pub weight_seconds: f64,
     pub prompt_tokens: u32,
     pub generated_tokens: u32,
@@ -632,7 +652,7 @@ fn retained_context_plan(launch:&Launch,split:&[u32],devices:&[String],candidate
 
 fn context_worker_args(launch: &Launch, split: &[u32], devices: &[String], candidates: &[ContextCandidate]) -> Option<Vec<String>> {
     let e = eligible(&launch.args, has_environment_override())?;
-    if e.draft || candidates.is_empty()
+    if (e.draft && !e.mtp) || candidates.is_empty()
         || devices.is_empty() || devices.len() != split.len() || devices.len() > 8
         || devices.iter().collect::<HashSet<_>>().len() != devices.len()
         || devices.iter().any(|d| !d.strip_prefix("CUDA").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
@@ -664,7 +684,8 @@ fn context_worker_args(launch: &Launch, split: &[u32], devices: &[String], candi
                 i+=2;
             }
             "--spec-draft-n-max" | "--spec-draft-n-min" | "--spec-draft-p-min" | "--spec-draft-p-split"
-            | "--spec-draft-n-ubatch" | "--spec-draft-type-k" | "--spec-draft-type-v" if e.mtp => {
+            | "--spec-draft-n-ubatch" | "--spec-draft-type-k" | "--spec-draft-type-v"
+            | "--spec-draft-model" | "--spec-draft-ngl" if e.mtp => {
                 args.extend([flag.to_owned(),e.private_args.get(i+1)?.clone()]);
                 i+=2;
             }
@@ -673,7 +694,7 @@ fn context_worker_args(launch: &Launch, split: &[u32], devices: &[String], candi
                 i+=2;
             }
             "--model" | "--parallel" | "--batch-size" | "--ubatch-size" | "--threads"
-            | "--threads-batch" | "--flash-attn" | "--load-mode" | "--split-mode"
+            | "--threads-batch" | "--flash-attn" | "--load-mode" | "--lazy-mode" | "--lookup-cache-ram-mib" | "--lookup-cache-gpu-mib" | "--split-mode"
             | "--pipeline-parallelism" => {
                 let value = e.private_args.get(i+1)?;
                 if flag == "--load-mode" && !matches!(value.as_str(), "none" | "mmap") { return None; }
@@ -774,11 +795,12 @@ fn valid_context_batch(result: &ContextBatchResult, plan: &ContextBatchPlan, dev
     let parallel=arg("--parallel").and_then(|a|a.parse::<u32>().ok()).unwrap_or(0);
     let mtp=arg("--spec-type")==Some("draft-mtp");
     let draft_cache=|flag:&str|arg(flag).unwrap_or("f16");
+    let external_mtp=mtp && arg("--spec-draft-model").is_some();
     let Some(proof)=plan.probe.as_ref() else{return invalid(0,"missing PCI-mapped dedicated allocation budget");};
     let refine=proof.refine_alignment;
     let Some(first)=plan.candidates.first() else{return invalid(0,"empty retained request");};
     if plan.schema!=5 || result.schema!=5 || !native_architecture_matches_gguf(&plan.args,&result.architecture)
-        || result.weight_loads!=1 || !positive(Some(result.weight_seconds))
+        || result.weight_loads!=1 || result.draft_weight_loads!=external_mtp.then_some(1) || !positive(Some(result.weight_seconds))
         || Some(result.prompt_tokens)!=plan.prompt_tokens || result.generated_tokens!=16 || parallel==0
         || result.rows.is_empty() {return invalid(0,"retained receipt identity/workload mismatch");}
     if let Some(request)=&proof.interactive {
@@ -841,7 +863,7 @@ fn valid_context_batch(result: &ContextBatchResult, plan: &ContextBatchPlan, dev
             return invalid(i,"KV allocation failure witness must be a real failed constructor");
         }
         let mtp_valid=match (&r.mtp,mtp,r.status.as_str()){
-            (Some(d),true,"screened")=>d.shared_weights && d.draft_context==r.context
+            (Some(d),true,"screened")=>d.shared_weights==!external_mtp && d.draft_context==r.context
                 && d.draft_slot_context==r.context/slots && d.draft_slots==parallel
                 && d.draft_cache_k==draft_cache("--spec-draft-type-k") && d.draft_cache_v==draft_cache("--spec-draft-type-v")
                 && d.proposed>0 && d.accepted<=d.proposed && d.accepted<=result.generated_tokens,
@@ -855,6 +877,9 @@ fn valid_context_batch(result: &ContextBatchResult, plan: &ContextBatchPlan, dev
             let (Some(a),Some(batch),Some(ubatch),Some(pipeline))=(&r.allocation,r.effective_batch,r.effective_ubatch,r.pipeline) else{return invalid(i,"missing retained allocation proof");};
             let (Some(config_batch),Some(config_ubatch))=(arg("--batch-size").and_then(|a|a.parse::<u32>().ok()),arg("--ubatch-size").and_then(|a|a.parse::<u32>().ok())) else{return invalid(i,"missing configured batch geometry");};
             if a.len()!=devices || r.host_allocation.is_none() || batch==0 || ubatch==0
+                || (arg("--load-mode")==Some("none") && r.file_backed_model_bytes.is_some_and(|b|b!=0))
+                || (matches!(arg("--lazy-mode"),Some("ram"|"off")) && r.file_backed_lookup_bytes.is_some_and(|b|b!=0))
+                || (arg("--lazy-mode")==Some("hybrid") && !r.file_backed_lookup_bytes.is_some_and(|b|b>0))
                 || (batch!=config_batch && batch!=config_batch.min(r.context)) || ubatch!=config_ubatch.min(batch)
                 || requested_pipeline.is_some_and(|v|v!=pipeline)
                 || (mtp!=r.draft_pipeline.is_some()) || requested_pipeline.is_some_and(|v|r.draft_pipeline.is_some_and(|d|d!=v))
@@ -881,7 +906,7 @@ fn valid_context_batch(result: &ContextBatchResult, plan: &ContextBatchPlan, dev
             }
             if exceeds!=(r.status=="allocation_exceeds_dedicated"){return invalid(i,"retained allocation verdict contradicts dedicated budget");}
         }else if r.pipeline.is_some() || r.draft_pipeline.is_some() || r.allocation.is_some() || r.host_allocation.is_some()
-            || r.effective_batch.is_some() || r.effective_ubatch.is_some() || r.projector_retained.is_some()
+            || r.file_backed_lookup_bytes.is_some() || r.file_backed_model_bytes.is_some() || r.effective_batch.is_some() || r.effective_ubatch.is_some() || r.projector_retained.is_some()
             || r.projector_geometry.is_some() || r.projector_host_bytes.is_some(){
             return invalid(i,"unallocated row contains allocation proof");
         }
@@ -913,7 +938,8 @@ fn valid_context_batch(result: &ContextBatchResult, plan: &ContextBatchPlan, dev
                         && p.context==r.context && p.cache_k==r.cache_k && p.cache_v==r.cache_v && p.unified==r.unified
                         && p.pipeline==r.pipeline && p.draft_pipeline==r.draft_pipeline
                         && p.effective_batch==r.effective_batch && p.effective_ubatch==r.effective_ubatch
-                        && p.host_allocation==r.host_allocation && p.projector_geometry==r.projector_geometry
+                        && p.host_allocation==r.host_allocation && p.file_backed_lookup_bytes==r.file_backed_lookup_bytes
+                        && p.file_backed_model_bytes==r.file_backed_model_bytes && p.projector_geometry==r.projector_geometry
                         && p.projector_host_bytes==r.projector_host_bytes
                         && serde_json::to_value(&p.allocation).ok()==serde_json::to_value(&r.allocation).ok()){
                     return invalid(i,"equivalent row lacks exact earlier Auto allocation proof");
@@ -973,8 +999,24 @@ struct IdentityDiscoverySpec {
 pub(crate) struct ContextMemoryRow {
     pub name: String,
     pub model: u64,
+    // File-backed lookup capacity is not included in resident model bytes.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub file_backed_lookup_bytes: Option<u64>,
+    // Included in model, but not in mandatory physical host allocation.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub file_backed_model_bytes: Option<u64>,
     pub context: u64,
     pub compute: u64,
+}
+
+impl ContextMemoryRow {
+    fn resident_model_bytes(&self) -> Option<u64> {
+        if self.name != "Host" && self.file_backed_model_bytes.is_some() { return None; }
+        self.model.checked_sub(self.file_backed_model_bytes.unwrap_or(0))
+    }
+    fn resident_total_bytes(&self) -> Option<u64> {
+        self.resident_model_bytes()?.checked_add(self.context)?.checked_add(self.compute)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1060,7 +1102,14 @@ fn validate_placement_estimate(result:&PlacementEstimateResult,plan:&PlacementEs
         if &row.split!=split || !row.seconds.is_finite() || row.seconds<=0. || row.memory.len()!=device_names.len()+1 {return None;}
         let mut bytes=HashMap::new();
         for r in &row.memory {
-            let n=r.model.checked_add(r.context)?.checked_add(r.compute)?;
+            let n=r.resident_total_bytes()?;
+            // Also validate the logical total independently of physical admission.
+            r.model.checked_add(r.context)?.checked_add(r.compute)?;
+            if plan.args.windows(2).any(|a|a[0]=="--load-mode" && a[1]=="none")
+                && r.file_backed_model_bytes.is_some_and(|b|b!=0) {return None;}
+            if r.file_backed_lookup_bytes.is_some() && r.name!="Host" {return None;}
+            if matches!(plan.args.windows(2).find(|a|a[0]=="--lazy-mode").map(|a|a[1].as_str()),Some("ram"|"off")) && r.file_backed_lookup_bytes.is_some_and(|b|b!=0) {return None;}
+            if r.name=="Host" && plan.args.windows(2).any(|a|a[0]=="--lazy-mode" && a[1]=="hybrid") && !r.file_backed_lookup_bytes.is_some_and(|b|b>0) {return None;}
             if bytes.insert(r.name.as_str(),n).is_some() {return None;}
         }
         bytes.remove("Host")?;
@@ -1404,6 +1453,8 @@ struct Rate {
     pipeline_parallelism: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_model_mib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_backed_model_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     gpu_model_mib: Vec<f64>,
     // Absent on old rows: retain historical evidence, never reuse it as a
@@ -1491,6 +1542,7 @@ fn workload_seconds(rate:&Rate,workload:[u32;2])->f64 {
 // A single observation cannot establish its own variance.
 fn finalist_needs_repeat(leader:&Rate,challenger:&Rate,rows:&[Rate],workload:[u32;2],current:&BenchmarkEnvironment)->bool {
     if !leader.selection_eligible() || !challenger.selection_eligible(){return false;}
+    if leader.context!=challenger.context && near_equivalent_workload(leader,challenger,workload){return false;}
     let Some(a)=leader.conditions.as_ref() else{return false;};
     let Some(b)=challenger.conditions.as_ref() else{return false;};
     if !a.comparable_variance(b) || a.quality(current)!=0 || b.quality(current)!=0 {return false;}
@@ -1559,15 +1611,21 @@ pub(crate) struct AdaptiveCandidate {
     pipeline: Option<bool>,
 }
 
-fn adaptive_contexts(custom: u32, recommended: bool, native: u32, slots: u32, seeds: &[crate::model_profiles::PlacementSeed]) -> Vec<u32> {
+fn recommended_context_floor(slots:u32, requested:u32)->Option<u32> {
+    let alignment=slots.checked_mul(256).filter(|n|*n>0)?;
+    let shape=INTERACTIVE_SHAPE;
+    let workload=shape[0].checked_add(shape[1])?.checked_mul(slots)?;
+    requested.max(workload).div_ceil(alignment).checked_mul(alignment)
+}
+
+fn adaptive_contexts(custom: u32, recommended: bool, native: u32, slots: u32, seeds: &[crate::model_profiles::PlacementSeed], requested_minimum:u32) -> Vec<u32> {
     if !recommended { return vec![custom]; }
     let Some(alignment)=256u32.checked_mul(slots).filter(|&n|n>0) else{return vec![];};
     let maximum = native.saturating_mul(slots).min(i32::MAX as u32) / alignment * alignment;
     // Metadata references must be representable by both the native protocol
     // and the requested number of KV slots. Never invent a misaligned floor.
-    let shape=benchmark_workload(0,&History::default());
-    let Some(floor)=shape[0].checked_add(shape[1]).and_then(|n|n.checked_mul(slots)) else{return vec![];};
-    let Some(minimum)=floor.div_ceil(alignment).checked_mul(alignment) else{return vec![];};
+    let Some(minimum)=recommended_context_floor(slots,requested_minimum) else{return vec![];};
+    if minimum>maximum {return vec![];}
     let mut contexts = vec![maximum];
     for seed in seeds {
         if seed.context <= maximum && seed.context % alignment == 0 && !contexts.contains(&seed.context) {
@@ -1579,15 +1637,44 @@ fn adaptive_contexts(custom: u32, recommended: bool, native: u32, slots: u32, se
     contexts
 }
 
+fn direct_ram_policy(policy:&str)->bool {policy.starts_with("direct:")}
+fn base_ram_policy(policy:&str)->&str {policy.strip_prefix("direct:").unwrap_or(policy)}
+
+// Only repeated, comparable complete samples can justify a context preference
+// over a small measured time advantage. This is an empirical uncertainty
+// envelope, not a formal statistical-equivalence claim or a fixed speed tax.
+fn near_equivalent_workload(a:&Rate,b:&Rate,workload:[u32;2])->bool {
+    let (Some(ac),Some(bc))=(a.conditions.as_ref(),b.conditions.as_ref()) else{return false;};
+    if !ac.comparable_variance(bc){return false;}
+    let interval=|r:&Rate|->Option<(f64,f64)> {
+        let times=r.sample_pairs.iter().filter(|s|s.valid() && s.conditions.comparable_variance(ac))
+            .map(|s|s.seconds(workload)).collect::<Vec<_>>();
+        if times.len()<2{return None;}
+        let n=times.len() as f64;
+        let mean=times.iter().sum::<f64>()/n;
+        let se=(times.iter().map(|t|(t-mean).powi(2)).sum::<f64>()/(n-1.)/n).sqrt();
+        let lo=times.iter().copied().fold(f64::INFINITY,f64::min)-se;
+        let hi=times.iter().copied().fold(f64::NEG_INFINITY,f64::max)+se;
+        (lo.is_finite() && hi.is_finite()).then_some((lo,hi))
+    };
+    match (interval(a),interval(b)) {
+        (Some((al,ah)),Some((bl,bh)))=>al<=bh && bl<=ah,
+        _=>false,
+    }
+}
+
 fn adaptive_winner<'a>(rows: &'a [Rate], devices: &[crate::sidecar::PciId], full: u32, contexts: &[u32], free: &[u64],
     host: Option<u64>, workload: [u32;2], policy: &str, explicit_pipeline: Option<bool>, rejected:&[AdaptiveCandidate]) -> Option<&'a Rate> {
-    rows.iter().filter(|r| {
+    let direct=direct_ram_policy(policy);
+    let policy=base_ram_policy(policy);
+    let feasible=rows.iter().filter(|r| {
         let layers = r.split.iter().sum::<u32>();
         r.context>=INTERACTIVE_SHAPE.iter().sum::<u32>()
             && !rejected.iter().any(|c|c.context==r.context && c.split==r.split
             && r.load_mode.as_deref()==Some(c.mmap.as_str()) && c.pipeline==r.pipeline_parallelism)
             && r.selection_eligible()
-            && contexts.contains(&r.context) && (layers == full || policy != "off")
+            && contexts.contains(&r.context)
+            && (if direct {layers>0 && layers<full} else {layers==full || (layers>0 && layers<full && policy!="off")})
             && explicit_pipeline.is_none_or(|p| r.pipeline_parallelism == Some(p))
             && r.memory.len() == free.len()
             // Actual native model + context + compute allocation proof,
@@ -1600,16 +1687,30 @@ fn adaptive_winner<'a>(rows: &'a [Rate], devices: &[crate::sidecar::PciId], full
             // allocation bound permits an attempt, not a guarantee of fit;
             // actual final-server allocation and inference must still pass.
             && r.host_required_bytes.is_none_or(|n|host.is_some_and(|h|h>=n))
-    }).min_by(|a,b| {
-        let depth = |r:&Rate| {let n=r.split.iter().sum::<u32>(); (n!=full, if policy=="light" {std::cmp::Reverse(n)} else {std::cmp::Reverse(0)})};
-        // Conditions qualify the confidence and comparability of measurements,
-        // not the ranking of feasible placements. Never let incidental GPU
-        // activity outrank the measured workload cost.
-        depth(a).cmp(&depth(b))
-            .then_with(||workload_seconds(a,workload).total_cmp(&workload_seconds(b,workload)))
-            .then_with(||b.context.cmp(&a.context)).then_with(||a.split.cmp(&b.split))
-            .then_with(||a.load_mode.cmp(&b.load_mode)).then_with(||a.pipeline_parallelism.cmp(&b.pipeline_parallelism))
-    })
+    }).collect::<Vec<_>>();
+    // Light retains the existing least-offload policy among partial placements.
+    // Direct entry admits only partial placements; recovery still prefers full GPU.
+    let partial_depth=feasible.iter().map(|r|r.split.iter().sum::<u32>()).filter(|&n|n<full).max();
+    let priority=|r:&Rate| {
+        let n=r.split.iter().sum::<u32>();
+        (!direct && n!=full, policy=="light" && n<full && Some(n)!=partial_depth)
+    };
+    let cmp_time=|a:&Rate,b:&Rate|workload_seconds(a,workload).total_cmp(&workload_seconds(b,workload));
+    let fastest=feasible.iter().copied().min_by(|a,b|priority(a).cmp(&priority(b)).then_with(||cmp_time(a,b)))?;
+    // Anchor equivalence to the fastest verified row, not a transitive chain
+    // of increasingly slower rows. First remove dominated choices: a wider
+    // noise envelope must never let a smaller AND slower placement beat a
+    // larger, faster feasible one within the same authorized priority class.
+    feasible.iter().copied().filter(|r|priority(r)==priority(fastest) &&
+        !feasible.iter().any(|other|priority(other)==priority(r) &&
+            other.context>=r.context && !cmp_time(other,r).is_gt() &&
+            (other.context>r.context || cmp_time(other,r).is_lt())) &&
+        (cmp_time(r,fastest).is_eq() || near_equivalent_workload(r,fastest,workload)))
+        .min_by(|a,b|b.context.cmp(&a.context)
+            .then_with(||cmp_time(a,b))
+            .then_with(||b.split.iter().sum::<u32>().cmp(&a.split.iter().sum::<u32>()))
+            .then_with(||a.split.cmp(&b.split))
+            .then_with(||a.load_mode.cmp(&b.load_mode)).then_with(||a.pipeline_parallelism.cmp(&b.pipeline_parallelism)))
 }
 
 /// Physical dedicated-memory observations in the native fitter's PCI order.
@@ -1638,6 +1739,8 @@ struct Profile {
     searched_free: Vec<u64>,
     #[serde(default)]
     searched_policy: Option<String>,
+    #[serde(default)]
+    searched_min_context: u32,
     prompt_tokens: u32,
     generated_tokens: u32,
     rows: Vec<Rate>,
@@ -1678,6 +1781,10 @@ fn validate_profile(p:Profile,key:&str)->Option<Profile> {
                 && r.valid_samples()
                 && r.pipeline_parallelism.is_some()
                 && r.host_model_mib.is_some_and(|m|m.is_finite() && m>=0.)
+                && r.file_backed_model_bytes.is_none_or(|b| {
+                    (b==0 || r.load_mode.as_deref()==Some("mmap")) &&
+                    r.host_model_mib.is_some_and(|m| b as f64/1048576. <= m)
+                })
                 && r.gpu_model_mib.len()==n && r.gpu_model_mib.iter().all(|m|m.is_finite() && *m>=0.)
                 && ((r.allocation_pci.is_empty() && r.allocated_gpu_mib_lower_bound.is_empty())
                     || r.has_allocation_proof(&r.allocation_pci))
@@ -1727,7 +1834,7 @@ fn recover_interrupted_profile(report:&AttemptHandle,key:&str,full:u32,workload:
             merge_measurement_for_workload(&mut rows,row,workload);
         }
         let count=rows.len();
-        let p=Profile{schema:3,key:key.to_owned(),full_layers:full,searched_free:a.physical_free,searched_policy:None,
+        let p=Profile{searched_min_context:0,schema:3,key:key.to_owned(),full_layers:full,searched_free:a.physical_free,searched_policy:None,
             prompt_tokens:workload[0],generated_tokens:workload[1],rows,expanded:false,observed_at:0,calibration_seconds:None};
         if let Some(p)=validate_profile(p,key) {
             report.record_trial(&json!({"status":"interrupted_measurements_recovered","sourceAttempt":a.id,"rows":count})).ok()?;
@@ -1950,6 +2057,8 @@ pub(crate) struct AttemptHandle {
     state: PathBuf,
     model_id: String,
     id: String,
+    #[cfg(windows)]
+    recovery_evidence: std::sync::Mutex<Option<native::RecoveryEvidence>>,
 }
 
 fn model_key(model_id: &str) -> String {
@@ -1986,7 +2095,10 @@ impl AttemptHandle {
                 write_json(&path, old)?;
             }
         }
-        let handle = Self { state: state.into(), model_id: model_id.into(), id: uuid::Uuid::new_v4().to_string() };
+        let handle = Self { state: state.into(), model_id: model_id.into(), id: uuid::Uuid::new_v4().to_string(),
+            #[cfg(windows)]
+            recovery_evidence: std::sync::Mutex::new(None),
+        };
         let started = Attempt {
             model_id: model_id.into(), id: handle.id.clone(), status: "checking".into(),
             key: None, context: None, workload: None, baseline: None, selected: None, selected_load_mode: None, selected_pipeline: None,
@@ -2396,10 +2508,19 @@ mod native {
             })).unwrap();
             let report=AttemptHandle::start(dir.path(),"old-retained-runtime");
             let candidate=AdaptiveCandidate{context:1048576,split:vec![16,9],mmap:"none".into(),pipeline:Some(false)};
-            let identity=Identity{baseline:vec![16,9],devices:vec![(0,1,0,0),(0,17,0,0)],native_fingerprint:None};
+            let identity=Identity{baseline:vec![16,9],native_proportional:None,devices:vec![(0,1,0,0),(0,17,0,0)],native_fingerprint:None};
             let result=schedule_candidates(&launch,vec![candidate],&identity,&["CUDA0".into(),"CUDA1".into()],
-                &MetadataCache::default(),&ContextEstimateCorrection::default(),INTERACTIVE_SHAPE,&HashSet::new(),true,true,None,&ContentionSnapshot::default,&report,&||false).await;
+                &MetadataCache::default(),&OnceLock::new(),&std::sync::Mutex::new(HashMap::new()),&ContextEstimateCorrection::default(),INTERACTIVE_SHAPE,&HashSet::new(),true,0,true,None,&MinimumProbeHistory::new(),&[],&ContentionSnapshot::default,&report,&||false).await;
             assert!(result.unwrap_err().contains("retained interactive-comparison runtime"));
+        }
+
+        #[test]
+        fn external_mtp_proportional_seed_retains_native_geometry() {
+            let log="common_fit_graph_placement: external MTP combined-memory seed 27:14 (proportional 26:15)";
+            assert_eq!(native_mtp_proportional(log,&[27,14]).unwrap(),Some(vec![26,15]));
+            assert_eq!(native_mtp_proportional("",&[27,14]).unwrap(),None);
+            assert!(native_mtp_proportional(log,&[25,16]).is_err());
+            assert!(native_mtp_proportional(&log.replace("26:15","26:14"),&[27,14]).is_err());
         }
 
         #[test]
@@ -2622,8 +2743,30 @@ mod native {
     #[derive(Debug)]
     struct Identity {
         baseline: Vec<u32>,
+        native_proportional: Option<Vec<u32>>,
         devices: Vec<(u32,u32,u32,u32)>,
         native_fingerprint: Option<String>,
+    }
+
+    // The external-MTP native probe measures a proportional placement and
+    // its combined-memory alternative against PCI-mapped driver budgets.
+    // Keep the measured proportional geometry: recomputing from later
+    // NVML free bytes can yield a different cut, discarding a viable seed.
+    fn native_mtp_proportional(log: &str, baseline: &[u32]) -> Result<Option<Vec<u32>>, String> {
+        static R: OnceLock<Regex> = OnceLock::new();
+        let pattern=R.get_or_init(|| Regex::new(r"external MTP combined-memory seed ([\d:]+) \(proportional ([\d:]+)\)").unwrap());
+        let mut rows=log.lines().filter(|l|l.contains("external MTP combined-memory seed"));
+        let Some(line)=rows.next() else{return Ok(None);};
+        if rows.next().is_some(){return Err("duplicate external MTP seed evidence".into());}
+        let capture=pattern.captures(line).ok_or("invalid external MTP seed evidence")?;
+        let selected=split_parse(&capture[1]).ok_or("invalid external MTP combined seed")?;
+        let proportional=split_parse(&capture[2]).ok_or("invalid external MTP proportional seed")?;
+        let total=baseline.iter().try_fold(0u32,|sum,&n|sum.checked_add(n));
+        if selected!=baseline || proportional.len()!=baseline.len() || total.is_none()
+            || proportional.iter().try_fold(0u32,|sum,&n|sum.checked_add(n))!=total {
+            return Err("external MTP seed geometry differs from native baseline".into());
+        }
+        Ok(Some(proportional))
     }
 
     async fn probe(
@@ -2652,8 +2795,10 @@ mod native {
                     }
                     let devices: Vec<_> = devices.into_iter().collect::<Option<_>>().ok_or("incomplete GPU PCI identity")?;
                     if devices.iter().collect::<HashSet<_>>().len() != devices.len() { return Err("duplicate GPU PCI identity".into()); }
+                    let native_proportional=if e.mtp && e.draft {native_mtp_proportional(&log,&baseline)?}else{None};
                     return Ok(Identity {
                         baseline,
+                        native_proportional,
                         devices,
                         native_fingerprint:Some(fingerprint),
                     });
@@ -2743,7 +2888,7 @@ mod native {
         if report.model_buffers_mib.is_empty() { return None; }
         let mut host=0.;
         let mut gpu=vec![0.;device_count];
-        for (name,&mib) in &report.model_buffers_mib {
+        for (name,mib) in report.combined_model_buffers_mib() {
             if !mib.is_finite() || mib<0. { return None; }
             if name.starts_with("CPU") || name=="Host" || name=="CUDA_Host" {
                 host+=mib;
@@ -2751,6 +2896,9 @@ mod native {
                 if ordinal>=device_count { return None; }
                 gpu[ordinal]+=mib;
             } else { return None; }
+        }
+        if let Some(mapped)=report.verified_file_backed_model_bytes() {
+            host += mapped as f64/1048576. - report.combined_model_buffers_mib().get("CPU_Mapped").copied().unwrap_or(0.);
         }
         (host.is_finite() && gpu.iter().all(|m|m.is_finite())).then_some((host,gpu))
     }
@@ -2763,6 +2911,7 @@ mod native {
             && report.parallel_slots==parallel && report.kv_unified==Some(unified)
             && !report.cache_precisions.is_empty()
             && report.cache_precisions.iter().all(|(k,v)|Some(k.as_str())==arg("--cache-type-k") && Some(v.as_str())==arg("--cache-type-v"))
+            && report.verified_lookup_placement(&e.private_args)
             && match arg("--load-mode") {Some("none")=>report.effective_mmap==Some(false),Some("mmap")=>report.effective_mmap==Some(true),_=>true}
     }
 
@@ -2775,11 +2924,12 @@ mod native {
         target && (!draft || rows.next().is_some_and(|c| c[1] == c[2])) && rows.next().is_none()
     }
 
-    fn host_buffer_bytes(log: &str) -> Option<u64> {
+    pub(super) fn host_buffer_bytes(log: &str, verified_mapped:Option<u64>) -> Option<u64> {
         static R: OnceLock<Regex> = OnceLock::new();
         let mut total = 0f64;
-        for c in R.get_or_init(|| Regex::new(r"(?:CPU[^\s]*|CUDA_Host) (?:model|compute|KV|RS|output) buffer size =\s*([\d.]+) MiB").unwrap()).captures_iter(log) {
-            total += c[1].parse::<f64>().ok()?;
+        for c in R.get_or_init(|| Regex::new(r"(CPU[^\s]*|CUDA_Host) (model|compute|KV|RS|output) buffer size =\s*([\d.]+) MiB").unwrap()).captures_iter(log) {
+            if verified_mapped.is_some() && &c[1]=="CPU_Mapped" && &c[2]=="model" {continue;}
+            total += c[3].parse::<f64>().ok()?;
         }
         let bytes = (total * 1048576.).ceil();
         (bytes.is_finite() && bytes > 0. && bytes < u64::MAX as f64).then_some(bytes as u64)
@@ -2869,7 +3019,7 @@ mod native {
             static CTX:OnceLock<Regex>=OnceLock::new();
             let contexts:Vec<u32>=CTX.get_or_init(||Regex::new(r"llama_context: n_ctx\s+=\s*(\d+)").unwrap())
                 .captures_iter(actual).filter_map(|c|c[1].parse().ok()).collect();
-            if contexts.len()!=offloads + usize::from(e.mtp) || contexts.iter().any(|&n|n!=e.context) {
+            if contexts.len()!=if e.mtp {2} else {offloads} || contexts.iter().any(|&n|n!=e.context) {
                 return Err("calibration context changed".into());
             }
             let (host_mib,gpu_model_mib)=target_model_buffers(&observed,identity.devices.len())
@@ -2877,10 +3027,11 @@ mod native {
             if observed_split.iter().zip(&gpu_model_mib).any(|(&layers,&mib)|layers>0 && mib<=0.) {
                 return Err("calibration did not report a GPU model buffer for an assigned device".into());
             }
-            let host_buffer_bytes=host_buffer_bytes(actual);
+            let file_backed_model_bytes=observed.verified_file_backed_model_bytes();
+            let host_buffer_bytes=host_buffer_bytes(actual,file_backed_model_bytes);
             let geometry_verified=verified_geometry(e,&observed);
             if e.mtp && !observed.verified_mtp(&e.private_args) {
-                return Err("calibration did not verify active embedded MTP context geometry".into());
+                return Err("calibration did not verify active MTP context geometry".into());
             }
             sample_memory(&identity.devices, &mut memory).await?;
             let phrase=server.request(client,"/tokenize",Some(json!({"content":BENCHMARK_PHRASE,"add_special":false})),cancelled,Some(Duration::from_secs(30))).await?;
@@ -2921,7 +3072,7 @@ mod native {
                 let draft_counts=if e.mtp {
                     let proposed=response["timings"]["draft_n"].as_u64().ok_or("missing MTP proposal count")?;
                     let accepted=response["timings"]["draft_n_accepted"].as_u64().ok_or("missing MTP acceptance count")?;
-                    if accepted>proposed {return Err("invalid MTP draft counts".into());}
+                    if proposed==0 || accepted>proposed {return Err("invalid MTP draft counts".into());}
                     Some([proposed,accepted])
                 }else{None};
                 conditions.observe(contention());
@@ -2957,7 +3108,7 @@ mod native {
                     || line.contains("model buffer size") || line.contains("KV buffer size")
             }).take(24).map(|line| line.chars().take(240).collect::<String>()).collect::<Vec<_>>().join("\n");
             Ok(Measurement{rate:Rate{context:e.context,split:observed_split,prefill_tps:prefill,decode_tps:decode,samples:1,sample_pairs:vec![],qualified:false,conditions:None,memory,
-                pipeline_parallelism:Some(pipeline),host_model_mib:Some(host_mib),gpu_model_mib,
+                pipeline_parallelism:Some(pipeline),host_model_mib:Some(host_mib),file_backed_model_bytes,gpu_model_mib,
                 allocation_pci:identity.devices.clone(),allocated_gpu_mib_lower_bound,
                 load_mode:None,host_required_bytes:None},prompt_hash,host_mib,allocation_notes,host_buffer_bytes,geometry_verified})
         }.await;
@@ -3026,6 +3177,26 @@ mod native {
         Ok(candidates.iter().cloned().zip(receipt.rows.into_iter().map(|r|r.memory)).collect())
     }
 
+    async fn cache_metadata_batches(launch:&Launch,candidates:&[AdaptiveCandidate],identity:&Identity,names:&[String],
+        cache:&MetadataCache,report:&AttemptHandle,cancelled:&impl Fn()->bool)->Result<(),String> {
+        let missing:Vec<_>={
+            let cached=cache.lock().map_err(|_|"metadata cache lock failed")?;
+            candidates.iter().filter(|c|!cached.contains_key(*c)).cloned().collect()
+        };
+        for chunk in missing.chunks(16) {
+            check_cancelled(cancelled)?;
+            match estimate_batch(launch,chunk,identity,names,report,cancelled).await {
+                Ok(rows)=>cache.lock().map_err(|_|"metadata cache lock failed")?.extend(rows),
+                Err(err)=>{
+                    check_cancelled(cancelled)?;
+                    if err.contains("did not exit"){return Err(err);}
+                    report.record_trial(&json!({"status":"batched_metadata_unavailable","candidates":chunk,"reason":err}))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn estimate_candidate(launch:&Launch,c:&AdaptiveCandidate,identity:&Identity,names:&[String],
         cache:&MetadataCache,report:&AttemptHandle,cancelled:&impl Fn()->bool)->Result<Vec<ContextMemoryRow>,String> {
         if let Some(rows)=cache.lock().map_err(|_|"metadata cache lock failed")?.get(c).cloned(){return Ok(rows);}
@@ -3092,8 +3263,163 @@ mod native {
         // Feasible smaller steps from the same retained batch. Recovery need
         // not reload weights or open a new split if the boundary doesn't fit.
         standby:Vec<ScreenedCandidate>,
+        // Exact native model bytes, independent of the context estimate.
+        // Extra rows may be batched for other cuts at this same residency depth.
+        assigned_weights:HashMap<Vec<u32>,Vec<u64>>,
+        capacity_challengers:Vec<(Vec<u32>,u32)>,
+        // Only populated for an explicitly requested Recommended floor.
+        minimum_plan:HashMap<Vec<u32>,MinimumCutMemory>,
+        minimum_payload_rejected:bool,
+        minimum_attempts:MinimumProbeHistory,
+        depth_payload:Option<DepthPayloadProof>,
+        weight_rejected:bool,
         unresolved:bool,
         rejected:bool,
+    }
+
+    // Invocation-local exact window evidence. A completed screen/measurement
+    // is retained by the common frontier; an unquantified OOM is not a bound
+    // for another geometry. A retry needs a newly covered requirement.
+    #[derive(Clone,Debug)]
+    struct MinimumProbeEvidence {
+        rejected:bool,
+        unresolved:bool,
+        retry:Option<MinimumRetryNeed>,
+    }
+    #[derive(Clone,Debug)]
+    struct MinimumRetryNeed {
+        gpu:Vec<u64>,
+        host:Option<u64>,
+        measured:bool,
+    }
+    type MinimumProbeHistory=HashMap<AdaptiveCandidate,MinimumProbeEvidence>;
+    impl MinimumRetryNeed {
+        fn fits(&self,free:&[u64],host:Option<u64>)->bool{
+            self.gpu.len()==free.len() && self.gpu.iter().zip(free).all(|(need,have)|need<=have)
+                && self.host.is_none_or(|need|host.is_some_and(|have|need<=have))
+        }
+        fn after_failure(self,free:&[u64],host:Option<u64>)->Option<Self>{
+            (self.gpu.len()==free.len() && !self.fits(free,host)).then_some(self)
+        }
+    }
+    fn minimum_cut_has_work(split:&[u32],free:&[u64],host:Option<u64>,history:&MinimumProbeHistory)->bool{
+        let mut tested=false;
+        for (_,e) in history.iter().filter(|(c,_)|c.split==split) {
+            tested=true;
+            if e.retry.as_ref().is_some_and(|n|n.fits(free,host)){return true;}
+        }
+        !tested
+    }
+    fn minimum_cut_can_reopen(split:&[u32],free:&[u64],host:Option<u64>,plans:&HashMap<Vec<u32>,MinimumCutMemory>,
+        weights:&HashMap<Vec<u32>,Vec<u64>>,history:&MinimumProbeHistory)->bool{
+        !plans.get(split).is_some_and(|p|p.excludes(free))
+            && !weights.get(split).is_some_and(|w|weights_exceed_physical(w,free))
+            && minimum_cut_has_work(split,free,host,history)
+    }
+    fn minimum_depth_has_work(depth:u32,free:&[u64],host:Option<u64>,plans:&HashMap<Vec<u32>,MinimumCutMemory>,
+        weights:&HashMap<Vec<u32>,Vec<u64>>,history:&MinimumProbeHistory)->bool{
+        let can=|s:&[u32]|minimum_cut_can_reopen(s,free,host,plans,weights,history);
+        match free.len(){
+            1=>can(&[depth]),
+            2=>(0..=depth).any(|i|can(&[i,depth-i])),
+            _=>plans.iter().filter(|(s,_)|s.iter().sum::<u32>()==depth).any(|(s,_)|can(s))
+                || !history.keys().any(|c|c.split.iter().sum::<u32>()==depth),
+        }
+    }
+    fn minimum_retry_hint(c:&AdaptiveCandidate,cache:&MetadataCache,names:&[String],free:&[u64],host:Option<u64>)->Option<MinimumRetryNeed>{
+        let cached=cache.lock().ok()?;
+        let p=MinimumCutMemory::from_rows(cached.get(c)?,names,false)?;
+        // Raw graph estimate is ONLY a reason to retry after a real failure
+        // if it was not covered then and is covered now. Never an admission
+        // bound or an invented reserve.
+        MinimumRetryNeed{gpu:p.estimated_gpu,host:Some(p.estimated_host),measured:false}.after_failure(free,host)
+    }
+
+    // A floor-aware placement plan is derived at the actual aligned minimum,
+    // not by extrapolating a tiny reference or clamping a zero capacity hint.
+    // A graph/compute estimate orders discovery only. The optional fixed
+    // payload is exact native model + context tensor-buffer sizing for a
+    // separately qualified allocator geometry, not a graph estimate.
+    #[derive(Clone,Debug)]
+    struct MinimumCutMemory {
+        weights:Vec<u64>,
+        fixed:Option<Vec<u64>>,
+        estimated_gpu:Vec<u64>,
+        estimated_host:u64,
+    }
+    impl MinimumCutMemory {
+        fn from_rows(rows:&[ContextMemoryRow],names:&[String],fixed_proven:bool)->Option<Self>{
+            let weights=assigned_gpu_weights(rows,names)?;
+            let gpu=names.iter().map(|n|rows.iter().find(|r|&r.name==n)).collect::<Option<Vec<_>>>()?;
+            let payload=gpu.iter().map(|r|r.model.checked_add(r.context)).collect::<Option<Vec<_>>>()?;
+            let estimated_gpu=gpu.iter().zip(&payload).map(|(r,&n)|n.checked_add(r.compute)).collect::<Option<Vec<_>>>()?;
+            let host=rows.iter().find(|r|r.name=="Host")?;
+            Some(Self{weights,fixed:fixed_proven.then_some(payload),estimated_gpu,
+                estimated_host:host.resident_total_bytes()?})
+        }
+        fn excludes(&self,free:&[u64])->bool{
+            weights_exceed_physical(&self.weights,free) || self.fixed.as_ref().is_some_and(|n|weights_exceed_physical(n,free))
+        }
+        fn order_key(&self,free:&[u64],host:Option<u64>)->(u64,u64){
+            // No 512 MiB estimate allowance in this planning order. Actual
+            // resource admission continues to use native allocation receipts.
+            let deficit=self.estimated_gpu.iter().zip(free).fold(0u64,|a,(&n,&f)|a.saturating_add(n.saturating_sub(f)))
+                .saturating_add(host.map_or(0,|h|self.estimated_host.saturating_sub(h)));
+            let pressure=self.estimated_gpu.iter().zip(free).map(|(&n,&f)|
+                (u128::from(n)*1_000_000/u128::from(f.max(1))).min(u128::from(u64::MAX)) as u64).max().unwrap_or(u64::MAX);
+            (deficit,pressure)
+        }
+    }
+
+    // The installed Qwen4/Flash Next allocator's no_alloc path computes
+    // tensor-buffer bytes with ggml_backend_alloc_ctx_tensors_from_buft_size,
+    // the same sizing used by the real allocator (llama_model::memory_breakdown
+    // and llama_memory_bufs::memory_breakdown). Its fixed KV/indexer tensors
+    // grow monotonically with aligned context; recurrent tensors are fixed.
+    // This is qualified for ordinary text, explicit pipeline OFF, load-mode
+    // none. Other geometries still get floor-aware ordering, but must not be
+    // rejected on metadata context/compute estimates. No new launch restriction.
+    fn fixed_floor_payload_supported(launch:&Launch,reference:&AdaptiveCandidate)->bool{
+        reference.mmap=="none" && reference.pipeline==Some(false)
+            && eligible(&launch.args,has_environment_override()).is_some_and(|e|!e.mtp && !e.draft
+                && !e.private_args.iter().any(|a|canonical_flag(a)=="--mmproj"))
+            && gguf_architecture(&launch.args).as_deref()==Some("qwen4exp")
+            && read_json::<Value>(&launch.cwd.join("context-calibration.json")).is_some_and(|m|m["qwen4LayerPayloadBounds"]==true)
+    }
+
+    async fn minimum_cut_plan(launch:&Launch,reference:&AdaptiveCandidate,minimum:u32,identity:&Identity,names:&[String],
+        cache:&MetadataCache,report:&AttemptHandle,cancelled:&impl Fn()->bool)->Result<HashMap<Vec<u32>,MinimumCutMemory>,String>{
+        // The schema-3 metadata worker accepts contexts >=1024. A smaller
+        // user floor retains the existing actual allocation path.
+        if minimum<1024{return Ok(HashMap::new());}
+        let depth=reference.split.iter().sum::<u32>();
+        let splits=match reference.split.len(){
+            1=>vec![vec![depth]],
+            2=>(0..=depth).map(|n|vec![n,depth-n]).collect(),
+            _=>std::iter::once(reference.split.clone()).chain(split_neighbors(&reference.split)).collect(),
+        };
+        let candidates=splits.into_iter().map(|split|AdaptiveCandidate{context:minimum,split,..reference.clone()}).collect::<Vec<_>>();
+        cache_metadata_batches(launch,&candidates,identity,names,cache,report,cancelled).await?;
+        let fixed_proven=fixed_floor_payload_supported(launch,reference);
+        let rows={
+            let cached=cache.lock().map_err(|_|"metadata cache lock failed")?;
+            candidates.iter().filter_map(|c|Some((c.split.clone(),MinimumCutMemory::from_rows(cached.get(c)?,names,fixed_proven)?))).collect::<HashMap<_,_>>()
+        };
+        let free=physical_free(&identity.devices).await?;
+        let host=host_available_bytes();
+        let mut ordered=rows.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|(s,r)|(r.excludes(&free),r.order_key(&free,host),(*s).clone()));
+        report.record_trial(&json!({"status":"minimum_context_placement_plan","gpuLayers":depth,"minimumContext":minimum,
+            "cuts":candidates.len(),"validatedCuts":rows.len(),"fixedPayloadProof":fixed_proven,"physicalFree":free,"hostAvailable":host,
+            "placements":ordered.iter().map(|(s,r)|json!({"split":s,"modelBytes":r.weights,"fixedGpuBytes":r.fixed,
+                "estimatedGpuBytes":r.estimated_gpu,"estimatedHostBytes":r.estimated_host,"excludedByFixedPayload":r.excludes(&free)})).collect::<Vec<_>>(),
+            "reason":"Plan fixed requested context before weight loads; only exact mandatory buffer evidence excludes a cut, compute estimates order discovery"}))?;
+        Ok(rows)
+    }
+
+    fn minimum_depth_exhausted(depth:u32,free:&[u64],plan:&HashMap<Vec<u32>,MinimumCutMemory>)->bool{
+        let excluded=|split:&[u32]|plan.get(split).is_some_and(|p|p.excludes(free));
+        match free.len(){1=>excluded(&[depth]),2=>(0..=depth).all(|i|excluded(&[i,depth-i])),_=>false}
     }
 
     // Use two metadata points to scale total context-dependent memory,
@@ -3109,6 +3435,105 @@ mod native {
         free.iter().map(|&bytes|bytes.saturating_sub(CONTEXT_ESTIMATION_BUFFER_BYTES)).collect()
     }
 
+    fn assigned_gpu_weights(rows:&[ContextMemoryRow],names:&[String])->Option<Vec<u64>> {
+        names.iter().map(|n|rows.iter().find(|r|&r.name==n).map(|r|r.model)).collect()
+    }
+
+    // Native proof contains only target tensors that must occupy a GPU
+    // when their physical layer is assigned there. Minimize each layer
+    // across the selected devices, then sum the offloaded suffix (including
+    // output). No graph, cache, external draft or projector estimates enter
+    // this bound, so a fitting bound never admits an allocation by itself.
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct DepthPayloadProof {
+        suffix_bytes:Vec<u64>,
+        devices:usize,
+    }
+    impl DepthPayloadProof {
+        fn from_layers(payloads:&[Vec<u64>],full:u32,devices:usize)->Option<Self> {
+            if full==0 || devices==0 || payloads.len()!=devices
+                || payloads.iter().any(|v|v.len()!=full as usize){return None;}
+            let mut suffix_bytes=vec![0u64];
+            for index in (0..full as usize).rev(){
+                let n=payloads.iter().map(|v|v[index]).min()?;
+                suffix_bytes.push(suffix_bytes.last()?.checked_add(n)?);
+            }
+            Some(Self{suffix_bytes,devices})
+        }
+        fn required(&self,depth:u32)->Option<u64>{self.suffix_bytes.get(depth as usize).copied()}
+        fn excludes(&self,depth:u32,free:&[u64])->bool {
+            free.len()==self.devices && self.required(depth).is_some_and(|n|
+                u128::from(n)>free.iter().map(|&n|u128::from(n)).sum::<u128>())
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all="camelCase",deny_unknown_fields)]
+    struct NativeLayerPayloadResult {
+        schema:u32,
+        architecture:String,
+        full_layers:u32,
+        devices:Vec<PlacementEstimateDevice>,
+        layer_payload_bytes:Vec<Vec<u64>>,
+        weight_loads:u32,
+        seconds:f64,
+    }
+
+    async fn native_depth_payload(launch:&Launch,reference:&AdaptiveCandidate,identity:&Identity,names:&[String],
+        report:&AttemptHandle,cancelled:&impl Fn()->bool)->Result<Option<DepthPayloadProof>,String> {
+        // The additive capability is trusted only in the already hash-validated
+        // runtime. Unsupported architectures/runtimes retain ordinary discovery.
+        if !read_json::<Value>(&launch.cwd.join("context-calibration.json")).is_some_and(|m|m["qwen4LayerPayloadBounds"]==true)
+            || gguf_architecture(&launch.args).as_deref()!=Some("qwen4exp"){return Ok(None);}
+        let full=identity.baseline.iter().sum::<u32>();
+        let trial=candidate_launch(launch,reference);
+        let plan=placement_estimate_plan(&trial,std::slice::from_ref(&reference.split),names)
+            .ok_or("native payload request cannot represent requested geometry")?;
+        let request=json!({"schema":6,"args":plan.args,"weightBounds":{"fullLayers":full}});
+        let result:Result<NativeLayerPayloadResult,String>=run_context_worker_locked(&trial,&request,report,cancelled).await;
+        let result=match result{
+            Ok(r)=>r,
+            Err(err)=>{
+                check_cancelled(cancelled)?;
+                if err.contains("did not exit"){return Err(err);}
+                report.record_trial(&json!({"status":"depth_payload_unavailable","reason":err}))?;
+                return Ok(None);
+            }
+        };
+        let valid=result.schema==6 && result.weight_loads==0 && result.full_layers==full
+            && result.architecture=="qwen4exp" && native_architecture_matches_gguf(&trial.args,&result.architecture)
+            && result.seconds.is_finite() && result.seconds>0.
+            && result.devices.len()==identity.devices.len() && names.len()==identity.devices.len()
+            && result.devices.iter().zip(&identity.devices).zip(names).all(|((d,id),name)|&d.name==name && pci_id(&d.pci)==Some(*id));
+        let proof=valid.then(||DepthPayloadProof::from_layers(&result.layer_payload_bytes,full,names.len())).flatten();
+        if let Some(p)=&proof{
+            report.record_trial(&json!({"status":"depth_payload_proof","fullLayers":full,"pciDevices":identity.devices,
+                "layerPayloadBytes":result.layer_payload_bytes,"suffixLowerBoundBytes":p.suffix_bytes,"weightLoads":result.weight_loads,
+                "seconds":result.seconds,"reason":"Minimum unique native GPU tensor payload per physical layer across selected devices, summed over the offloaded suffix; excludes cache and graph allocations"}))?;
+        }else{
+            report.record_trial(&json!({"status":"depth_payload_unavailable","reason":"Invalid native payload receipt"}))?;
+        }
+        Ok(proof)
+    }
+
+    fn weights_exceed_physical(weights:&[u64],free:&[u64])->bool {
+        weights.len()==free.len() && weights.iter().zip(free).any(|(need,have)|need>have)
+    }
+
+    // In a one/two-device Layer split the finite cuts at one depth are
+    // exactly [depth] or [0,depth] ... [depth,0]. Each must have its own
+    // validated weight receipt; never infer another cut from a total or
+    // from a buffered context estimate. Recheck against CURRENT physical
+    // resources. More devices retain the existing neighbor frontier.
+    fn depth_weights_exhausted(depth:u32,free:&[u64],bounds:&HashMap<Vec<u32>,Vec<u64>>)->bool {
+        let rejected=|split:&[u32]| bounds.get(split).is_some_and(|w|weights_exceed_physical(w,free));
+        match free.len() {
+            1=>rejected(&[depth]),
+            2=>(0..=depth).all(|i|rejected(&[i,depth-i])),
+            _=>false,
+        }
+    }
+
     fn allocation_budget_reopened(lower:&[u64],before:&[u64],after:&[u64])->bool {
         lower.len()==before.len() && lower.len()==after.len()
             && lower.iter().zip(before).any(|(need,have)|need>have)
@@ -3118,7 +3543,7 @@ mod native {
     fn context_ordering_hint(reference:u32, rows:&[ContextMemoryRow], second:u32, other:&[ContextMemoryRow],
         names:&[String], free:&[u64], host:Option<u64>, correction:&[i128], maximum:u32, slots:u32)->Option<u32> {
         if names.len()!=free.len() || reference==second || reference==0 || second==0{return None;}
-        let total=|r:&ContextMemoryRow|Some(i128::from(r.model.checked_add(r.context)?.checked_add(r.compute)?));
+        let total=|r:&ContextMemoryRow|r.resident_total_bytes().map(i128::from);
         let mut limit=i128::from(maximum);
         let dn=i128::from(second)-i128::from(reference);
         for (i,(name,budget)) in names.iter().map(String::as_str).zip(free.iter().copied())
@@ -3145,12 +3570,13 @@ mod native {
     // 5,000 tokens, rounded to the nearest representable native alignment.
     // Clamp at the model ceiling and the minimum complete workload. Never
     // replace a rejected window member with a new boundary-refinement probe.
-    fn recommended_context_window(center:u32, maximum:u32, slots:u32)->Option<Vec<u32>> {
+    fn recommended_context_window(center:u32, maximum:u32, slots:u32, requested_minimum:u32)->Option<Vec<u32>> {
         let alignment=slots.checked_mul(256).filter(|&n|n>0)?;
-        let minimum=INTERACTIVE_SHAPE[0].checked_add(INTERACTIVE_SHAPE[1])?
-            .checked_mul(slots)?.div_ceil(alignment).checked_mul(alignment)?;
+        let minimum=recommended_context_floor(slots,requested_minimum)?;
         let maximum=maximum/alignment*alignment;
-        if maximum<minimum || center<minimum{return None;}
+        if maximum<minimum || (requested_minimum==0 && center<minimum){return None;}
+        // The user's explicit floor is an actual allocation candidate even when
+        // the estimated center is lower. An estimate alone cannot veto it.
         let center=(center/alignment*alignment).clamp(minimum,maximum);
         let delta=((5000u64+u64::from(alignment)/2)/u64::from(alignment)).max(1)
             .checked_mul(u64::from(alignment))?.min(u64::from(u32::MAX)) as u32;
@@ -3164,18 +3590,36 @@ mod native {
     #[cfg(test)]
     #[test]
     fn recommended_window_tests_center_then_lower_then_upper_only() {
-        assert_eq!(recommended_context_window(143360,1048576,1),Some(vec![143360,138240,148480]));
-        assert_eq!(recommended_context_window(179456,1048576,1),Some(vec![179456,174336,184576]));
-        assert_eq!(recommended_context_window(65536,65536,1),Some(vec![65536,60416]));
-        assert_eq!(recommended_context_window(0,262144,1),None);
-        assert_eq!(recommended_context_window(143360,1048576,4),Some(vec![143360,138240,148480]));
-        assert_eq!(recommended_context_window(0,256,1),None);
+        assert_eq!(recommended_context_window(143360,1048576,1,0),Some(vec![143360,138240,148480]));
+        assert_eq!(recommended_context_window(179456,1048576,1,0),Some(vec![179456,174336,184576]));
+        assert_eq!(recommended_context_window(65536,65536,1,0),Some(vec![65536,60416]));
+        assert_eq!(recommended_context_window(0,262144,1,0),None);
+        assert_eq!(recommended_context_window(143360,1048576,4,0),Some(vec![143360,138240,148480]));
+        assert_eq!(recommended_context_window(0,256,1,0),None);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn recommended_minimum_clamps_only_upward_and_preserves_unset() {
+        assert_eq!(recommended_context_window(2048,131072,1,32768),Some(vec![32768,37888]));
+        assert_eq!(recommended_context_window(35072,131072,1,32769),Some(vec![35072,33024,40192]));
+        assert_eq!(recommended_context_window(0,131072,1,32768),Some(vec![32768,37888]));
+        assert_eq!(recommended_context_window(65536,65536,1,65536),Some(vec![65536]));
+        assert_eq!(recommended_context_window(2048,8192,1,8193),None);
+        assert_eq!(recommended_context_window(2048,131072,1,0),Some(vec![2048,512,7168]));
+        assert_eq!(recommended_context_floor(4,32769),Some(33792));
+        assert_eq!(recommended_context_floor(1,u32::MAX),None);
+        let seeds=[crate::model_profiles::PlacementSeed{context:2048,tensor_split:vec![0.6,0.4],mmap:false},
+            crate::model_profiles::PlacementSeed{context:65536,tensor_split:vec![0.6,0.4],mmap:false}];
+        assert_eq!(adaptive_contexts(4096,true,131072,1,&seeds,32768),vec![131072,65536,32768]);
+        assert!(adaptive_contexts(4096,true,8192,1,&seeds,8193).is_empty());
+        assert_eq!(adaptive_contexts(4096,false,131072,1,&seeds,32768),vec![4096]);
     }
 
     #[cfg(test)]
     #[test]
     fn context_estimate_includes_growing_compute_and_observed_metadata_error() {
-        let row=|context,compute|ContextMemoryRow{name:"CUDA0".into(),model:1000,context,compute};
+        let row=|context,compute|ContextMemoryRow{name:"CUDA0".into(),model:1000,context,compute,file_backed_lookup_bytes:None,file_backed_model_bytes:None};
         let first=[row(1000,500)];
         let second=[row(1050,600)];
         let names=["CUDA0".into()];
@@ -3191,7 +3635,7 @@ mod native {
         let budget=context_estimation_budget(&free);
         assert_eq!(budget,vec![13678*mib,9377*mib]);
         assert_eq!(context_estimation_budget(&[256*mib,512*mib]),vec![0,0]);
-        let row=|name:&str,model,context,compute|ContextMemoryRow{name:name.into(),model,context,compute};
+        let row=|name:&str,model,context,compute|ContextMemoryRow{name:name.into(),model,context,compute,file_backed_lookup_bytes:None,file_backed_model_bytes:None};
         let names=["CUDA0".into(),"CUDA1".into()];
         let first=[row("CUDA0",10278*mib,2394*mib,1721*mib),row("CUDA1",6241*mib,1075*mib,568*mib)];
         let second=[row("CUDA0",10278*mib,2517*mib,1746*mib),row("CUDA1",6241*mib,1130*mib,593*mib)];
@@ -3199,7 +3643,7 @@ mod native {
         let buffered=context_ordering_hint(99840,&first,104960,&second,&names,&budget,None,&[],262144,1).unwrap();
         assert!(buffered<raw);
         assert_eq!(free,[14190*mib,9889*mib]);
-        assert!(recommended_context_window(buffered,262144,1).unwrap().len()==3);
+        assert!(recommended_context_window(buffered,262144,1,0).unwrap().len()==3);
     }
 
     #[cfg(test)]
@@ -3215,16 +3659,92 @@ mod native {
         assert!(!allocation_budget_reopened(&lower,&before,&[after[0]]));
     }
 
+    // If the reference cut's exact assigned weights already exceed the
+    // combined physical budget, investigate the remaining two-device cuts
+    // together rather than spawning a graph worker per neighbor. This is
+    // metadata only, using the same validated receipts/cache; no assumption
+    // that weight totals are invariant across splits or devices. A failed
+    // batch is not capacity evidence and ordinary on-demand discovery remains.
+    async fn batch_weight_cuts(launch:&Launch,reference:&AdaptiveCandidate,identity:&Identity,names:&[String],
+        cache:&MetadataCache,report:&AttemptHandle,cancelled:&impl Fn()->bool)->Result<HashMap<Vec<u32>,Vec<u64>>,String> {
+        let depth=reference.split.iter().sum::<u32>();
+        if reference.split.len()!=2 {return Ok(HashMap::new());}
+        let candidates:Vec<_>=(0..=depth).map(|i|{let mut c=reference.clone();c.split=vec![i,depth-i];c}).collect();
+        cache_metadata_batches(launch,&candidates,identity,names,cache,report,cancelled).await?;
+        let cached=cache.lock().map_err(|_|"metadata cache lock failed")?;
+        let bounds=candidates.iter().filter_map(|c|Some((c.split.clone(),assigned_gpu_weights(cached.get(c)?,names)?))).collect::<HashMap<_,_>>();
+        report.record_trial(&json!({"status":"weight_cut_metadata","gpuLayers":depth,"referenceContext":reference.context,
+            "cuts":candidates.len(),"validatedCuts":bounds.len(),"pciDevices":identity.devices,
+            "reason":"Batch exact assigned model bytes after aggregate weight deficit; each cut independently validated"}))?;
+        Ok(bounds)
+    }
+
+    async fn capacity_challengers(launch:&Launch,reference:&AdaptiveCandidate,second:u32,maximum:u32,slots:u32,requested_minimum:u32,
+        identity:&Identity,names:&[String],cache:&MetadataCache,scanned:&std::sync::Mutex<HashMap<u32,(u32,u32)>>,
+        correction:&[i128],report:&AttemptHandle,cancelled:&impl Fn()->bool)->Result<Vec<(Vec<u32>,u32)>,String> {
+        if reference.context==second || reference.split.len()<2{return Ok(vec![]);}
+        let depth=reference.split.iter().sum::<u32>();
+        let (first_context,second)=if reference.split.len()==2 {
+            *scanned.lock().map_err(|_|"capacity discovery lock failed")?.entry(depth).or_insert((reference.context,second))
+        } else {(reference.context,second)};
+        let splits=if reference.split.len()==2 {
+            (0..=depth).map(|i|vec![i,depth-i]).collect::<Vec<_>>()
+        } else {split_neighbors(&reference.split)};
+        let candidates=splits.into_iter().map(|split|AdaptiveCandidate{context:first_context,split,..reference.clone()}).collect::<Vec<_>>();
+        cache_metadata_batches(launch,&candidates,identity,names,cache,report,cancelled).await?;
+        let free=physical_free(&identity.devices).await?;
+        let host=host_available_bytes();
+        let fixed_floor=if requested_minimum>0 {recommended_context_floor(slots,requested_minimum)}else{None};
+        let fixed_proven=fixed_floor.is_some_and(|n|n>=1024) && fixed_floor_payload_supported(launch,reference);
+        let eligible={
+            let rows=cache.lock().map_err(|_|"metadata cache lock failed")?;
+            candidates.iter().filter(|c|rows.get(*c).is_some_and(|r|
+                assigned_gpu_weights(r,names).is_some_and(|w|!weights_exceed_physical(&w,&free))
+                && r.iter().find(|v|v.name=="Host").is_none_or(|v|host.zip(v.resident_model_bytes()).is_some_and(|(h,m)|m<=h))
+                && (!fixed_proven || fixed_floor.and_then(|n|rows.get(&AdaptiveCandidate{context:n,..(*c).clone()}))
+                    .and_then(|r|MinimumCutMemory::from_rows(r,names,true)).is_none_or(|p|!p.excludes(&free)))))
+                .map(|c|AdaptiveCandidate{context:second,..c.clone()}).collect::<Vec<_>>()
+        };
+        cache_metadata_batches(launch,&eligible,identity,names,cache,report,cancelled).await?;
+        let free=physical_free(&identity.devices).await?;
+        let host=host_available_bytes();
+        let budget=context_estimation_budget(&free);
+        let rows=cache.lock().map_err(|_|"metadata cache lock failed")?;
+        let mut hints=Vec::new();
+        for c in &eligible {
+            let a=AdaptiveCandidate{context:first_context,..c.clone()};
+            let (Some(first),Some(later))=(rows.get(&a),rows.get(c)) else{continue;};
+            if let Some(center)=context_ordering_hint(a.context,first,c.context,later,names,&budget,host,correction,maximum,slots) {
+                if requested_minimum>0 && recommended_context_floor(slots,requested_minimum).is_some_and(|floor|center<floor) {
+                    // This is a poor estimate, not a larger-capacity challenger.
+                    // The floor-aware frontier can still test the exact floor.
+                    continue;
+                }
+                if let Some(window)=recommended_context_window(center,maximum,slots,requested_minimum){
+                    if let Some(upper)=window.into_iter().max(){hints.push((c.split.clone(),upper));}
+                }
+            }
+        }
+        hints.sort_by(|a,b|b.1.cmp(&a.1).then_with(||a.0.cmp(&b.0)));
+        report.record_trial(&json!({"status":"context_capacity_discovery","gpuLayers":depth,
+            "scope":if reference.split.len()==2{"all two-device cuts"}else{"adjacent layer transfers"},
+            "reference":first_context,"secondReference":second,"cuts":candidates.len(),
+            "weightFeasibleCuts":eligible.len(),"validatedContextHints":hints,"physicalFree":free,
+            "reason":"Metadata orders additional context-capacity challengers; only actual verified allocations and complete samples can win"}))?;
+        Ok(hints)
+    }
+
     // A retained worker request uses one fixed split and load mode. Auto and
     // explicit pipeline candidates share weights and the invocation proof set.
     async fn schedule_candidates(launch:&Launch,candidates:Vec<AdaptiveCandidate>,identity:&Identity,names:&[String],
-        cache:&MetadataCache,correction:&ContextEstimateCorrection,workload:[u32;2],historical:&HashSet<AdaptiveCandidate>,recommended:bool,initial_placement:bool,
-        incumbent:Option<f64>,contention:&impl Fn()->ContentionSnapshot,report:&AttemptHandle,cancelled:&impl Fn()->bool)->Result<DiscoveryOutcome,String> {
+        cache:&MetadataCache,payload_cache:&OnceLock<Option<DepthPayloadProof>>,capacity_scanned:&std::sync::Mutex<HashMap<u32,(u32,u32)>>,correction:&ContextEstimateCorrection,workload:[u32;2],historical:&HashSet<AdaptiveCandidate>,recommended:bool,requested_minimum:u32,initial_placement:bool,
+        incumbent:Option<f64>,minimum_history:&MinimumProbeHistory,rejected:&[AdaptiveCandidate],contention:&impl Fn()->ContentionSnapshot,report:&AttemptHandle,cancelled:&impl Fn()->bool)->Result<DiscoveryOutcome,String> {
         let marker:Option<Value>=read_json(&launch.cwd.join("context-calibration.json"));
         if !read_json::<Capability>(&launch.cwd.join("context-calibration.json")).is_some_and(|m|retained_proof_capability(&m)) {
             return Err("Adaptive placement requires the retained interactive-comparison runtime; refusing to benchmark unproven candidates".into());
         }
         let mtp_supported=marker.as_ref().is_some_and(|m|m["embeddedMtpRetainedWeights"]==true);
+        let external_mtp_supported=marker.as_ref().is_some_and(|m|m["externalMtpRetainedWeights"]==true);
         let mut groups:Vec<Vec<AdaptiveCandidate>>=vec![];
         for c in candidates {
             if let Some(group)=groups.iter_mut().find(|g|g[0].split==c.split && g[0].mmap==c.mmap) {
@@ -3236,7 +3756,7 @@ mod native {
             check_cancelled(cancelled)?;
             let trial=candidate_launch(launch,&group[0]);
             let Some(e)=eligible(&trial.args,has_environment_override()) else{return Err("Unsupported retained probe launch geometry".into());};
-            if e.draft || (e.mtp && !mtp_supported){return Err("Runtime cannot verify retained speculative geometry".into());}
+            if (e.draft && !e.mtp) || (e.mtp && if e.draft {!external_mtp_supported} else {!mtp_supported}) {return Err("Runtime cannot verify retained speculative geometry".into());}
             let arg=|flag:&str|e.private_args.windows(2).find(|p|canonical_flag(&p[0])==flag).map(|p|p[1].clone());
             let (Some(k),Some(v))=(arg("--cache-type-k"),arg("--cache-type-v")) else{return Err("Missing retained probe KV precision".into());};
             let unified=e.private_args.iter().any(|a|a=="--kv-unified");
@@ -3258,6 +3778,10 @@ mod native {
                 // The native metadata protocol requires at least 1024 tokens.
                 let minimum=1024u32.div_ceil(align)*align;
                 reference_candidate.context=reference_candidate.context.max(minimum).min(maximum);
+                if requested_minimum>0 {
+                    reference_candidate.context=recommended_context_floor(slots,requested_minimum)
+                        .ok_or("minimum context overflow")?.max(minimum).min(maximum);
+                }
             }
             let reference=reference_candidate.context;
             let metadata_rows=match estimate_candidate(launch,&reference_candidate,identity,names,cache,report,cancelled).await {
@@ -3272,6 +3796,67 @@ mod native {
                 }
             };
             let metadata=Some(&metadata_rows);
+            let Some(weights)=assigned_gpu_weights(&metadata_rows,names) else{
+                report.record_trial(&json!({"status":"retained_probe_unresolved","candidates":group,
+                    "reason":"Exact assigned weight evidence unavailable; no sustained benchmark admitted"}))?;
+                outcome.unresolved=true;
+                continue;
+            };
+            outcome.assigned_weights.insert(reference_candidate.split.clone(),weights.clone());
+            // Weight-only rejection must precede the mathematical context
+            // window. A zero window is NOT proof of physical insufficiency.
+            // Use unbuffered, PCI-ordered dedicated memory, exactly as the
+            // existing retained-load and final-allocation guards do.
+            let available=physical_free(&identity.devices).await?;
+            let aligned_floor=if recommended && requested_minimum>0 {
+                recommended_context_floor(slots,requested_minimum).ok_or("minimum context overflow")?
+            } else {0};
+            let aggregate_weight_deficit=weights.iter().map(|&n|u128::from(n)).sum::<u128>()>available.iter().map(|&n|u128::from(n)).sum::<u128>();
+            if aligned_floor>=1024 && !aggregate_weight_deficit {
+                outcome.minimum_plan=minimum_cut_plan(launch,&reference_candidate,aligned_floor,identity,names,cache,report,cancelled).await?;
+                outcome.assigned_weights.extend(outcome.minimum_plan.iter().map(|(s,r)|(s.clone(),r.weights.clone())));
+            }
+            if weights_exceed_physical(&weights,&available) {
+                report.record_trial(&json!({"status":"known_weight_bound","candidate":reference_candidate,
+                    "requiredModelBytes":weights,"physicalFree":available,"pciDevices":identity.devices,"phase":"before_context_window"}))?;
+                outcome.rejected=true;
+                outcome.weight_rejected=true;
+                if weights.iter().map(|&n|u128::from(n)).sum::<u128>()>available.iter().map(|&n|u128::from(n)).sum::<u128>() {
+                    if payload_cache.get().is_none(){
+                        let proof=native_depth_payload(launch,&reference_candidate,identity,names,report,cancelled).await?;
+                        // Check the bound against this independently validated
+                        // assigned model allocation before using it.
+                        let depth=reference_candidate.split.iter().sum::<u32>();
+                        let proof=proof.filter(|p|p.required(depth).is_some_and(|n|
+                            u128::from(n)<=weights.iter().map(|&w|u128::from(w)).sum::<u128>()));
+                        let _=payload_cache.set(proof);
+                    }
+                    outcome.depth_payload=payload_cache.get().and_then(|p|p.clone());
+                    let depth=reference_candidate.split.iter().sum::<u32>();
+                    // If the lower bound cannot prove this depth impossible,
+                    // retain the existing exact cut-specific proof.
+                    if !outcome.depth_payload.as_ref().is_some_and(|p|p.excludes(depth,&available)){
+                        if aligned_floor>=1024 {
+                            outcome.minimum_plan=minimum_cut_plan(launch,&reference_candidate,aligned_floor,identity,names,cache,report,cancelled).await?;
+                            outcome.assigned_weights.extend(outcome.minimum_plan.iter().map(|(s,r)|(s.clone(),r.weights.clone())));
+                        } else {
+                            outcome.assigned_weights.extend(batch_weight_cuts(launch,&reference_candidate,identity,names,cache,report,cancelled).await?);
+                        }
+                    }
+                }
+                continue;
+            }
+            if aligned_floor>0 {
+                let available=physical_free(&identity.devices).await?;
+                if let Some(fixed)=outcome.minimum_plan.get(&reference_candidate.split).and_then(|p|p.fixed.as_ref()).filter(|n|weights_exceed_physical(n,&available)){
+                    report.record_trial(&json!({"status":"minimum_context_payload_exceeds_physical_free","candidate":reference_candidate,
+                        "minimumContext":aligned_floor,"requiredGpuBytesLowerBound":fixed,"physicalFree":available,"pciDevices":identity.devices,
+                        "reason":"Native fixed model and context tensor buffers alone exceed current dedicated memory; no compute estimate or allowance used"}))?;
+                    outcome.minimum_payload_rejected=true;
+                    outcome.rejected=true;
+                    continue;
+                }
+            }
             if recommended {
                 let host=host_available_bytes();
                 let mut second_reference=None;
@@ -3280,7 +3865,7 @@ mod native {
                 let estimation_budget=context_estimation_budget(&available);
                 let calculated={
                     let mut second=reference_candidate.clone();
-                    let window=recommended_context_window(reference,maximum,slots).ok_or("invalid metadata reference context")?;
+                    let window=recommended_context_window(reference,maximum,slots,0).ok_or("invalid metadata reference context")?;
                     second.context=window.iter().copied().find(|&n|n>reference).or_else(||window.iter().copied().find(|&n|n<reference && n>=1024)).unwrap_or(reference);
                     if second.context==reference {reference} else {
                         let other=match estimate_candidate(launch,&second,identity,names,cache,report,cancelled).await {
@@ -3301,8 +3886,23 @@ mod native {
                             &applied_error,maximum,slots).ok_or("No mathematical context estimate")?
                     }
                 };
+                let mut calculated=calculated;
+                let mut available=available;
+                let mut estimation_budget=estimation_budget;
+                let mut host=host;
+                if let Some(second)=second_reference {
+                    outcome.capacity_challengers.extend(capacity_challengers(launch,&reference_candidate,second,maximum,slots,requested_minimum,
+                        identity,names,cache,capacity_scanned,&applied_error,report,cancelled).await?);
+                    available=physical_free(&identity.devices).await?;
+                    estimation_budget=context_estimation_budget(&available);
+                    host=host_available_bytes();
+                    let other=AdaptiveCandidate{context:second,..reference_candidate.clone()};
+                    let other=estimate_candidate(launch,&other,identity,names,cache,report,cancelled).await?;
+                    calculated=context_ordering_hint(reference,&metadata_rows,second,&other,names,&estimation_budget,host,
+                        &applied_error,maximum,slots).ok_or("No mathematical context estimate after capacity discovery")?;
+                }
                 let center=initial_center.map_or(calculated,|healthy|healthy.min(calculated));
-                let Some(contexts)=recommended_context_window(center,maximum,slots) else {
+                let Some(contexts)=recommended_context_window(center,maximum,slots,requested_minimum) else {
                     report.record_trial(&json!({"status":"retained_probe_unresolved","split":group[0].split,
                         "contextHint":center,"reason":"Mathematical center does not hold the complete workload; no invented minimum-context candidate"}))?;
                     outcome.unresolved=true;
@@ -3315,24 +3915,46 @@ mod native {
                 }).collect();
                 report.record_trial(&json!({"status":"context_fit_hint","split":group[0].split,"reference":reference,
                     "secondReference":second_reference,"historicalCenter":initial_center,"observedMetadataErrorBytes":applied_error.iter().map(|v|*v as i64).collect::<Vec<_>>(),
-                    "contextHint":center,"centerContext":contexts[0],"candidates":contexts,
+                    "contextHint":center,"centerContext":contexts[0],"candidates":contexts,"requestedMinimumContext":requested_minimum,
                     "offsetTokens":5000,"alignment":slots.saturating_mul(256),
                     "physicalFree":available,"estimationBudgetBytes":estimation_budget,"estimationBufferBytesPerGpu":CONTEXT_ESTIMATION_BUFFER_BYTES,"hostAvailable":host,
                     "reason":"User-authorized buffered mathematical center and one neighboring context on either side; actual admission uses unbuffered free VRAM"}))?;
             }
-            let Some(weights)=metadata.and_then(|rows|names.iter().map(|n|rows.iter().find(|r|&r.name==n).map(|r|r.model)).collect::<Option<Vec<_>>>()) else{
-                report.record_trial(&json!({"status":"retained_probe_unresolved","candidates":group,
-                    "reason":"Exact assigned weight evidence unavailable; no sustained benchmark admitted"}))?;
-                outcome.unresolved=true;
-                continue;
-            };
+            if aligned_floor>0 && minimum_history.keys().any(|c|c.split==group[0].split && c.mmap==group[0].mmap && c.pipeline==group[0].pipeline) {
+                let free=physical_free(&identity.devices).await?;
+                let host=host_available_bytes();
+                let mut retry=minimum_history.iter().filter(|(c,_)|c.split==group[0].split && c.mmap==group[0].mmap && c.pipeline==group[0].pipeline)
+                    .filter_map(|(c,e)|{
+                        let need=e.retry.as_ref().filter(|n|n.fits(&free,host));
+                        if need.is_none(){
+                            outcome.unresolved|=e.unresolved;
+                            outcome.rejected|=e.rejected;
+                        }
+                        need.map(|n|(c.clone(),n.clone()))
+                    }).collect::<Vec<_>>();
+                retry.sort_by_key(|(c,_)|c.context);
+                report.record_trial(&json!({"status":"minimum_context_window_revisited","split":group[0].split,"physicalFree":free,"hostAvailable":host,
+                    "retries":retry.iter().map(|(c,n)|json!({"candidate":c,"requiredGpuBytes":n.gpu,"requiredHostBytes":n.host,"measured":n.measured})).collect::<Vec<_>>(),
+                    "reason":"Preserve original window and completed evidence; retry only exact candidates with newly covered requirements"}))?;
+                pending=retry.into_iter().map(|(c,_)|c).collect();
+                if pending.is_empty(){continue;}
+            }
+            pending.retain(|c|!rejected.iter().any(|r|r.context==c.context && r.split==c.split && r.mmap==c.mmap
+                && (c.pipeline.is_none() || r.pipeline==c.pipeline)));
+            if pending.is_empty(){continue;}
             let mut probe_queue:VecDeque<Vec<AdaptiveCandidate>>=vec![pending].into();
             let mut resource_rechecked=HashSet::new();
-            while let Some(batch)=probe_queue.pop_front() {
+            while let Some(mut batch)=probe_queue.pop_front() {
                 check_cancelled(cancelled)?;
                 let free=physical_free(&identity.devices).await?;
                 let host=host_available_bytes();
-                if weights.iter().zip(&free).any(|(w,f)|w>f) {
+                if aligned_floor>0 {
+                    batch.retain(|c|minimum_history.get(c).is_none_or(|e|
+                        e.retry.as_ref().is_some_and(|n|n.fits(&free,host))));
+                    if batch.is_empty(){continue;}
+                }
+                if weights_exceed_physical(&weights,&free) {
+                    outcome.weight_rejected=true;
                     for c in &batch {
                         report.record_trial(&json!({"status":"known_weight_bound","candidate":c,
                             "requiredModelBytes":weights,"physicalFree":free,"pciDevices":identity.devices,"phase":"retained_probe"}))?;
@@ -3344,10 +3966,10 @@ mod native {
                 // or compute, are relevant to this optional probe's load
                 // guard. Unknown host geometry is not proof of failure
                 // and cannot admit a sustained benchmark.
-                let host_model=metadata.as_ref().and_then(|rows|rows.iter().find(|r|r.name=="Host")).map(|r|r.model);
+                let host_model=metadata.as_ref().and_then(|rows|rows.iter().find(|r|r.name=="Host")).and_then(ContextMemoryRow::resident_model_bytes);
                 if host.zip(host_model).is_none_or(|(available,model)|model>available){
                     report.record_trial(&json!({"status":"retained_host_weight_guard","candidates":batch,
-                        "hostModelBytes":host_model,"hostAvailable":host}))?;
+                        "residentHostModelBytes":host_model,"fileBackedModelBytes":metadata.as_ref().and_then(|rows|rows.iter().find(|r|r.name=="Host")).and_then(|r|r.file_backed_model_bytes),"fileBackedLookupBytes":metadata.as_ref().and_then(|rows|rows.iter().find(|r|r.name=="Host")).and_then(|r|r.file_backed_lookup_bytes),"hostAvailable":host}))?;
                     report.record_trial(&json!({"status":"retained_probe_unresolved","candidates":batch,
                         "reason":"Host telemetry or assigned host weight budget unavailable"}))?;
                     outcome.unresolved=true;
@@ -3391,6 +4013,11 @@ mod native {
                 report.update(|a|a.detail=Some(format!("Finding context fit and comparing finalists on retained weights: layers {:?}, mmap {}",group[0].split,group[0].mmap)));
                 let mut conditions=BenchmarkConditions{shape:INTERACTIVE_SHAPE,before:benchmark_environment(&identity.devices,contention).await,
                     observed_pool:vec![],after:None};
+                if aligned_floor>0 {
+                    for c in &selected {
+                        outcome.minimum_attempts.insert(c.clone(),MinimumProbeEvidence{rejected:false,unresolved:true,retry:None});
+                    }
+                }
                 let worker_result={
                     let worker=run_context_worker_locked::<_,ContextBatchResult>(&trial,&plan,report,cancelled);
                     tokio::pin!(worker);
@@ -3488,6 +4115,21 @@ mod native {
                     c.context=row.context;
                     c.pipeline=row.requested_pipeline;
                     completed.insert((c.context,c.pipeline));
+                    if aligned_floor>0 {
+                        let (rejected,unresolved,retry)=match row.status.as_str(){
+                            "screened"|"equivalent"=>(false,false,None),
+                            "allocation_exceeds_dedicated"=>{
+                                let retry=row.allocation.as_ref().and_then(|a|a.iter().map(RetainedAllocation::lower_bound).collect::<Option<Vec<_>>>())
+                                    .and_then(|gpu|MinimumRetryNeed{gpu,host:row.host_allocation,measured:true}.after_failure(&free,host));
+                                (true,false,retry)
+                            },
+                            "allocation_oom"|"execution_oom"|"equivalent_kv_oom"=>
+                                (true,false,minimum_retry_hint(&c,cache,names,&free,host)),
+                            _=>(false,true,None),
+                        };
+                        if row.status=="deferred_ring"{outcome.minimum_attempts.remove(&c);}
+                        else {outcome.minimum_attempts.insert(c.clone(),MinimumProbeEvidence{rejected,unresolved,retry});}
+                    }
                     match row.status.as_str(){
                         "screened"|"equivalent"=>{
                             if !retained_screen_fits(row,&after,host_after) {
@@ -3495,6 +4137,10 @@ mod native {
                                     "reason":"Post-worker dedicated or host resources no longer cover observed allocation",
                                     "physicalFreeAfter":after,"hostAvailableAfter":host_after,"receipt":row}))?;
                                 outcome.unresolved=true;
+                                if aligned_floor>0 && row.status=="screened" {
+                                    proven.push(ScreenedCandidate::from_row(c,row,[receipt.prompt_tokens,receipt.generated_tokens])
+                                        .ok_or("validated screen lacks execution or allocation evidence")?);
+                                }
                                 continue;
                             }
                             if row.status=="equivalent" {
@@ -3595,11 +4241,11 @@ mod native {
         Ok(outcome)
     }
 
-    pub(super) async fn prepare_adaptive(launch:&Launch,report:&AttemptHandle,recommended:bool,policy:&str,
+    pub(super) async fn prepare_adaptive(launch:&Launch,report:&AttemptHandle,recommended:bool,requested_minimum:u32,policy:&str,
         seeds:&[crate::model_profiles::PlacementSeed],rejected:&[AdaptiveCandidate],cancelled:impl Fn()->bool,
         contention:impl Fn()->ContentionSnapshot)->Result<Prepared,String> {
         let start=Instant::now();
-        let result=adaptive_search(launch,report,recommended,policy,seeds,rejected,&cancelled,start,&contention).await;
+        let result=adaptive_search(launch,report,recommended,requested_minimum,policy,seeds,rejected,&cancelled,start,&contention).await;
         if let Err(err)=&result {
             let status=if cancelled() {"cancelled"} else if err.starts_with("No verified") {"no_feasible_placement"} else {"calibration_failed"};
             report.reason(status,err);
@@ -3607,24 +4253,25 @@ mod native {
         result
     }
 
-    async fn adaptive_search(launch:&Launch,report:&AttemptHandle,recommended:bool,policy:&str,
+    async fn adaptive_search(launch:&Launch,report:&AttemptHandle,recommended:bool,requested_minimum:u32,policy:&str,
         seeds:&[crate::model_profiles::PlacementSeed],rejected:&[AdaptiveCandidate],cancelled:&impl Fn()->bool,started:Instant,
         contention:&impl Fn()->ContentionSnapshot)->Result<Prepared,String> {
         check_cancelled(cancelled)?;
-        if !matches!(policy,"off"|"light"|"balanced"|"aggressive") {return Err("invalid RAM offload policy".into());}
+        if !matches!(base_ram_policy(policy),"off"|"light"|"balanced"|"aggressive")
+            || (direct_ram_policy(policy) && base_ram_policy(policy)=="off") {return Err("invalid RAM offload policy".into());}
         if !context_worker_supported(launch) {return Err("Adaptive placement requires the retained interactive-comparison runtime. Update the runtime component before calibration; no unverified candidates will be benchmarked.".into());}
         let mut launch=launch.clone();
         set_value_arg(&mut launch.args,"--fit-target","0");
         let e=eligible(&launch.args,has_environment_override()).ok_or("unsupported adaptive launch configuration")?;
         if e.mtp && !read_json::<Value>(&launch.cwd.join("context-calibration.json"))
-            .is_some_and(|marker|marker["embeddedMtpMetadata"]==true && marker["embeddedMtpRetainedWeights"]==true) {
-            return Err("Runtime does not implement verified embedded MTP retained-allocation screening".into());
+            .is_some_and(|marker|if e.draft {marker["externalMtpMetadata"]==true && marker["externalMtpRetainedWeights"]==true} else {marker["embeddedMtpMetadata"]==true && marker["embeddedMtpRetainedWeights"]==true}) {
+            return Err("Runtime does not implement verified MTP retained-allocation screening for the selected draft model".into());
         }
         fs::create_dir_all(launch.state.join("profiles")).map_err(|e|e.to_string())?;
         let _lock=try_lock(&launch.state.join("locks/calibration.lock")).ok_or("another calibration holds the calibration lock")?;
         let default=estimate(e.request_context,&History::default());
         let mut prep=Prepared{state:launch.state.clone(),prompt:default[0],generate:default[1],ram:None,ram_mode:None,
-            recommended_context:None,expected_pipeline:None,expected_cpu_layers:0,host_model_mib:None,gpu_model_mib:vec![],allocation_pci:vec![]};
+            recommended_context:None,expected_pipeline:None,expected_cpu_layers:0,host_model_mib:None,file_backed_model_bytes:None,gpu_model_mib:vec![],allocation_pci:vec![]};
         report.status("discovering");
         let phase=Instant::now();
         let identity=match probe_checked(&launch,&e,&prep,cancelled).await {
@@ -3640,7 +4287,7 @@ mod native {
                     return Err("invalid single-device metadata discovery".into());
                 }
                 let pci=pci_id(&data.devices[0].pci).ok_or("invalid single-device PCI identity")?;
-                Identity{baseline:vec![data.full_layers],devices:vec![pci],native_fingerprint:None}
+                Identity{baseline:vec![data.full_layers],native_proportional:None,devices:vec![pci],native_fingerprint:None}
             }
             Err(err)=>return Err(err),
         };
@@ -3657,19 +4304,27 @@ mod native {
         }else{1};
         let model=launch.args.windows(2).find(|p|canonical_flag(&p[0])=="--model").ok_or("missing model path")?;
         let native=crate::gguf::read_model_info(Path::new(&model[1])).and_then(|m|m.context_length).ok_or("native context metadata unavailable")?;
-        let mut contexts=adaptive_contexts(e.context,recommended,native,slots,seeds);
-        if contexts.is_empty(){return Err("no valid context candidates".into());}
+        let mut contexts=adaptive_contexts(e.context,recommended,native,slots,seeds,requested_minimum);
+        if contexts.is_empty(){
+            return Err(format!("No verified placement can be represented for the requested minimum of {requested_minimum} total tokens and model context limit"));
+        }
         let initial_free=physical_free(&identity.devices).await?;
         report.update(|a|{a.key=Some(key.clone());a.context=Some(e.context);a.workload=Some(workload);
             a.baseline=Some(identity.baseline.clone());a.physical_free=initial_free.clone();});
         let requested=read_json::<bool>(&report.pending_path()).unwrap_or(false);
+        let search_version=if recommended && requested_minimum>0 {"capacity-v4-minimum:"}else{"capacity-v2:"};
         let prior=profile(&launch.state,&key).filter(|p|p.full_layers==full)
-            .or_else(||if requested{None}else{recover_interrupted_profile(report,&key,full,workload)});
+            .or_else(||if requested{None}else{recover_interrupted_profile(report,&key,full,workload)})
+            .map(|mut p|{
+                if p.searched_min_context!=requested_minimum || ((recommended || direct_ram_policy(policy)) && !p.searched_policy.as_deref().is_some_and(|v|v.starts_with(search_version))) {
+                    p.expanded=false;
+                }
+                p
+            });
         if recommended {
             let maximum=*contexts.iter().max().ok_or("no native context")?;
             let alignment=slots.checked_mul(256).ok_or("context alignment overflow")?;
-            let shape=benchmark_workload(e.request_context,&learned);
-            let minimum=shape[0].checked_add(shape[1]).and_then(|n|n.checked_mul(slots)).ok_or("minimum calibration context overflow")?;
+            let minimum=recommended_context_floor(slots,requested_minimum).ok_or("minimum calibration context overflow")?;
             if let Some(p)=&prior {for row in &p.rows {if row.context>=minimum && row.context<=maximum && row.context%alignment==0 && !contexts.contains(&row.context){contexts.push(row.context);}}}
         }
         let original_mode=e.private_args.windows(2).find(|p|p[0]=="--load-mode").map(|p|p[1].clone()).ok_or("missing loading mode")?;
@@ -3677,10 +4332,24 @@ mod native {
         let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|e|e.to_string())?;
         let phase=Instant::now();
         let recheck=if requested{vec![]}else{earlier_incomplete_benchmarks(report,&key)};
-        let input=SearchInput{baseline:&identity.baseline,devices:&identity.devices,contexts,seeds,mode,explicit_pipeline:e.pipeline_parallelism,
+        let input=SearchInput{requested_minimum,baseline:&identity.baseline,native_proportional:identity.native_proportional.as_deref(),devices:&identity.devices,contexts,seeds,mode,explicit_pipeline:e.pipeline_parallelism,
             recommended,policy,slots,workload,prior:prior.as_ref(),requested,initial_free:initial_free.clone(),initial_host:host_available_bytes(),rejected,recheck:&recheck};
-        let metadata_cache=MetadataCache::default();
-        let context_correction=ContextEstimateCorrection::default();
+        let (saved_metadata,saved_payload,saved_correction)={
+            let evidence=report.recovery_evidence.lock().map_err(|_|"recovery evidence lock failed")?;
+            evidence.as_ref().filter(|p|!rejected.is_empty() && p.scope.key.as_deref()==Some(&key)
+                && p.scope.baseline==identity.baseline && p.scope.devices==identity.devices
+                && p.scope.policy==policy && p.scope.minimum==requested_minimum && p.scope.mode==input.mode
+                && p.scope.pipeline==e.pipeline_parallelism && p.scope.slots==slots
+                && p.scope.recommended==recommended && p.scope.workload==workload)
+                .map(|p|(p.metadata.clone(),p.depth_payload.clone(),p.context_correction.clone())).unwrap_or_default()
+        };
+        let metadata_cache=MetadataCache::new(saved_metadata);
+        let payload_cache=OnceLock::new();
+        if saved_payload.is_some(){let _=payload_cache.set(saved_payload);}
+        // Capacity hints depend on live resources. Recalculate hints using
+        // cached metadata instead of reusing stale ordering decisions.
+        let capacity_scanned=std::sync::Mutex::new(HashMap::new());
+        let context_correction=ContextEstimateCorrection::new(saved_correction);
         let initial_placement=std::sync::atomic::AtomicBool::new(true);
         // Only complete resident samples from this search may trigger a close
         // comparison on the *next* still-resident family. No retrospective reload.
@@ -3688,12 +4357,12 @@ mod native {
         let selected=run_candidate_flow(input,report,cancelled,
             || async {Ok((physical_free(&identity.devices).await?,host_available_bytes()))},
             || benchmark_environment(&identity.devices,contention),
-            |candidates,historical| {
-                let launch=&launch;let identity=&identity;let names=&names;let cache=&metadata_cache;let correction=&context_correction;let best=&best_resident;
+            |candidates,historical,minimum_history| {
+                let launch=&launch;let identity=&identity;let names=&names;let cache=&metadata_cache;let payload=&payload_cache;let capacity=&capacity_scanned;let correction=&context_correction;let best=&best_resident;
                 let initial=initial_placement.swap(false,std::sync::atomic::Ordering::Relaxed);
                 async move {
                     let incumbent=*best.lock().map_err(|_|"interactive incumbent lock failed")?;
-                    let out=schedule_candidates(launch,candidates,identity,names,cache,correction,workload,&historical,recommended,initial,incumbent,contention,report,cancelled).await?;
+                    let out=schedule_candidates(launch,candidates,identity,names,cache,payload,capacity,correction,workload,&historical,recommended,requested_minimum,initial,incumbent,&minimum_history,rejected,contention,report,cancelled).await?;
                     let mut current=best.lock().map_err(|_|"interactive incumbent lock failed")?;
                     for (_,rate) in &out.measurements {let t=workload_seconds(rate,workload);*current=Some(current.map_or(t,|a|a.min(t)));}
                     Ok(out)
@@ -3713,11 +4382,18 @@ mod native {
                 }
             },|rows| {
                 if requested {return Ok(());}
-                let p=Profile{schema:3,key:key.clone(),full_layers:full,searched_free:initial_free.clone(),searched_policy:None,
+                let p=Profile{searched_min_context:requested_minimum,schema:3,key:key.clone(),full_layers:full,searched_free:initial_free.clone(),searched_policy:None,
                     prompt_tokens:workload[0],generated_tokens:workload[1],rows:rows.to_vec(),expanded:false,
                     observed_at:learned.total,calibration_seconds:Some(started.elapsed().as_secs_f64())};
                 write_json(&launch.state.join("profiles").join(format!("{key}.json")),&p).map_err(|e|e.to_string())
             }).await?;
+        {
+            let mut evidence=report.recovery_evidence.lock().map_err(|_|"recovery evidence lock failed")?;
+            if let Some(p)=evidence.as_mut().filter(|p|p.scope.key.as_deref()==Some(&key)) {
+                p.metadata=metadata_cache.into_inner().map_err(|_|"metadata cache lock failed")?;
+                p.context_correction=context_correction.into_inner().map_err(|_|"context estimate correction lock failed")?;
+            }
+        }
         if selected.reused {
             if let Some(mut saved)=prior.clone() {
                 let changed=saved.rows.iter().zip(&selected.rows).any(|(a,b)|a.qualified!=b.qualified);
@@ -3737,7 +4413,7 @@ mod native {
         for row in selected.rows {merge_measurement_for_workload(&mut saved_rows,row,workload);}
         let chosen_key=measurement_key(&selected.row);
         for row in &mut saved_rows {if !row.sample_pairs.is_empty(){row.qualified=measurement_key(row)==chosen_key;}}
-        let saved=Profile{schema:3,key:key.clone(),full_layers:full,searched_free:initial_free,searched_policy:Some(policy.into()),prompt_tokens:workload[0],generated_tokens:workload[1],
+        let saved=Profile{searched_min_context:requested_minimum,schema:3,key:key.clone(),full_layers:full,searched_free:initial_free,searched_policy:Some(format!("{search_version}{policy}")),prompt_tokens:workload[0],generated_tokens:workload[1],
             rows:saved_rows,expanded:true,observed_at:learned.total,calibration_seconds:Some(started.elapsed().as_secs_f64())};
         write_json(&launch.state.join("profiles").join(format!("{key}.json")),&saved).map_err(|e|e.to_string())?;
         write_json(&report.pending_path(),&false).map_err(|e|e.to_string())?;
@@ -3746,12 +4422,14 @@ mod native {
 
     struct SearchInput<'a> {
         baseline:&'a [u32],
+        native_proportional:Option<&'a [u32]>,
         devices:&'a [PciId],
         contexts:Vec<u32>,
         seeds:&'a [crate::model_profiles::PlacementSeed],
         mode:String,
         explicit_pipeline:Option<bool>,
         recommended:bool,
+        requested_minimum:u32,
         policy:&'a str,
         slots:u32,
         workload:[u32;2],
@@ -3761,6 +4439,41 @@ mod native {
         initial_host:Option<u64>,
         rejected:&'a [AdaptiveCandidate],
         recheck:&'a [AdaptiveCandidate],
+    }
+
+    #[derive(Clone,PartialEq,Eq)]
+    struct RecoveryScope {
+        key:Option<String>,
+        baseline:Vec<u32>,
+        devices:Vec<PciId>,
+        mode:String,
+        pipeline:Option<bool>,
+        recommended:bool,
+        minimum:u32,
+        slots:u32,
+        policy:String,
+        workload:[u32;2],
+        maximum:u32,
+    }
+    // A final-server rejection is part of the same load operation. Preserve
+    // validated native bounds, screens, exact attempted windows and samples
+    // across its retries, but never across a different search identity.
+    #[derive(Clone)]
+    pub(super) struct RecoveryEvidence {
+        scope:RecoveryScope,
+        rows:Vec<Rate>,
+        proofs:Vec<FrontierProof>,
+        attempted:HashSet<AdaptiveCandidate>,
+        resident_samples:HashSet<(u32,Vec<u32>,Option<String>,Option<bool>)>,
+        weight_bounds:HashMap<Vec<u32>,Vec<u64>>,
+        minimum_plan:HashMap<Vec<u32>,MinimumCutMemory>,
+        minimum_history:MinimumProbeHistory,
+        minimum_rejected_splits:HashSet<Vec<u32>>,
+        minimum_excluded_depths:HashSet<u32>,
+        depth_payload:Option<DepthPayloadProof>,
+        payload_excluded:HashSet<u32>,
+        metadata:HashMap<AdaptiveCandidate,Vec<ContextMemoryRow>>,
+        context_correction:Vec<i128>,
     }
 
     struct SearchSelection {
@@ -3813,6 +4526,7 @@ mod native {
 
     // These proofs are local to one search identity (KV settings, slots, PCI
     // order, model and runtime). Only evaluate() can produce a performance row.
+    #[derive(Clone)]
     struct FrontierProof {
         screen: ScreenedCandidate,
         historical: bool,
@@ -3955,9 +4669,11 @@ mod native {
         resources:R,environment:C,mut schedule:S,mut evaluate:E,mut checkpoint:impl FnMut(&[Rate])->Result<(),String>)->Result<SearchSelection,String>
     where R:Fn()->RF,RF:std::future::Future<Output=Result<(Vec<u64>,Option<u64>),String>>,
         C:Fn()->CF,CF:std::future::Future<Output=BenchmarkEnvironment>,
-        S:FnMut(Vec<AdaptiveCandidate>,HashSet<AdaptiveCandidate>)->SF,SF:std::future::Future<Output=Result<DiscoveryOutcome,String>>,
+        S:FnMut(Vec<AdaptiveCandidate>,HashSet<AdaptiveCandidate>,MinimumProbeHistory)->SF,SF:std::future::Future<Output=Result<DiscoveryOutcome,String>>,
         E:FnMut(AdaptiveCandidate,Vec<u64>,Option<u64>,bool)->EF,EF:std::future::Future<Output=Result<TrialOutcome,String>> {
-        let SearchInput{baseline,devices,mut contexts,seeds,mode,explicit_pipeline,recommended,policy,slots,workload,prior,requested,initial_free,initial_host,rejected,recheck}=input;
+        let SearchInput{baseline,native_proportional,devices,mut contexts,seeds,mode,explicit_pipeline,recommended,requested_minimum,policy,slots,workload,prior,requested,initial_free,initial_host,rejected,recheck}=input;
+        let direct=direct_ram_policy(policy);
+        let base_policy=base_ram_policy(policy);
         let full=baseline.iter().sum::<u32>();
         let alignment=slots.checked_mul(256).ok_or("context alignment overflow")?;
         let shape=benchmark_workload(0,&History::default());
@@ -3966,23 +4682,47 @@ mod native {
         // Preserve compatible historical measurements, but never rank another mode.
         let compatible_prior=prior.map(|p| {
             let mut p=p.clone();
+            if p.searched_min_context!=requested_minimum {p.expanded=false;}
             p.rows.retain(|r|r.load_mode.as_deref()==Some(mode.as_str())
                 && explicit_pipeline.is_none_or(|v|r.pipeline_parallelism==Some(v)));
             p
         });
         let prior=compatible_prior.as_ref();
-        contexts.retain(|&n|sustained_context_fits(n,slots,shape));
+        let minimum=if recommended && requested_minimum>0 {recommended_context_floor(slots,requested_minimum).ok_or("minimum context overflow")?}else{0};
+        contexts.retain(|&n|n>=minimum && sustained_context_fits(n,slots,shape));
         if full==0 || contexts.is_empty() || alignment==0 {
             return Err("No verified placement can be represented for the requested model and slots".into());
         }
         let mut excluded=rejected.to_vec();
+        let scope=RecoveryScope{
+            key:attempt(&report.state,&report.model_id).filter(|a|a.id==report.id).and_then(|a|a.key),
+            baseline:baseline.to_vec(),devices:devices.to_vec(),mode:mode.clone(),pipeline:explicit_pipeline,
+            recommended,minimum:requested_minimum,slots,policy:policy.into(),workload,
+            maximum:*contexts.iter().max().ok_or("missing native context")?,
+        };
+        let resume=report.recovery_evidence.lock().map_err(|_|"recovery evidence lock failed")?
+            .as_ref().filter(|p|!rejected.is_empty() && p.scope==scope).cloned();
+        if !requested && !rejected.is_empty() {
+            let mut rows=prior.map(|p|p.rows.clone()).unwrap_or_default();
+            if let Some(p)=&resume {for row in &p.rows {merge_measurement_for_workload(&mut rows,row.clone(),workload);}}
+            if let Some(winner)=adaptive_winner(&rows,devices,full,&contexts,&initial_free,initial_host,workload,policy,explicit_pipeline,&excluded).cloned() {
+                let row=qualify_selection(&mut rows,&winner);
+                report.record_trial(&json!({"status":"final_recovery_saved_alternative","rate":row,
+                    "physicalFree":initial_free,"rejected":rejected,"reason":"Try compatible previously measured placement before additional discovery"}))?;
+                return Ok(SearchSelection{row,rows,reused:true});
+            }
+        }
         if !requested {
             if let Some(p)=prior.filter(|p|p.expanded && p.rows.iter().any(Rate::is_qualified)) {
                 if let Some(row)=adaptive_winner(&p.rows,devices,full,&contexts,&initial_free,initial_host,workload,policy,explicit_pipeline,&excluded) {
-                    if row.split.iter().sum::<u32>()==full || (p.searched_policy.as_deref().is_some_and(|previous| {
-                        previous == policy || (policy == "light" && matches!(previous,"balanced"|"aggressive"))
-                            || (matches!(previous,"balanced"|"aggressive") && matches!(policy,"balanced"|"aggressive"))
-                    }) && p.searched_free.len()==initial_free.len() && initial_free.iter().zip(&p.searched_free).all(|(now,then)|now<=then)) {
+                    let previous=p.searched_policy.as_deref().map(|v|v.strip_prefix("capacity-v4-minimum:").or_else(||v.strip_prefix("capacity-v3-minimum:")).or_else(||v.strip_prefix("capacity-v2:")).unwrap_or(v));
+                    let same_search=previous.is_some_and(|previous| {
+                        if direct {previous==policy}
+                        else {!direct_ram_policy(previous) && (previous == policy || (policy == "light" && matches!(previous,"balanced"|"aggressive"))
+                            || (matches!(previous,"balanced"|"aggressive") && matches!(policy,"balanced"|"aggressive")))}
+                    });
+                    let resources_covered=p.searched_free.len()==initial_free.len() && initial_free.iter().zip(&p.searched_free).all(|(now,then)|now<=then);
+                    if (!direct && row.split.iter().sum::<u32>()==full && !previous.is_some_and(direct_ram_policy)) || (same_search && resources_covered) {
                         let mut rows=p.rows.clone();
                         let row=qualify_selection(&mut rows,row);
                         return Ok(SearchSelection{row,rows,reused:true});
@@ -3992,10 +4732,23 @@ mod native {
         }
         report.status("calibrating");
         let mut rows=if requested {vec![]}else{prior.map(|p|p.rows.clone()).unwrap_or_default()};
-        let mut proofs=Vec::<FrontierProof>::new();
-        let mut attempted=HashSet::<AdaptiveCandidate>::new();
-        let mut resident_samples=HashSet::new();
-        let mut weight_bounds=HashMap::<Vec<u32>,Vec<u64>>::new();
+        let (mut proofs,mut attempted,mut resident_samples,mut weight_bounds,mut minimum_plan,mut minimum_history,
+            mut minimum_rejected_splits,mut minimum_excluded_depths,mut depth_payload,mut payload_excluded):
+            (Vec<FrontierProof>,HashSet<AdaptiveCandidate>,HashSet<(u32,Vec<u32>,Option<String>,Option<bool>)>,
+             HashMap<Vec<u32>,Vec<u64>>,HashMap<Vec<u32>,MinimumCutMemory>,MinimumProbeHistory,
+             HashSet<Vec<u32>>,HashSet<u32>,Option<DepthPayloadProof>,HashSet<u32>)=
+            if let Some(p)=resume {
+                for row in p.rows {merge_measurement_for_workload(&mut rows,row,workload);}
+                for proof in &p.proofs {
+                    let n=proof.screen.candidate.context;
+                    if n>=minimum && n<=scope.maximum && n%alignment==0 && !contexts.contains(&n){contexts.push(n);}
+                }
+                report.record_trial(&json!({"status":"final_recovery_resume_evidence","rows":rows.len(),"screens":p.proofs.len(),
+                    "attempted":p.attempted.len(),"weightBounds":p.weight_bounds.len(),"minimumCuts":p.minimum_plan.len(),
+                    "minimumAttempts":p.minimum_history.len(),"reason":"Continue the same load using prior validated discovery evidence"}))?;
+                (p.proofs,p.attempted,p.resident_samples,p.weight_bounds,p.minimum_plan,p.minimum_history,
+                    p.minimum_rejected_splits,p.minimum_excluded_depths,p.depth_payload,p.payload_excluded)
+            }else{Default::default()};
         let base_contexts=contexts.clone();
         let maximum=*base_contexts.iter().max().ok_or("missing native context")?;
         let seed_split=|seed:&crate::model_profiles::PlacementSeed| {
@@ -4009,20 +4762,64 @@ mod native {
         };
         if !rows.is_empty(){checkpoint(&rows)?;}
         let mut previous_depth_winner:Option<Rate>=None;
-        let mut depth_unresolved=false;
-        for depth in (1..=full).rev() {
+        let first_depth=if direct {full.checked_sub(1).filter(|&n|n>0).ok_or("No partial GPU placement exists for this model")?}else{full};
+        let mut depths:VecDeque<u32>=(1..=first_depth).rev().collect();
+        if direct {
+            report.record_trial(&json!({"status":"direct_ram_entry","policy":base_policy,
+                "initialGpuLayers":first_depth,"fullLayers":full,"initialCpuLayers":full-first_depth,
+                "reason":"Explicit partial RAM placement selected; begin the existing partial-residency policy immediately, without a full-GPU allocation or failure prerequisite"}))?;
+            report.status("calibrating_ram");
+        }
+        while let Some(depth)=depths.pop_front() {
             check_cancelled(cancelled)?;
-            if depth<full {
-                if depth==full-1 {
-                    if depth_unresolved {
-                        return Err("Full-GPU feasibility is unresolved; insufficient capacity is not proven and RAM offload is not authorized by this result".into());
-                    }
-                    report.update(|a|a.full_scan_failed=true);
-                    if policy=="off"{break;}
-                    report.status("calibrating_ram");
+            // Resource changes can reopen a previously impossible suffix.
+            // Revisit it before choosing any lower-residency result.
+            if let Some(p)=&depth_payload{
+                let (free,host)=resources().await?;
+                let mut reopened:Vec<_>=payload_excluded.iter().copied().filter(|d|!p.excludes(*d,&free)
+                    && (minimum==0 || minimum_depth_has_work(*d,&free,host,&minimum_plan,&weight_bounds,&minimum_history))).collect();
+                if !reopened.is_empty(){
+                    reopened.sort_unstable_by(|a,b|b.cmp(a));
+                    for d in &reopened{payload_excluded.remove(d);}
+                    previous_depth_winner=None;
+                    report.record_trial(&json!({"status":"depth_payload_resource_recheck","gpuLayers":reopened,
+                        "physicalFree":free,"reason":"Current dedicated resources cover previously excluded target payload; revisit higher residency before choosing"}))?;
+                    depths.push_front(depth);
+                    for d in reopened.into_iter().rev(){if minimum>0 {depths.retain(|n|*n!=d);} depths.push_front(d);}
+                    continue;
                 }
-                if policy=="light" && previous_depth_winner.is_some(){break;}
+                if depth<full && p.excludes(depth,&free){
+                    payload_excluded.insert(depth);
+                    report.record_trial(&json!({"status":"placement_depth_weight_exhausted","gpuLayers":depth,
+                        "source":"native_layer_payload","requiredPayloadBytes":p.required(depth),"physicalFree":free,"pciDevices":devices,
+                        "reason":"Conservative native target-only layer payload exceeds aggregate dedicated memory for every cut; no context estimate or weight load needed"}))?;
+                    continue;
+                }
             }
+            if minimum>0 {
+                let (free,host)=resources().await?;
+                let mut reopened=minimum_excluded_depths.iter().copied().filter(|d|!minimum_depth_exhausted(*d,&free,&minimum_plan)
+                    && minimum_depth_has_work(*d,&free,host,&minimum_plan,&weight_bounds,&minimum_history)).collect::<Vec<_>>();
+                if !reopened.is_empty(){
+                    reopened.sort_unstable_by(|a,b|b.cmp(a));
+                    for d in &reopened{minimum_excluded_depths.remove(d);}
+                    previous_depth_winner=None;
+                    report.record_trial(&json!({"status":"minimum_context_depth_resource_recheck","gpuLayers":reopened,"minimumContext":minimum,"physicalFree":free}))?;
+                    depths.push_front(depth);
+                    for d in reopened.into_iter().rev(){if minimum>0 {depths.retain(|n|*n!=d);} depths.push_front(d);}
+                    continue;
+                }
+                if depth<full && minimum_depth_exhausted(depth,&free,&minimum_plan){
+                    minimum_excluded_depths.insert(depth);
+                    report.record_trial(&json!({"status":"minimum_context_depth_exhausted","gpuLayers":depth,"minimumContext":minimum,"physicalFree":free,"pciDevices":devices,
+                        "reason":"Every cut has a validated fixed payload exceeding dedicated memory"}))?;
+                    continue;
+                }
+            }
+            let mut depth_unresolved=false;
+            let mut capacity_hints=HashMap::<Vec<u32>,u32>::new();
+            let mut weight_rejected_splits=HashSet::<Vec<u32>>::new();
+            if depth<full && base_policy=="light" && previous_depth_winner.is_some(){break;}
             let stage_policy=if depth==full{"off"}else{policy};
             let mut frontier=VecDeque::<Vec<u32>>::new();
             let mut queued=HashSet::<Vec<u32>>::new();
@@ -4033,11 +4830,14 @@ mod native {
             // presumed performance winners. Start from them and the native
             // allocation baseline, plus a live-free proportional alternative.
             for seed in seeds {
-                if let Some(split)=seed_split(seed).filter(|_|base_contexts.contains(&seed.context)) {push(split,&mut frontier,&mut queued);}
+                if let Some(split)=seed_split(seed).filter(|_|base_contexts.contains(&seed.context) || (recommended && requested_minimum>0)) {push(split,&mut frontier,&mut queued);}
             }
-            if let Some(p)=prior {for r in &p.rows {if base_contexts.contains(&r.context){push(r.split.clone(),&mut frontier,&mut queued);}}}
+            if let Some(p)=prior {for r in &p.rows {if base_contexts.contains(&r.context) || (recommended && requested_minimum>0){push(r.split.clone(),&mut frontier,&mut queued);}}}
             for c in recheck {if base_contexts.contains(&c.context){push(c.split.clone(),&mut frontier,&mut queued);}}
-            if depth==full {push(baseline.to_vec(),&mut frontier,&mut queued);}
+            if depth==full {
+                push(baseline.to_vec(),&mut frontier,&mut queued);
+                if let Some(native)=native_proportional {push(native.to_vec(),&mut frontier,&mut queued);}
+            }
             else {
                 let parent=previous_depth_winner.as_ref().map(|r|r.split.as_slice()).filter(|s|s.iter().sum::<u32>()==depth+1)
                     .unwrap_or(baseline);
@@ -4050,7 +4850,11 @@ mod native {
                 "reason":"Evaluate each distinct initial placement with the requested local context window"}))?;
             let (depth_best,free,host,_now) = loop {
                 check_cancelled(cancelled)?;
-                let wave: Vec<_> = frontier.drain(..).collect();
+                let mut wave: Vec<_> = frontier.drain(..).collect();
+                if minimum>0 {
+                    let (free,host)=resources().await?;
+                    wave.sort_by_key(|s|minimum_plan.get(s).map(|p|(p.excludes(&free),p.order_key(&free,host))).unwrap_or((false,(0,u64::MAX))));
+                }
                 let mut discovered = Vec::new();
                 let mut seen = HashSet::new();
                 let mut wave_rejected = false;
@@ -4058,11 +4862,36 @@ mod native {
                     {
                         let mode=&mode;
                         check_cancelled(cancelled)?;
-                        let (free,_) = resources().await?;
+                        let (free,host) = resources().await?;
+                        if minimum>0 && !minimum_cut_has_work(split,&free,host,&minimum_history) {
+                            for e in minimum_history.iter().filter(|(c,_)|&c.split==split).map(|(_,e)|e) {
+                                depth_unresolved|=e.unresolved;
+                                wave_rejected|=e.rejected;
+                            }
+                            report.record_trial(&json!({"status":"minimum_context_window_evidence_reused","split":split,
+                                "physicalFree":free,"hostAvailable":host,"reason":"Already attempted exact local window; retain previous samples and screens; no new allocation witness"}))?;
+                            continue;
+                        }
+                        if depth_payload.as_ref().is_some_and(|p|p.excludes(depth,&free)){
+                            wave_rejected=true;
+                            break;
+                        }
+                        if minimum>0 {
+                            if let Some(fixed)=minimum_plan.get(split).and_then(|p|p.fixed.as_ref()).filter(|n|weights_exceed_physical(n,&free)){
+                                report.record_trial(&json!({"status":"minimum_context_payload_exceeds_physical_free",
+                                    "candidate":AdaptiveCandidate{context:minimum,split:split.clone(),mmap:mode.clone(),pipeline:explicit_pipeline},
+                                    "minimumContext":minimum,"requiredGpuBytesLowerBound":fixed,"physicalFree":free,"pciDevices":devices,
+                                    "reason":"Cached exact mandatory payload still exceeds live dedicated resources"}))?;
+                                minimum_rejected_splits.insert(split.clone());
+                                wave_rejected=true;
+                                continue;
+                            }
+                        }
                         if let Some(weights) = weight_bounds.get(split).filter(|w| w.len()==free.len() && w.iter().zip(&free).any(|(n,f)|n>f)) {
                             report.record_trial(&json!({"status":"known_weight_bound","candidate":AdaptiveCandidate{context:maximum,split:split.clone(),mmap:mode.clone(),pipeline:explicit_pipeline},
                                 "requiredModelBytes":weights,"physicalFree":free,"pciDevices":devices}))?;
                             wave_rejected = true;
+                            weight_rejected_splits.insert(split.clone());
                             continue;
                         }
                         let mut family = Vec::new();
@@ -4075,17 +4904,69 @@ mod native {
                         if family.is_empty(){continue;}
                         let history=family.iter().filter(|c|historical_candidate(c)).cloned().collect();
                         let before=environment().await;
-                        let outcome=schedule(family,history).await?;
+                        let outcome=schedule(family,history,if minimum>0 {
+                            minimum_history.iter().filter(|(c,_)|&c.split==split).map(|(c,e)|(c.clone(),e.clone())).collect()
+                        }else{MinimumProbeHistory::new()}).await?;
                         let after=environment().await;
                         depth_unresolved |= outcome.unresolved;
                         wave_rejected |= outcome.rejected;
+                        for (cut,upper) in outcome.capacity_challengers {
+                            if cut.len()!=devices.len() || cut.iter().sum::<u32>()!=depth || upper>maximum || upper%alignment!=0 {
+                                return Err("incompatible context capacity hint".into());
+                            }
+                            capacity_hints.entry(cut).and_modify(|old|*old=(*old).max(upper)).or_insert(upper);
+                        }
+                        if outcome.weight_rejected {
+                            weight_rejected_splits.insert(split.clone());
+                            if minimum>0 {minimum_rejected_splits.insert(split.clone());}
+                        }
+                        if outcome.minimum_payload_rejected {minimum_rejected_splits.insert(split.clone());}
+                        if minimum>0 {
+                            for (c,evidence) in outcome.minimum_attempts {
+                                if c.split!=*split || c.mmap!=*mode || c.pipeline!=explicit_pipeline
+                                    || c.context<minimum || c.context>maximum || c.context%alignment!=0 {
+                                    return Err("incompatible minimum window attempt evidence".into());
+                                }
+                                if evidence.retry.is_some(){minimum_rejected_splits.insert(c.split.clone());}
+                                minimum_history.insert(c,evidence);
+                            }
+                            for c in outcome.measurements.iter().map(|(c,_)|c)
+                                .chain(outcome.finalists.iter().map(|p|&p.candidate))
+                                .chain(outcome.standby.iter().map(|p|&p.candidate)) {
+                                minimum_history.insert(c.clone(),MinimumProbeEvidence{rejected:false,unresolved:false,retry:None});
+                            }
+                            for (cut,plan) in outcome.minimum_plan {
+                                if cut.len()!=devices.len() || cut.iter().sum::<u32>()!=depth
+                                    || plan.weights.len()!=devices.len() || plan.estimated_gpu.len()!=devices.len()
+                                    || plan.fixed.as_ref().is_some_and(|v|v.len()!=devices.len()
+                                        || v.iter().zip(&plan.weights).any(|(f,w)|f<w)) {
+                                    return Err("incompatible minimum context payload evidence".into());
+                                }
+                                minimum_plan.insert(cut,plan);
+                            }
+                        }
+                        if let Some(p)=outcome.depth_payload {
+                            if p.devices!=devices.len() || p.suffix_bytes.len()!=full as usize+1
+                                || depth_payload.as_ref().is_some_and(|old|old!=&p){
+                                return Err("incompatible native layer payload proof".into());
+                            }
+                            depth_payload=Some(p);
+                        }
+                        // All entries are exact split-specific metadata, never
+                        // a prediction extrapolated from another placement.
+                        for (cut,weights) in outcome.assigned_weights {
+                            if cut.len()!=devices.len() || cut.iter().sum::<u32>()!=depth || weights.len()!=devices.len() {
+                                return Err("incompatible assigned weight evidence".into());
+                            }
+                            weight_bounds.insert(cut,weights);
+                        }
                         attempted.extend(outcome.compared);
                         for (c,rate) in outcome.measurements {
                             if c.split!=*split || c.mmap!=*mode || !matches_candidate(&rate,&c)
                                 || !rate.selection_eligible() || !rate.has_allocation_proof(devices)
                                 || !sustained_context_fits(c.context,slots,shape)
                                 || (!recommended && !base_contexts.contains(&c.context))
-                                || (recommended && (c.context>maximum || c.context%alignment!=0))
+                                || (recommended && (c.context<minimum || c.context>maximum || c.context%alignment!=0))
                                 || explicit_pipeline.is_some_and(|v|rate.pipeline_parallelism!=Some(v)) {return Err("incompatible retained performance evidence".into());}
                             if !contexts.contains(&c.context){contexts.push(c.context);}
                             resident_samples.insert((rate.context,rate.split.clone(),rate.load_mode.clone(),rate.pipeline_parallelism));
@@ -4102,7 +4983,7 @@ mod native {
                             if &c.split!=split || &c.mmap!=mode || explicit_pipeline.is_some_and(|v|c.pipeline!=Some(v))
                                 || c.pipeline.is_some_and(|v|v!=screen.pipeline)
                                 || (!recommended && !base_contexts.contains(&c.context))
-                                || (recommended && (c.context>maximum || c.context%alignment!=0)) {
+                                || (recommended && (c.context<minimum || c.context>maximum || c.context%alignment!=0)) {
                                 return Err("native feasibility returned incompatible candidate geometry".into());
                             }
                             if !sustained_context_fits(c.context,slots,shape) {
@@ -4128,10 +5009,78 @@ mod native {
                 depth_unresolved |= unresolved;
                 let depth_rows=rows.iter().filter(|r|r.split.iter().sum::<u32>()==depth).cloned().collect::<Vec<_>>();
                 let best=adaptive_winner(&depth_rows,devices,full,&contexts,&free,host,workload,stage_policy,explicit_pipeline,&excluded).cloned();
+                // Do not terminate on the first verified split when a different
+                // cut has a larger estimated local-window member. A hint never
+                // admits or rejects an allocation; actual candidates use the
+                // same native estimate and retained/real-server path as seeds.
+                if recommended {
+                    let largest=depth_rows.iter().filter(|r|adaptive_winner(std::slice::from_ref(*r),devices,full,&contexts,&free,host,workload,stage_policy,explicit_pipeline,&excluded).is_some())
+                        .map(|r|r.context).max().unwrap_or(0);
+                    let next=capacity_hints.iter().filter(|(cut,upper)|!queued.contains(*cut) && **upper>largest
+                        && (minimum==0 || minimum_cut_has_work(cut,&free,host,&minimum_history)))
+                        .max_by(|a,b|a.1.cmp(b.1).then_with(||b.0.cmp(a.0))).map(|(s,n)|(s.clone(),*n));
+                    if let Some((split,upper))=next {
+                        push(split.clone(),&mut frontier,&mut queued);
+                        report.record_trial(&json!({"status":"context_capacity_challenger","gpuLayers":depth,"split":split,
+                            "estimatedUpperContext":upper,"largestVerifiedContext":largest,
+                            "reason":"A distinct placement may support a larger context; compare its authorized local window before terminating discovery"}))?;
+                        continue;
+                    }
+                }
+                if minimum>0 {
+                    let reopened=minimum_rejected_splits.iter().filter(|s|s.iter().sum::<u32>()==depth
+                        && minimum_cut_can_reopen(s,&free,host,&minimum_plan,&weight_bounds,&minimum_history)
+                        && (best.is_none() || minimum_history.iter().any(|(c,e)|c.split==**s
+                            && e.retry.as_ref().is_some_and(|n|n.fits(&free,host))))).cloned().collect::<Vec<_>>();
+                    if !reopened.is_empty(){
+                        for split in &reopened{minimum_rejected_splits.remove(split);queued.remove(split);push(split.clone(),&mut frontier,&mut queued);}
+                        report.record_trial(&json!({"status":"minimum_context_payload_resource_recheck","splits":reopened,"minimumContext":minimum,"physicalFree":free,
+                            "reason":"Previously excluded or failed exact geometry has a newly covered requirement"}))?;
+                        continue;
+                    }
+                }
                 if best.is_some() {
                     report.record_trial(&json!({"status":"split_frontier_not_expanded","splits":wave,
                         "reason":"Competitive screened alternatives resolved against completed comparison evidence at current resources; no speculative transfer"}))?;
                     break (best,free,host,now);
+                }
+                if let Some(p)=depth_payload.as_ref().filter(|p|p.excludes(depth,&free)){
+                    payload_excluded.insert(depth);
+                    report.record_trial(&json!({"status":"placement_depth_weight_exhausted","gpuLayers":depth,
+                        "source":"native_layer_payload","requiredPayloadBytes":p.required(depth),"physicalFree":free,"pciDevices":devices,
+                        "reason":"Conservative native target-only layer payload exceeds aggregate dedicated memory for every cut; context and allowance are irrelevant"}))?;
+                    depth_unresolved=false;
+                    break (None,free,host,now);
+                }
+                if minimum>0 && minimum_depth_exhausted(depth,&free,&minimum_plan) {
+                    minimum_excluded_depths.insert(depth);
+                    report.record_trial(&json!({"status":"minimum_context_depth_exhausted","gpuLayers":depth,"minimumContext":minimum,"physicalFree":free,"pciDevices":devices,
+                        "reason":"Every cut has a validated mandatory model/context payload deficit; no allocation or compute estimate needed"}))?;
+                    depth_unresolved=false;
+                    break (None,free,host,now);
+                }
+                if depth_weights_exhausted(depth,&free,&weight_bounds) {
+                    report.record_trial(&json!({"status":"placement_depth_weight_exhausted","gpuLayers":depth,
+                        "physicalFree":free,"pciDevices":devices,
+                        "reason":"Every layer cut has validated assigned model bytes exceeding current dedicated memory; context and allowance are irrelevant"}))?;
+                    // Complete weight proof supersedes a missing context
+                    // estimate at this depth, never missing inference proof
+                    // for a cut whose weights could fit.
+                    depth_unresolved=false;
+                    break (None,free,host,now);
+                }
+                let reopened=weight_rejected_splits.iter().filter(|s|
+                    weight_bounds.get(*s).is_some_and(|w|!weights_exceed_physical(w,&free))
+                    && (minimum==0 || minimum_cut_can_reopen(s,&free,host,&minimum_plan,&weight_bounds,&minimum_history))).cloned().collect::<Vec<_>>();
+                if !reopened.is_empty() {
+                    for split in &reopened {
+                        weight_rejected_splits.remove(split);
+                        queued.remove(split);
+                        push(split.clone(),&mut frontier,&mut queued);
+                    }
+                    report.record_trial(&json!({"status":"weight_bound_resource_recheck","splits":reopened,"physicalFree":free,
+                        "reason":"Previously rejected assigned weights now fit; recheck the same placements before reducing GPU residency"}))?;
+                    continue;
                 }
                 if recommended {
                     report.record_trial(&json!({"status":"context_window_exhausted","splits":wave,
@@ -4139,9 +5088,31 @@ mod native {
                 }
                 // Entirely unavailable discovery is not capacity evidence. Try
                 // the other seeds in this wave first; never turn it into RAM consent.
-                if depth_unresolved && ((no_proof && !wave_rejected) || (!no_proof && !attempted.is_empty() && !rows.iter().any(|r|r.split.iter().sum::<u32>()==depth) && !wave_rejected)){break (None,free,host,now);}
+                if depth_unresolved && ((no_proof && !wave_rejected) || (!no_proof && !attempted.is_empty() && !rows.iter().any(|r|r.context>=minimum && r.split.iter().sum::<u32>()==depth) && !wave_rejected)){break (None,free,host,now);}
                 // No surviving placement at this depth. Only now pay for fresh
                 // split discovery; a failed finalist never discards a standby.
+                if minimum>0 && !minimum_plan.is_empty() {
+                    let mut available=minimum_plan.iter().filter(|(s,_)|s.iter().sum::<u32>()==depth && !queued.contains(*s)
+                        && minimum_cut_has_work(s,&free,host,&minimum_history)).collect::<Vec<_>>();
+                    available.sort_by_key(|(s,p)|(p.excludes(&free),p.order_key(&free,host),(*s).clone()));
+                    for (split,plan) in available {
+                        if plan.excludes(&free) {
+                            if plan.fixed.as_ref().is_some_and(|v|weights_exceed_physical(v,&free)){minimum_rejected_splits.insert(split.clone());}
+                            // Mark only proved unavailable cuts. Metadata-only
+                            // compute deficits remain actual discovery candidates.
+                            queued.insert(split.clone());
+                        } else {push(split.clone(),&mut frontier,&mut queued);}
+                    }
+                    if !frontier.is_empty(){
+                        report.record_trial(&json!({"status":"minimum_context_frontier_ordered","gpuLayers":depth,"minimumContext":minimum,"splits":frontier,"physicalFree":free,
+                            "reason":"Explore remaining cuts with room for the mandatory payload, ordered by floor memory estimates"}))?;
+                        continue;
+                    }
+                    // For one/two devices the plan may cover all cuts. All
+                    // unproved or missing rows must retain ordinary discovery.
+                    let covered=match devices.len(){1=>minimum_plan.contains_key(&vec![depth]),2=>(0..=depth).all(|i|minimum_plan.contains_key(&vec![i,depth-i])),_=>false};
+                    if covered {break (None,free,host,now);}
+                }
                 for split in wave {
                     let mut neighbors=split_neighbors(&split);
                     if let Some(weights)=weight_bounds.get(&split).cloned().or_else(||retained_split_bound(report,&split,devices,&free,false)) {
@@ -4151,12 +5122,44 @@ mod native {
                             (std::cmp::Reverse(weights[from].saturating_sub(free[from])),std::cmp::Reverse(free[to].saturating_sub(weights[to])))
                         });
                     }
-                    for n in neighbors {push(n,&mut frontier,&mut queued);}
+                    for n in neighbors {
+                        if minimum==0 || minimum_cut_has_work(&n,&free,host,&minimum_history){push(n,&mut frontier,&mut queued);}
+                    }
                 }
                 if frontier.is_empty() {break (None,free,host,now);}
                 report.record_trial(&json!({"status":"split_neighbor_refinement","gpuLayers":depth,"neighbors":frontier,
                     "reason":"No currently verified placement after screened alternatives; seek fresh proof for adjacent assignments"}))?;
             };
+            if let Some(p)=&depth_payload{
+                let mut reopened:Vec<_>=payload_excluded.iter().copied().filter(|d|!p.excludes(*d,&free)
+                    && (minimum==0 || minimum_depth_has_work(*d,&free,host,&minimum_plan,&weight_bounds,&minimum_history))).collect();
+                if !reopened.is_empty(){
+                    reopened.sort_unstable_by(|a,b|b.cmp(a));
+                    for d in &reopened{payload_excluded.remove(d);}
+                    previous_depth_winner=None;
+                    report.record_trial(&json!({"status":"depth_payload_resource_recheck","gpuLayers":reopened,
+                        "physicalFree":free,"reason":"Post-worker dedicated resources reopened higher-residency payload; revisit before selection"}))?;
+                    if depth_best.is_some(){depths.push_front(depth);}
+                    for d in reopened.into_iter().rev(){if minimum>0 {depths.retain(|n|*n!=d);} depths.push_front(d);}
+                    continue;
+                }
+            }
+            if minimum>0 {
+                let mut reopened=minimum_rejected_splits.iter().filter(|s|s.iter().sum::<u32>()>depth
+                    && minimum_cut_can_reopen(s,&free,host,&minimum_plan,&weight_bounds,&minimum_history)).cloned().collect::<Vec<_>>();
+                if !reopened.is_empty(){
+                    let mut levels=reopened.iter().map(|s|s.iter().sum::<u32>()).collect::<Vec<_>>();
+                    levels.sort_unstable_by(|a,b|b.cmp(a));levels.dedup();
+                    for split in reopened.drain(..){minimum_rejected_splits.remove(&split);}
+                    for d in &levels{minimum_excluded_depths.remove(d);}
+                    previous_depth_winner=None;
+                    depths.push_front(depth);
+                    report.record_trial(&json!({"status":"minimum_context_depth_resource_recheck","gpuLayers":levels,"minimumContext":minimum,"physicalFree":free,
+                        "reason":"A higher-residency cut's mandatory floor payload now fits; reconsider before selecting lower residency"}))?;
+                    for d in levels.into_iter().rev(){depths.retain(|n|*n!=d);depths.push_front(d);}
+                    continue;
+                }
+            }
             if depth==full {
                 if depth_best.is_some(){break;}
                 if depth_unresolved {
@@ -4164,10 +5167,14 @@ mod native {
                 }
                 report.update(|a|a.full_scan_failed=true);
                 if policy=="off"{break;}
+                report.record_trial(&json!({"status":"authorized_ram_transition","policy":base_policy,"gpuLayers":full,
+                    "directEntry":false,"fullGpuVerified":false,"fullGpuUnresolved":false,
+                    "physicalFree":free,"reason":"Full-GPU discovery resolved without a feasible placement; explicit RAM policy permits the existing lower-residency search"}))?;
+                report.status("calibrating_ram");
             }
             if depth<full {
                 if let Some(best)=depth_best {
-                    if policy=="light"{break;}
+                    if base_policy=="light"{break;}
                     if let Some(previous)=previous_depth_winner.as_ref() {
                         let pair=[previous.clone(),best.clone()];
                         if adaptive_winner(&pair,devices,full,&contexts,&free,host,workload,policy,explicit_pipeline,&excluded)
@@ -4194,14 +5201,14 @@ mod native {
                 &excluded,report,&resident_samples,&mut attempted,&mut weight_bounds,&mut rows,cancelled,
                 &resources,&environment,&mut evaluate,&mut checkpoint).await?;
             let leader=adaptive_winner(&rows,devices,full,&contexts,&free,host,workload,policy,explicit_pipeline,&excluded)
-                .ok_or("No verified placement passed current allocation and inference requirements")?.clone();
+                .ok_or_else(||if requested_minimum>0 {format!("No verified placement meets the requested minimum of {requested_minimum} total tokens within the explored context windows")}else{"No verified placement passed current allocation and inference requirements".into()})?.clone();
             let leader_key=measurement_key(&leader);
             let leader_depth=leader.split.iter().sum::<u32>();
             let mut variance_history=rows.clone();
             if requested {if let Some(p)=prior {variance_history.extend(p.rows.iter().cloned());}}
             let rival=rows.iter().filter(|r|measurement_key(r)!=leader_key
                 && (r.split.iter().sum::<u32>()==full)==(leader_depth==full)
-                && (policy!="light" || r.split.iter().sum::<u32>()==leader_depth)
+                && (base_policy!="light" || r.split.iter().sum::<u32>()==leader_depth)
                 && !repeat_blocked.contains(&measurement_key(r))
                 && (r.context!=leader.context || r.split!=leader.split || r.load_mode!=leader.load_mode || r.pipeline_parallelism!=leader.pipeline_parallelism))
                 .filter_map(|r|adaptive_winner(std::slice::from_ref(r),devices,full,&contexts,&free,host,workload,policy,explicit_pipeline,&excluded))
@@ -4211,6 +5218,11 @@ mod native {
                 let row=qualify_selection(&mut rows,&leader);
                 report.record_trial(&json!({"status":"finalist_selected","rate":row,
                     "reason":"no remaining comparable variance evidence requiring another competitive sample"}))?;
+                *report.recovery_evidence.lock().map_err(|_|"recovery evidence lock failed")?=Some(RecoveryEvidence{
+                    scope,rows:rows.clone(),proofs,attempted,resident_samples,weight_bounds,minimum_plan,minimum_history,
+                    minimum_rejected_splits,minimum_excluded_depths,depth_payload,payload_excluded,
+                    metadata:HashMap::new(),context_correction:vec![],
+                });
                 return Ok(SearchSelection{row,rows,reused:false});
             };
             let repeated=if repeat_blocked.contains(&leader_key) || rival.sample_pairs.len()<leader.sample_pairs.len(){rival}else{leader};
@@ -4265,7 +5277,7 @@ mod native {
                 return Ok(TrialOutcome::Failed{oom:false});
             }
         };
-        let required=|name:&str|estimated.iter().find(|r|r.name==name).and_then(|r|r.model.checked_add(r.context)?.checked_add(r.compute));
+        let required=|name:&str|estimated.iter().find(|r|r.name==name).and_then(ContextMemoryRow::resident_total_bytes);
         let mut budget=Vec::new();
         for (i,name) in names.iter().enumerate(){
             budget.push(FitBudget{split:c.split.clone(),device:i as u32,used_bytes:required(name).ok_or("missing GPU memory estimate")?,available_bytes:free[i],reserve_bytes:0});
@@ -4291,7 +5303,8 @@ mod native {
                     && m.rate.pipeline_parallelism.is_some()
                     && model_matches("Host",m.host_mib) && m.rate.gpu_model_mib.len()==names.len()
                     && names.iter().zip(&m.rate.gpu_model_mib).all(|(name,&actual)|model_matches(name,actual))
-                    && m.host_buffer_bytes.is_some();
+                    && m.host_buffer_bytes.is_some()
+                    && estimated.iter().find(|r|r.name=="Host").is_some_and(|r|r.file_backed_model_bytes==m.rate.file_backed_model_bytes);
                 if verified {
                     m.rate.host_required_bytes=m.host_buffer_bytes;
                     m.rate.load_mode=Some(c.mmap.clone());
@@ -4335,7 +5348,7 @@ mod native {
             Rate{context:c.context,split:c.split.clone(),prefill_tps:500.,decode_tps:decode,samples:1,
                 sample_pairs:vec![BenchmarkSample{id,prefill_tps:500.,decode_tps:decode,conditions:conditions.clone()}],qualified:false,conditions:Some(conditions),
                 memory:free.iter().map(|&n|ObservedVram{start_free_bytes:n,min_free_bytes:n-GIB,reserve_bytes:0}).collect(),
-                pipeline_parallelism:c.pipeline.or(Some(false)),host_model_mib:Some(1024.),gpu_model_mib:vec![1024.,1024.],allocation_pci:DEVICES.to_vec(),
+                pipeline_parallelism:c.pipeline.or(Some(false)),host_model_mib:Some(1024.),file_backed_model_bytes:None,gpu_model_mib:vec![1024.,1024.],allocation_pci:DEVICES.to_vec(),
                 allocated_gpu_mib_lower_bound:vec![1024.,1024.],load_mode:Some(c.mmap.clone()),host_required_bytes:Some(GIB)}
         }
         #[tokio::test]
@@ -4344,16 +5357,16 @@ mod native {
             let report=AttemptHandle::start(dir.path(),"heretic-flow");
             let base=[15,10];let free=vec![16*GIB,9097*1048576];let host=Some(32*GIB);
             let seeds=[crate::model_profiles::PlacementSeed{context:143360,tensor_split:vec![0.6,0.4],mmap:false}];
-            let contexts=adaptive_contexts(8192,true,1048576,1,&seeds);
+            let contexts=adaptive_contexts(8192,true,1048576,1,&seeds,0);
             assert_eq!(contexts[0],1048576);
             assert!(contexts.contains(&143360));
             assert!(contexts.contains(&512));
             assert!(!contexts.contains(&256));
             let events=Mutex::new(Vec::<String>::new());
-            let result=run_candidate_flow(SearchInput{baseline:&base,devices:&DEVICES,contexts,seeds:&seeds,mode:"none".into(),
+            let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts,seeds:&seeds,mode:"none".into(),
                 explicit_pipeline:Some(false),recommended:true,policy:"off",slots:1,workload:[1024,1024],prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
                 &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},
-                |c,history|{let events=&events;async move{
+                |c,history,_minimum_history|{let events=&events;async move{
                     if c[0].split!=base{return Ok(DiscoveryOutcome{rejected:true,..Default::default()});}
                     assert!(c.iter().any(|c|c.pipeline==Some(false) && c.context==1048576));
                     assert!(c.iter().any(|c|c.pipeline==Some(false) && c.context==143360));
@@ -4384,6 +5397,254 @@ mod native {
         }
 
         #[tokio::test]
+        async fn recommended_minimum_excludes_fast_small_cached_rows_and_preserves_history() {
+            let dir=tempfile::tempdir().unwrap();
+            let report=AttemptHandle::start(dir.path(),"recommended-minimum");
+            let base=[2,1];
+            let free=vec![16*GIB,10*GIB];
+            let host=Some(16*GIB);
+            let cand=|context|AdaptiveCandidate{context,split:base.to_vec(),mmap:"none".into(),pipeline:Some(false)};
+            let env=BenchmarkEnvironment::default();
+            let mut fast=single_rate(&cand(2048),&free,100., "small".into(),env.clone());
+            fast.qualified=true;
+            let prior=Profile{searched_min_context:0,schema:3,key:"a".repeat(64),full_layers:3,searched_free:free.clone(),
+                searched_policy:Some("capacity-v2:off".into()),prompt_tokens:256,generated_tokens:64,rows:vec![fast],expanded:true,observed_at:0,calibration_seconds:None};
+            let result=run_candidate_flow(SearchInput{requested_minimum:32768,baseline:&base,native_proportional:None,devices:&DEVICES,
+                contexts:vec![65536,32768,2048],seeds:&[],mode:"none".into(),explicit_pipeline:Some(false),
+                recommended:true,policy:"off",slots:1,workload:INTERACTIVE_SHAPE,prior:Some(&prior),requested:false,
+                initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
+                &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},
+                |family,_,_minimum_history|async move{
+                    assert!(family.iter().all(|c|c.context>=32768));
+                    let c=AdaptiveCandidate{context:49152,..family[0].clone()};
+                    let mut out=DiscoveryOutcome::default();
+                    if c.split==base {out.measurements.push((c.clone(),single_rate(&c,&[16*GIB,10*GIB],65.,"eligible".into(),BenchmarkEnvironment::default())));}
+                    Ok(out)
+                },|_,_,_,_|async{panic!("retained complete sample should be reused")},|_|Ok(())).await.unwrap();
+            assert!(!result.reused);
+            assert_eq!(result.row.context,49152);
+            assert!(result.rows.iter().any(|r|r.context==2048 && !r.qualified));
+        }
+
+        #[test]
+        fn minimum_floor_payload_is_not_a_compute_estimate(){
+            let names=vec!["CUDA0".into(),"CUDA1".into()];
+            let rows=vec![
+                ContextMemoryRow{name:"CUDA0".into(),model:4*GIB,context:GIB,compute:2*GIB,file_backed_lookup_bytes:None,file_backed_model_bytes:None},
+                ContextMemoryRow{name:"CUDA1".into(),model:2*GIB,context:GIB,compute:2*GIB,file_backed_lookup_bytes:None,file_backed_model_bytes:None},
+                ContextMemoryRow{name:"Host".into(),model:GIB,context:GIB,compute:GIB,file_backed_lookup_bytes:None,file_backed_model_bytes:None}];
+            let exact=MinimumCutMemory::from_rows(&rows,&names,true).unwrap();
+            let estimate=MinimumCutMemory::from_rows(&rows,&names,false).unwrap();
+            assert!(exact.excludes(&[4*GIB,4*GIB]));
+            assert!(!estimate.excludes(&[4*GIB,4*GIB]));
+            assert!(!exact.excludes(&[5*GIB,4*GIB]),"compute prediction alone must not exclude");
+            assert!(exact.order_key(&[5*GIB,4*GIB],Some(8*GIB)).0>0);
+            assert!(MinimumCutMemory::from_rows(&rows[..2],&names,true).is_none());
+            let partial=HashMap::from([(vec![1,1],exact)]);
+            assert!(!minimum_depth_exhausted(2,&[4*GIB,4*GIB],&partial),"missing cuts are not proof");
+        }
+
+        #[tokio::test]
+        async fn explicit_floor_plans_lower_residency_before_allocating_impossible_cuts(){
+            let dir=tempfile::tempdir().unwrap();
+            let report=AttemptHandle::start(dir.path(),"minimum-floor-planning");
+            let base=[3,2];let free=vec![8*GIB,8*GIB];let host=Some(16*GIB);
+            for policy in ["off","light"] {
+                let calls=Mutex::new(Vec::new());
+                let result=run_candidate_flow(SearchInput{requested_minimum:32768,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:vec![131072,32768],
+                    seeds:&[],mode:"none".into(),explicit_pipeline:Some(false),recommended:true,policy,slots:1,workload:INTERACTIVE_SHAPE,
+                    prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
+                    &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},
+                    |family,_,_minimum_history|{let calls=&calls;async move{
+                        let c=&family[0];let depth=c.split.iter().sum::<u32>();calls.lock().unwrap().push(depth);
+                        assert!(family.iter().all(|c|c.context>=32768));
+                        if depth>=4 {
+                            let minimum_plan=(0..=depth).map(|i|(vec![i,depth-i],MinimumCutMemory{
+                                weights:vec![7*GIB,7*GIB],fixed:Some(vec![9*GIB,9*GIB]),estimated_gpu:vec![10*GIB,10*GIB],estimated_host:GIB})).collect();
+                            return Ok(DiscoveryOutcome{minimum_plan,minimum_payload_rejected:true,rejected:true,..Default::default()});
+                        }
+                        assert_eq!(depth,3);
+                        let candidate=AdaptiveCandidate{context:49152,..c.clone()};
+                        Ok(DiscoveryOutcome{finalists:vec![screened_fixture(candidate)],..Default::default()})
+                    }},|c,f,_,_|async move{
+                        assert_eq!(policy,"light");
+                        assert_eq!(c.context,49152);
+                        Ok(TrialOutcome::Verified(single_rate(&c,&f,60.,format!("minimum-{:?}",c.split),BenchmarkEnvironment::default())))
+                    }, |_|Ok(())).await;
+                if policy=="off" {assert!(result.is_err());assert_eq!(*calls.lock().unwrap(),vec![5]);}
+                else {assert_eq!(result.unwrap().row.context,49152);
+                    assert_eq!(calls.lock().unwrap().iter().filter(|&&d|d==5).count(),1);
+                    assert_eq!(calls.lock().unwrap().iter().filter(|&&d|d==4).count(),1);}
+            }
+        }
+
+        #[test]
+        fn minimum_retry_evidence_requires_newly_covered_candidate_requirement(){
+            let c=AdaptiveCandidate{context:32768,split:vec![23,13],mmap:"none".into(),pipeline:Some(false)};
+            let need=MinimumRetryNeed{gpu:vec![15*GIB,9*GIB],host:Some(8*GIB),measured:true};
+            let before=[14*GIB,10*GIB];
+            let mut history=MinimumProbeHistory::new();
+            history.insert(c.clone(),MinimumProbeEvidence{rejected:true,unresolved:false,retry:need.clone().after_failure(&before,Some(16*GIB))});
+            assert!(!minimum_cut_has_work(&c.split,&[14*GIB+GIB/2,10*GIB],Some(16*GIB),&history));
+            assert!(!minimum_cut_has_work(&c.split,&[16*GIB,10*GIB],Some(7*GIB),&history));
+            assert!(minimum_cut_has_work(&c.split,&[15*GIB,10*GIB],Some(16*GIB),&history));
+            assert!(need.after_failure(&[16*GIB,10*GIB],Some(16*GIB)).is_none());
+            history.insert(c.clone(),MinimumProbeEvidence{rejected:false,unresolved:false,retry:None});
+            assert!(!minimum_cut_has_work(&c.split,&[16*GIB,10*GIB],Some(16*GIB),&history));
+            assert!(minimum_cut_has_work(&[22,14],&[16*GIB,10*GIB],Some(16*GIB),&history));
+        }
+
+        #[tokio::test]
+        async fn minimum_reopened_depth_reuses_completed_window_and_does_not_reprobe_oom(){
+            let dir=tempfile::tempdir().unwrap();
+            let report=AttemptHandle::start(dir.path(),"minimum-recheck");
+            let base=[3,2];let low=vec![8*GIB,8*GIB];let high=vec![10*GIB,10*GIB];let host=Some(16*GIB);
+            let recovered=std::sync::atomic::AtomicBool::new(false);
+            let calls=Mutex::new(Vec::<Vec<u32>>::new());
+            let actual_ooms=Mutex::new(Vec::<Vec<u32>>::new());
+            let result=run_candidate_flow(SearchInput{requested_minimum:32768,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:vec![131072,32768],
+                seeds:&[],mode:"none".into(),explicit_pipeline:Some(false),recommended:true,policy:"light",slots:1,workload:INTERACTIVE_SHAPE,
+                prior:None,requested:false,initial_free:low.clone(),initial_host:host,rejected:&[],recheck:&[]},
+                &report,&||false,||async{Ok((if recovered.load(std::sync::atomic::Ordering::Relaxed){high.clone()}else{low.clone()},host))},
+                ||async{BenchmarkEnvironment::default()},
+                |family,_,history|{let calls=&calls;let actual_ooms=&actual_ooms;let recovered=&recovered;let high=&high;async move{
+                    let c=AdaptiveCandidate{context:32768,..family[0].clone()};
+                    let depth=c.split.iter().sum::<u32>();calls.lock().unwrap().push(c.split.clone());
+                    assert!(history.is_empty(),"a consumed window must not be rescheduled");
+                    if depth>=4 {
+                        let minimum_plan=(0..=depth).map(|i|(vec![i,depth-i],MinimumCutMemory{
+                            weights:vec![7*GIB,7*GIB],
+                            fixed:Some(if depth==5{vec![12*GIB,12*GIB]}else if i==2{vec![9*GIB,9*GIB]}else{vec![12*GIB,12*GIB]}),
+                            estimated_gpu:vec![11*GIB,11*GIB],estimated_host:GIB})).collect();
+                        if depth==4 && c.split==[2,2] && recovered.load(std::sync::atomic::Ordering::Relaxed) {
+                            actual_ooms.lock().unwrap().push(c.split.clone());
+                            return Ok(DiscoveryOutcome{minimum_plan,minimum_attempts:HashMap::from([(c,MinimumProbeEvidence{rejected:true,unresolved:false,retry:None})]),rejected:true,..Default::default()});
+                        }
+                        return Ok(DiscoveryOutcome{minimum_plan,minimum_payload_rejected:true,rejected:true,..Default::default()});
+                    }
+                    assert_eq!(depth,3);
+                    recovered.store(true,std::sync::atomic::Ordering::Relaxed);
+                    let rate=single_rate(&c,high,60.,format!("minimum-recheck-{:?}",c.split),BenchmarkEnvironment::default());
+                    Ok(DiscoveryOutcome{measurements:vec![(c,rate)],..Default::default()})
+                }},|_,_,_,_|async{panic!("retained sample already available")}, |_|Ok(())).await.unwrap();
+            assert_eq!(result.row.context,32768);
+            assert_eq!(result.row.split.iter().sum::<u32>(),3);
+            let calls=calls.lock().unwrap();
+            let measured= calls.iter().filter(|s|s.iter().sum::<u32>()==3).collect::<Vec<_>>();
+            assert!(!measured.is_empty());
+            assert_eq!(measured.len(),measured.iter().collect::<HashSet<_>>().len(),"same lower-residency split reloaded: {calls:?}");
+            assert_eq!(*actual_ooms.lock().unwrap(),vec![vec![2,2]],"failed reopened cut repeated: {calls:?}");
+            let journal=std::fs::read_to_string(report.archive_dir().join("trials.jsonl")).unwrap();
+            assert!(journal.contains("minimum_context_depth_resource_recheck"));
+            assert!(journal.contains("minimum_context_window_evidence_reused"));
+        }
+
+        #[tokio::test]
+        async fn minimum_quantified_failure_reopens_once_when_full_allocation_fits(){
+            let dir=tempfile::tempdir().unwrap();
+            let report=AttemptHandle::start(dir.path(),"minimum-real-recovery");
+            let base=[2,1];let low=vec![8*GIB,8*GIB];let high=vec![10*GIB,10*GIB];let host=Some(16*GIB);
+            let recovered=std::sync::atomic::AtomicBool::new(false);
+            let failed=std::sync::atomic::AtomicBool::new(false);
+            let recovered_attempts=std::sync::atomic::AtomicUsize::new(0);
+            let result=run_candidate_flow(SearchInput{requested_minimum:32768,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:vec![65536,32768],
+                seeds:&[],mode:"none".into(),explicit_pipeline:Some(false),recommended:true,policy:"light",slots:1,workload:INTERACTIVE_SHAPE,
+                prior:None,requested:false,initial_free:low.clone(),initial_host:host,rejected:&[],recheck:&[]},
+                &report,&||false,||async{Ok((if recovered.load(std::sync::atomic::Ordering::Relaxed){high.clone()}else{low.clone()},host))},
+                ||async{BenchmarkEnvironment::default()},
+                |family,_,history|{let recovered=&recovered;let failed=&failed;let high=&high;let low=&low;let attempts=&recovered_attempts;async move{
+                    let c=AdaptiveCandidate{context:32768,..family[0].clone()};
+                    let depth=c.split.iter().sum::<u32>();
+                    if depth==3 {
+                        let minimum_plan=(0..=3).map(|i|(vec![i,3-i],MinimumCutMemory{
+                            weights:vec![7*GIB,7*GIB],
+                            fixed:Some(if i==2{vec![8*GIB,8*GIB]}else{vec![12*GIB,12*GIB]}),
+                            estimated_gpu:vec![10*GIB,10*GIB],estimated_host:GIB})).collect();
+                        if c.split!=base {return Ok(DiscoveryOutcome{minimum_plan,minimum_payload_rejected:true,rejected:true,..Default::default()});}
+                        if !failed.swap(true,std::sync::atomic::Ordering::Relaxed) {
+                            let retry=MinimumRetryNeed{gpu:vec![10*GIB,10*GIB],host:Some(GIB),measured:true}.after_failure(low,host);
+                            return Ok(DiscoveryOutcome{minimum_plan,minimum_attempts:HashMap::from([(c,MinimumProbeEvidence{rejected:true,unresolved:false,retry})]),rejected:true,..Default::default()});
+                        }
+                        assert!(history.get(&c).and_then(|e|e.retry.as_ref()).is_some_and(|n|n.measured && n.fits(high,host)));
+                        attempts.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    }else{
+                        recovered.store(true,std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let rate=single_rate(&c,high,60.,format!("minimum-recovery-{:?}",c.split),BenchmarkEnvironment::default());
+                    Ok(DiscoveryOutcome{measurements:vec![(c,rate)],..Default::default()})
+                }},|_,_,_,_|async{panic!("retained sample already available")}, |_|Ok(())).await.unwrap();
+            assert_eq!(result.row.split,base);
+            assert_eq!(recovered_attempts.load(std::sync::atomic::Ordering::Relaxed),1);
+        }
+
+        #[tokio::test]
+        async fn final_recovery_uses_saved_alternative_even_when_free_memory_increases() {
+            let dir=tempfile::tempdir().unwrap();
+            let report=AttemptHandle::start(dir.path(),"final-alternative");
+            let base=[3,2];let low=vec![8*GIB,8*GIB];let high=vec![10*GIB,10*GIB];let host=Some(16*GIB);
+            let candidate=|context|AdaptiveCandidate{context,split:vec![2,2],mmap:"none".into(),pipeline:Some(false)};
+            let winner=candidate(37888);
+            let mut first=single_rate(&winner,&low,70.,"winner".into(),BenchmarkEnvironment::default());first.qualified=true;
+            let other=single_rate(&candidate(32768),&low,60.,"alternative".into(),BenchmarkEnvironment::default());
+            let small=single_rate(&candidate(2048),&low,200.,"below-floor".into(),BenchmarkEnvironment::default());
+            let prior=Profile{searched_min_context:32768,schema:3,key:"a".repeat(64),full_layers:5,searched_free:low,
+                searched_policy:Some("capacity-v4-minimum:light".into()),prompt_tokens:1024,generated_tokens:1024,
+                rows:vec![first,other,small],expanded:true,observed_at:0,calibration_seconds:None};
+            let result=run_candidate_flow(SearchInput{requested_minimum:32768,baseline:&base,native_proportional:None,devices:&DEVICES,
+                contexts:vec![65536,32768,37888,2048],seeds:&[],mode:"none".into(),explicit_pipeline:Some(false),
+                recommended:true,policy:"light",slots:1,workload:[1024,1024],prior:Some(&prior),requested:false,
+                initial_free:high.clone(),initial_host:host,rejected:&[winner],recheck:&[]},&report,&||false,
+                ||async{Ok((high.clone(),host))},||async{BenchmarkEnvironment::default()},
+                |_,_,_|async{panic!("saved alternative must precede discovery")},
+                |_,_,_,_|async{panic!("saved alternative must not be remeasured")},|_|Ok(())).await.unwrap();
+            assert!(result.reused);
+            assert_eq!(result.row.context,32768);
+            assert_eq!(result.rows.len(),3);
+            assert!(std::fs::read_to_string(report.archive_dir().join("trials.jsonl")).unwrap().contains("final_recovery_saved_alternative"));
+        }
+
+        #[tokio::test]
+        async fn final_recovery_retains_minimum_discovery_when_alternatives_exhausted() {
+            let dir=tempfile::tempdir().unwrap();
+            let report=AttemptHandle::start(dir.path(),"final-resume");
+            let base=[2,1];let free=vec![8*GIB,8*GIB];let host=Some(16*GIB);
+            let run_input=|rejected|SearchInput{requested_minimum:32768,baseline:&base,native_proportional:None,devices:&DEVICES,
+                contexts:vec![65536,32768],seeds:&[],mode:"none".into(),explicit_pipeline:Some(false),recommended:true,
+                policy:"light",slots:1,workload:[1024,1024],prior:None,requested:false,initial_free:free.clone(),initial_host:host,
+                rejected,recheck:&[]};
+            let result=run_candidate_flow(run_input(&[]),&report,&||false,||async{Ok((free.clone(),host))},
+                ||async{BenchmarkEnvironment::default()},|family,_,_|{let free=&free;async move{
+                    let c=AdaptiveCandidate{context:32768,..family[0].clone()};
+                    let depth=c.split.iter().sum::<u32>();
+                    if depth==3 {
+                        let minimum_plan=(0..=depth).map(|i|(vec![i,depth-i],MinimumCutMemory{
+                            weights:vec![7*GIB,7*GIB],fixed:Some(vec![9*GIB,9*GIB]),
+                            estimated_gpu:vec![10*GIB,10*GIB],estimated_host:GIB})).collect();
+                        return Ok(DiscoveryOutcome{minimum_plan,rejected:true,minimum_payload_rejected:true,..Default::default()});
+                    }
+                    assert_eq!(depth,2);
+                    // All sampled splits except the winning split fail.
+                    if c.split!=[1,1] {
+                        return Ok(DiscoveryOutcome{minimum_attempts:HashMap::from([(c,MinimumProbeEvidence{
+                            rejected:true,unresolved:false,retry:None})]),rejected:true,..Default::default()});
+                    }
+                    Ok(DiscoveryOutcome{measurements:vec![(c.clone(),single_rate(&c,free,60.,"first".into(),BenchmarkEnvironment::default()))],..Default::default()})
+                }},|_,_,_,_|async{panic!("measurement already available")},|_|Ok(())).await.unwrap();
+            assert_eq!(result.row.split,vec![1,1]);
+            let rejected=[AdaptiveCandidate{context:32768,split:result.row.split.clone(),mmap:"none".into(),pipeline:Some(false)}];
+            let second=run_candidate_flow(run_input(&rejected),&report,&||false,||async{Ok((free.clone(),host))},
+                ||async{BenchmarkEnvironment::default()},|family,_,_|{let free=&free;async move{
+                    let c=AdaptiveCandidate{context:32768,..family[0].clone()};
+                    assert!(c.split.iter().sum::<u32>()<3,"known impossible depth must not be allocated again");
+                    assert_ne!(c.split,vec![1,1],"rejected winner must not be allocated again");
+                    Ok(DiscoveryOutcome{measurements:vec![(c.clone(),single_rate(&c,free,50.,format!("fresh-{:?}",c.split),BenchmarkEnvironment::default()))],..Default::default()})
+                }},|_,_,_,_|async{panic!("measurement already available")},|_|Ok(())).await.unwrap();
+            assert_ne!(second.row.split,vec![1,1]);
+            assert!(second.rows.iter().any(|r|r.split==vec![1,1] && r.sample_pairs[0].id=="first"));
+            assert!(std::fs::read_to_string(report.archive_dir().join("trials.jsonl")).unwrap().contains("final_recovery_resume_evidence"));
+        }
+
+        #[tokio::test]
         async fn requested_execution_modes_are_not_expanded_or_overridden_by_cache() {
             for (mode,pipeline) in [("none",Some(false)),("mmap",Some(true)),("mmap",None)] {
                 let dir=tempfile::tempdir().unwrap();
@@ -4399,13 +5660,13 @@ mod native {
                     let mut row=single_rate(&opposite,&free,20000.,"old-other-pipeline".into(),BenchmarkEnvironment::default());
                     row.qualified=true;stale_rows.push(row);
                 }
-                let prior=Profile{schema:3,key:"a".repeat(64),full_layers:3,searched_free:free.clone(),searched_policy:Some("off".into()),
+                let prior=Profile{searched_min_context:0,schema:3,key:"a".repeat(64),full_layers:3,searched_free:free.clone(),searched_policy:Some("off".into()),
                     prompt_tokens:256,generated_tokens:64,rows:stale_rows,expanded:true,observed_at:0,calibration_seconds:None};
-                let result=run_candidate_flow(SearchInput{baseline:&base,devices:&DEVICES,contexts:vec![8192],seeds:&[],
+                let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:vec![8192],seeds:&[],
                     mode:mode.into(),explicit_pipeline:pipeline,recommended:false,policy:"off",slots:1,workload:[1024,1024],
                     prior:Some(&prior),requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
                     &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},
-                    |family,_|async move{
+                    |family,_,_minimum_history|async move{
                         assert!(family.iter().all(|c|c.mmap==mode && c.pipeline==pipeline));
                         assert_eq!(family.len(),1);
                         Ok(DiscoveryOutcome{finalists:if family[0].split==base{family.into_iter().map(screened_fixture).collect()}else{vec![]},..Default::default()})
@@ -4426,10 +5687,10 @@ mod native {
             let report=AttemptHandle::start(dir.path(),"unresolved-flow");
             let base=[2,1];let free=vec![4*GIB,4*GIB];let host=Some(16*GIB);
             let schedules=Mutex::new(0usize);
-            let result=run_candidate_flow(SearchInput{baseline:&base,devices:&DEVICES,contexts:vec![8192],seeds:&[],mode:"none".into(),
+            let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:vec![8192],seeds:&[],mode:"none".into(),
                 explicit_pipeline:Some(false),recommended:true,policy:"light",slots:1,workload:[1024,1024],prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
                 &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},
-                |_,_|{let schedules=&schedules;async move{*schedules.lock().unwrap()+=1;Ok(DiscoveryOutcome{unresolved:true,..Default::default()})}},
+                |_,_,_minimum_history|{let schedules=&schedules;async move{*schedules.lock().unwrap()+=1;Ok(DiscoveryOutcome{unresolved:true,..Default::default()})}},
                 |_,_,_,_|async{panic!("unresolved discovery must not launch sustained inference")}, |_|Ok(())).await;
             assert!(matches!(result,Err(err) if err.contains("unresolved")));
             assert!(!attempt(dir.path(),"unresolved-flow").unwrap().full_scan_failed);
@@ -4442,13 +5703,13 @@ mod native {
             let report=AttemptHandle::start(dir.path(),"feasibility-first");
             let base=[15,10];let free=vec![12*GIB,8*GIB];let host=Some(32*GIB);
             let seeds=[crate::model_profiles::PlacementSeed{context:143360,tensor_split:vec![0.6,0.4],mmap:false}];
-            let contexts=adaptive_contexts(8192,true,262144,1,&seeds);
+            let contexts=adaptive_contexts(8192,true,262144,1,&seeds,0);
             let screened=Mutex::new(Vec::<Vec<u32>>::new());
             let measured=Mutex::new(Vec::<(u32,bool)>::new());
-            let result=run_candidate_flow(SearchInput{baseline:&base,devices:&DEVICES,contexts,seeds:&seeds,mode:"none".into(),
+            let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts,seeds:&seeds,mode:"none".into(),
                 explicit_pipeline:Some(false),recommended:true,policy:"off",slots:1,workload:[1024,1024],prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
                 &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},
-                |c,history|{let screened=&screened;async move{
+                |c,history,_minimum_history|{let screened=&screened;async move{
                     screened.lock().unwrap().push(c[0].split.clone());
                     if c[0].split!=base{return Ok(DiscoveryOutcome::default());}
                     assert_eq!(c[0].context,262144);
@@ -4478,10 +5739,10 @@ mod native {
             // Both contexts must be genuine challengers. The smaller is a
             // historical healthy placement, not a dominated anonymous ring.
             let seeds=[crate::model_profiles::PlacementSeed{context:8192,tensor_split:vec![2./3.,1./3.],mmap:false}];
-            let result=run_candidate_flow(SearchInput{baseline:&base,devices:&DEVICES,contexts:vec![8192,16384],seeds:&seeds,mode:"none".into(),
+            let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:vec![8192,16384],seeds:&seeds,mode:"none".into(),
                 explicit_pipeline:Some(false),recommended:true,policy:"off",slots:1,workload:[1024,1024],prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
                 &report,&||false,||async{Ok((free.clone(),host))},||async{idle.clone()},
-                |c,_|async move{Ok(DiscoveryOutcome{finalists:if c[0].split==base{c.into_iter().map(screened_fixture).collect()}else{vec![]},..Default::default()})},
+                |c,_,_minimum_history|async move{Ok(DiscoveryOutcome{finalists:if c[0].split==base{c.into_iter().map(screened_fixture).collect()}else{vec![]},..Default::default()})},
                 |c,f,_,_|{let calls=&calls;let idle=&idle;let busy=&busy;async move{
                     let mut calls=calls.lock().unwrap();
                     let key=c.context.to_string();
@@ -4503,14 +5764,14 @@ mod native {
             let base=[15,10];let free=vec![16*GIB,9097*1048576];let host=Some(32*GIB);
             let workload=benchmark_workload(143360,&History::default());
             assert_eq!(workload,[256,64]);
-            let contexts=adaptive_contexts(143360,false,262144,1,&seeds);
+            let contexts=adaptive_contexts(143360,false,262144,1,&seeds,0);
             assert_eq!(contexts,vec![143360]);
-            assert!(adaptive_contexts(8192,true,262144,1,&seeds).contains(&143360));
+            assert!(adaptive_contexts(8192,true,262144,1,&seeds,0).contains(&143360));
             let calls=Mutex::new(Vec::new());
             let allocation=Mutex::new(Vec::new());
-            let selected=run_candidate_flow(SearchInput{baseline:&base,devices:&DEVICES,contexts:contexts.clone(),seeds:&seeds,mode:"none".into(),
+            let selected=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:contexts.clone(),seeds:&seeds,mode:"none".into(),
                 explicit_pipeline:None,recommended:false,policy:"off",slots:1,workload,prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
-                &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},|c,_|async{Ok(DiscoveryOutcome{finalists:c.into_iter().map(screened_fixture).collect(),..Default::default()})},
+                &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},|c,_,_minimum_history|async{Ok(DiscoveryOutcome{finalists:c.into_iter().map(screened_fixture).collect(),..Default::default()})},
                 |c,f,h,historical| {
                     let calls=&calls;let allocation=&allocation;let report=&report;
                     async move {
@@ -4521,9 +5782,9 @@ mod native {
                         if is_seed {assert!(historical);}
                         let names=vec!["CUDA0".into(),"CUDA1".into()];
                         evaluate_candidate(&c,&names,f.clone(),h,historical,workload,workload,report,&||false,
-                            |_| async {Ok(vec![ContextMemoryRow{name:"CUDA0".into(),model:10*GIB,context:2*GIB,compute:8*GIB},
-                                ContextMemoryRow{name:"CUDA1".into(),model:6757*1048576,context:1199*1048576,compute:1662*1048576},
-                                ContextMemoryRow{name:"Host".into(),model:GIB,context:0,compute:0}])},
+                            |_| async {Ok(vec![ContextMemoryRow{name:"CUDA0".into(),model:10*GIB,context:2*GIB,compute:8*GIB,file_backed_lookup_bytes:None,file_backed_model_bytes:None},
+                                ContextMemoryRow{name:"CUDA1".into(),model:6757*1048576,context:1199*1048576,compute:1662*1048576,file_backed_lookup_bytes:None,file_backed_model_bytes:None},
+                                ContextMemoryRow{name:"Host".into(),model:GIB,context:0,compute:0,file_backed_lookup_bytes:None,file_backed_model_bytes:None}])},
                             ||async {
                                 allocation.lock().unwrap().push(c.clone());
                                 let result=(||{
@@ -4533,7 +5794,7 @@ mod native {
                                     Ok(Measurement{rate:Rate{context:c.context,split:c.split.clone(),prefill_tps:prefill,decode_tps:decode,samples:1,
                                         sample_pairs:vec![BenchmarkSample{id:format!("fixture-{:?}",c.split),prefill_tps:prefill,decode_tps:decode,conditions:conditions.clone()}],qualified:false,conditions:Some(conditions),
                                         memory:f.iter().zip(used).map(|(&start,n)|ObservedVram{start_free_bytes:start,min_free_bytes:start-n,reserve_bytes:0}).collect(),
-                                        pipeline_parallelism:Some(false),host_model_mib:Some(1024.),gpu_model_mib:vec![10240.,6757.],allocation_pci:DEVICES.to_vec(),allocated_gpu_mib_lower_bound:used.iter().map(|&n| n as f64/1048576.).collect(),load_mode:None,host_required_bytes:None},
+                                        pipeline_parallelism:Some(false),host_model_mib:Some(1024.),file_backed_model_bytes:None,gpu_model_mib:vec![10240.,6757.],allocation_pci:DEVICES.to_vec(),allocated_gpu_mib_lower_bound:used.iter().map(|&n| n as f64/1048576.).collect(),load_mode:None,host_required_bytes:None},
                                         prompt_hash:"a".repeat(64),host_mib:1024.,allocation_notes:"auto fallback disabled".into(),host_buffer_bytes:Some(GIB),geometry_verified:true})
                                 })();
                                 (result,TrialClock::new().finish(true))
@@ -4560,15 +5821,15 @@ mod native {
             assert!(!recovered.expanded);
             assert_eq!(recovered.rows.len(),2);
             assert!(recover_interrupted_profile(&resumed,&"b".repeat(64),25,workload).is_none());
-            let continuation=run_candidate_flow(SearchInput{baseline:&base,devices:&DEVICES,contexts:contexts.clone(),seeds:&seeds,mode:"none".into(),
+            let continuation=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:contexts.clone(),seeds:&seeds,mode:"none".into(),
                 explicit_pipeline:None,recommended:false,policy:"off",slots:1,workload,prior:Some(&recovered),requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
-                &resumed,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},|c,_|async{Ok(DiscoveryOutcome{finalists:c.into_iter().map(screened_fixture).collect(),..Default::default()})},
+                &resumed,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},|c,_,_minimum_history|async{Ok(DiscoveryOutcome{finalists:c.into_iter().map(screened_fixture).collect(),..Default::default()})},
                 |c,_,_,_| {
                     assert!(!recovered.rows.iter().any(|r|matches_candidate(r,&c)),"repeated a compatible verified geometry");
                     async{Ok(TrialOutcome::Failed{oom:false})}
                 }, |_|Ok(())).await.unwrap();
             assert_eq!(continuation.row.split,base);
-            let p=Profile{schema:3,key:key.clone(),full_layers:25,searched_free:free.clone(),searched_policy:Some("off".into()),prompt_tokens:workload[0],generated_tokens:workload[1],rows:selected.rows,
+            let p=Profile{searched_min_context:0,schema:3,key:key.clone(),full_layers:25,searched_free:free.clone(),searched_policy:Some("off".into()),prompt_tokens:workload[0],generated_tokens:workload[1],rows:selected.rows,
                 expanded:true,observed_at:0,calibration_seconds:None};
             write_json(&dir.path().join("profiles").join(format!("{key}.json")),&p).unwrap();
             let p=profile(dir.path(),&key).unwrap();
@@ -4576,12 +5837,20 @@ mod native {
             for (available,expected,rejected) in [(free.clone(),vec![15,10],vec![]),(vec![13*GIB,7*GIB],vec![16,9],vec![]),
                 (free.clone(),vec![16,9],vec![failed_final])] {
                 let warm=AttemptHandle::start(dir.path(),"historical");
-                let result=run_candidate_flow(SearchInput{baseline:&base,devices:&DEVICES,contexts:contexts.clone(),seeds:&seeds,mode:"none".into(),
+                let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:contexts.clone(),seeds:&seeds,mode:"none".into(),
                     explicit_pipeline:None,recommended:false,policy:"off",slots:1,workload,prior:Some(&p),requested:false,initial_free:available.clone(),initial_host:host,rejected:&rejected,recheck:&[]},
-                    &warm,&||false,||async{Ok((available.clone(),host))},||async{BenchmarkEnvironment::default()},|_,_|async{panic!("cache reuse must not schedule native screening")},
+                    &warm,&||false,||async{Ok((available.clone(),host))},||async{BenchmarkEnvironment::default()},|_,_,_minimum_history|async{panic!("cache reuse must not schedule native screening")},
                     |_,_,_,_|async{panic!("compatible measurements must be reused before fresh calibration")}, |_|Ok(())).await.unwrap();
                 assert!(result.reused);assert_eq!(result.row.split,expected);
-                assert!(!warm.archive_dir().join("trials.jsonl").exists());
+                let journal=warm.archive_dir().join("trials.jsonl");
+                if rejected.is_empty(){assert!(!journal.exists());}
+                else {
+                    let entries=std::fs::read_to_string(journal).unwrap().lines()
+                        .map(|l|serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>();
+                    assert_eq!(entries.len(),1);
+                    assert_eq!(entries[0]["trial"]["status"],"final_recovery_saved_alternative");
+                    assert_eq!(entries[0]["trial"]["rate"]["split"],json!(expected));
+                }
                 assert!(attempt(dir.path(),"historical").unwrap().trials.is_empty());
             }
         }
@@ -4596,14 +5865,14 @@ mod native {
                 let c=AdaptiveCandidate{context,split:vec![15,10],mmap:"none".into(),pipeline:None};
                 let used=[12*GIB, (6757+1199+845)*1048576];
                 let outcome=evaluate_candidate(&c,&names,free.clone(),Some(32*GIB),true,INTERACTIVE_SHAPE,[1024,1024],&report,&||false,
-                    |_|async{Ok(vec![ContextMemoryRow{name:"CUDA0".into(),model:10*GIB,context:2*GIB,compute:GIB},
-                        ContextMemoryRow{name:"CUDA1".into(),model:6757*1048576,context:1199*1048576,compute:1662*1048576},
-                        ContextMemoryRow{name:"Host".into(),model:GIB,context:0,compute:0}])},
+                    |_|async{Ok(vec![ContextMemoryRow{name:"CUDA0".into(),model:10*GIB,context:2*GIB,compute:GIB,file_backed_lookup_bytes:None,file_backed_model_bytes:None},
+                        ContextMemoryRow{name:"CUDA1".into(),model:6757*1048576,context:1199*1048576,compute:1662*1048576,file_backed_lookup_bytes:None,file_backed_model_bytes:None},
+                        ContextMemoryRow{name:"Host".into(),model:GIB,context:0,compute:0,file_backed_lookup_bytes:None,file_backed_model_bytes:None}])},
                     ||async{let conditions=BenchmarkConditions{shape:INTERACTIVE_SHAPE,before:BenchmarkEnvironment::default(),observed_pool:vec![],after:Some(BenchmarkEnvironment::default())};
                         (Ok(Measurement{rate:Rate{context,split:vec![15,10],prefill_tps:500.,decode_tps:50.,samples:1,
                         sample_pairs:vec![BenchmarkSample{id:format!("fixture-{context}"),prefill_tps:500.,decode_tps:50.,conditions:conditions.clone()}],qualified:false,conditions:Some(conditions),
                         memory:free.iter().zip(used).map(|(&start,n)|ObservedVram{start_free_bytes:start,min_free_bytes:start-n,reserve_bytes:0}).collect(),
-                        pipeline_parallelism:Some(false),host_model_mib:Some(1024.),gpu_model_mib:vec![10240.,6757.],
+                        pipeline_parallelism:Some(false),host_model_mib:Some(1024.),file_backed_model_bytes:None,gpu_model_mib:vec![10240.,6757.],
                         allocation_pci:DEVICES.to_vec(),allocated_gpu_mib_lower_bound:used.iter().map(|&n|n as f64/1048576.).collect(),
                         load_mode:None,host_required_bytes:None},prompt_hash:"a".repeat(64),host_mib:1024.,
                         allocation_notes:"native fallback disabled pipeline".into(),host_buffer_bytes:Some(GIB),geometry_verified:true}),
@@ -4620,16 +5889,16 @@ mod native {
             let candidate=AdaptiveCandidate{context:8192,split:vec![41,25],mmap:"mmap".into(),pipeline:Some(false)};
             let free=vec![14*GIB,GIB];
             let outcome=evaluate_candidate(&candidate,&names,free.clone(),Some(10*GIB),true,INTERACTIVE_SHAPE,[1024,1024],&report,&||false,
-                |_|async{Ok(vec![ContextMemoryRow{name:"CUDA0".into(),model:5*GIB,context:0,compute:0},
-                    ContextMemoryRow{name:"CUDA1".into(),model:4*GIB,context:0,compute:0},
-                    ContextMemoryRow{name:"Host".into(),model:1,context:0,compute:0}])},
+                |_|async{Ok(vec![ContextMemoryRow{name:"CUDA0".into(),model:5*GIB,context:0,compute:0,file_backed_lookup_bytes:None,file_backed_model_bytes:None},
+                    ContextMemoryRow{name:"CUDA1".into(),model:4*GIB,context:0,compute:0,file_backed_lookup_bytes:None,file_backed_model_bytes:None},
+                    ContextMemoryRow{name:"Host".into(),model:1,context:0,compute:0,file_backed_lookup_bytes:None,file_backed_model_bytes:None}])},
                 ||async{panic!("historical weight bound must not launch a shared-memory oversubscription")}).await.unwrap();
             assert!(matches!(outcome,TrialOutcome::WeightBound(w) if w==vec![5*GIB,4*GIB]));
             let conditions=BenchmarkConditions{shape:INTERACTIVE_SHAPE,before:BenchmarkEnvironment::default(),observed_pool:vec![],after:Some(BenchmarkEnvironment::default())};
             let rows=[Rate{context:8192,split:vec![41,25],prefill_tps:500.,decode_tps:60.,samples:1,
                 sample_pairs:vec![BenchmarkSample{id:"historical-pressure".into(),prefill_tps:500.,decode_tps:60.,conditions:conditions.clone()}],qualified:true,conditions:Some(conditions),
                 memory:vec![ObservedVram{start_free_bytes:14*GIB,min_free_bytes:9*GIB,reserve_bytes:0},ObservedVram{start_free_bytes:6*GIB,min_free_bytes:5*GIB,reserve_bytes:0}],
-                pipeline_parallelism:Some(false),host_model_mib:Some(1.),gpu_model_mib:vec![5120.,4096.],allocation_pci:DEVICES.to_vec(),allocated_gpu_mib_lower_bound:vec![5120.,4096.],load_mode:Some("mmap".into()),host_required_bytes:Some(1)}];
+                pipeline_parallelism:Some(false),host_model_mib:Some(1.),file_backed_model_bytes:None,gpu_model_mib:vec![5120.,4096.],allocation_pci:DEVICES.to_vec(),allocated_gpu_mib_lower_bound:vec![5120.,4096.],load_mode:Some("mmap".into()),host_required_bytes:Some(1)}];
             assert!(rows[0].has_allocation_proof(&DEVICES));
             assert!(adaptive_winner(&rows,&DEVICES,66,&[8192],&[14*GIB,6*GIB],Some(10*GIB),[1024,1024],"off",Some(false),&[]).is_some());
             assert!(adaptive_winner(&rows,&DEVICES,66,&[8192],&free,Some(10*GIB),[1024,1024],"off",Some(false),&[]).is_none());
@@ -4643,7 +5912,7 @@ mod native {
                 sample_pairs:vec![BenchmarkSample{id:"pci-proof".into(),prefill_tps:500.,decode_tps:60.,conditions:conditions.clone()}],qualified:true,conditions:Some(conditions),
                 memory:vec![ObservedVram{start_free_bytes:15037*1048576,min_free_bytes:5000*1048576,reserve_bytes:0},
                             ObservedVram{start_free_bytes:9061*1048576,min_free_bytes:8000*1048576,reserve_bytes:0}],
-                pipeline_parallelism:Some(false),host_model_mib:Some(1.),gpu_model_mib:vec![8583.71,976.49],
+                pipeline_parallelism:Some(false),host_model_mib:Some(1.),file_backed_model_bytes:None,gpu_model_mib:vec![8583.71,976.49],
                 allocation_pci:DEVICES.to_vec(),allocated_gpu_mib_lower_bound:vec![9169.785,1181.435],
                 load_mode:Some("mmap".into()),host_required_bytes:Some(1)};
             let eligible=|r:&Rate,available:&[u64],devices:&[PciId]| adaptive_winner(std::slice::from_ref(r),devices,66,&[8192],available,Some(GIB),[1024,1024],"off",Some(false),&[]).is_some();
@@ -4682,7 +5951,7 @@ mod native {
             let row=|context,id:&str,decode|Rate{context,split:vec![2,1],prefill_tps:500.,decode_tps:decode,samples:1,
                 sample_pairs:vec![BenchmarkSample{id:id.into(),prefill_tps:500.,decode_tps:decode,conditions:conditions.clone()}],qualified:false,conditions:Some(conditions.clone()),
                 memory:vec![ObservedVram{start_free_bytes:4*GIB,min_free_bytes:3*GIB,reserve_bytes:0};2],
-                pipeline_parallelism:Some(false),host_model_mib:Some(1.),gpu_model_mib:vec![1024.,1024.],allocation_pci:DEVICES.to_vec(),
+                pipeline_parallelism:Some(false),host_model_mib:Some(1.),file_backed_model_bytes:None,gpu_model_mib:vec![1024.,1024.],allocation_pci:DEVICES.to_vec(),
                 allocated_gpu_mib_lower_bound:vec![1024.,1024.],load_mode:Some("none".into()),host_required_bytes:Some(1)};
             let first=row(8192,"a",60.);let close=row(4096,"b",59.);
             assert!(!first.is_qualified());
@@ -4721,7 +5990,7 @@ mod native {
             let row=Rate{context:8192,split:vec![2,1],prefill_tps:500.,decode_tps:50.,samples:1,
                 sample_pairs:vec![BenchmarkSample{id:"clean".into(),prefill_tps:500.,decode_tps:50.,conditions:clean.clone()}],qualified:true,conditions:Some(clean),
                 memory:vec![ObservedVram{start_free_bytes:4*GIB,min_free_bytes:3*GIB,reserve_bytes:0};2],
-                pipeline_parallelism:Some(false),host_model_mib:Some(1.),gpu_model_mib:vec![1024.,1024.],allocation_pci:DEVICES.to_vec(),
+                pipeline_parallelism:Some(false),host_model_mib:Some(1.),file_backed_model_bytes:None,gpu_model_mib:vec![1024.,1024.],allocation_pci:DEVICES.to_vec(),
                 allocated_gpu_mib_lower_bound:vec![1024.,1024.],load_mode:Some("none".into()),host_required_bytes:Some(1)};
             let mut alternative=row.clone();alternative.conditions=Some(conditions(busy.clone()));alternative.decode_tps=80.;
             alternative.sample_pairs[0]=BenchmarkSample{id:"busy".into(),prefill_tps:500.,decode_tps:80.,conditions:conditions(busy.clone())};
@@ -4769,13 +6038,13 @@ mod native {
             // Exercise the actual cache reuse path: no new workers may be
             // launched just because the winning benchmark's activity differed.
             let mut saved=rows.clone();saved[0].qualified=true;
-            let prior=Profile{schema:3,key:"a".repeat(64),full_layers:25,searched_free:free.clone(),searched_policy:Some("off".into()),
+            let prior=Profile{searched_min_context:0,schema:3,key:"a".repeat(64),full_layers:25,searched_free:free.clone(),searched_policy:Some("off".into()),
                 prompt_tokens:workload[0],generated_tokens:workload[1],rows:saved,expanded:true,observed_at:0,calibration_seconds:None};
             let dir=tempfile::tempdir().unwrap();let report=AttemptHandle::start(dir.path(),"heretic-activity-ranking");
-            let result=run_candidate_flow(SearchInput{baseline:&[16,9],devices:&DEVICES,contexts:contexts.to_vec(),seeds:&[],mode:"none".into(),
+            let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&[16,9],native_proportional:None,devices:&DEVICES,contexts:contexts.to_vec(),seeds:&[],mode:"none".into(),
                 explicit_pipeline:Some(false),recommended:true,policy:"off",slots:1,workload,prior:Some(&prior),requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
                 &report,&||false,||async{Ok((free.clone(),host))},||async{idle.clone()},
-                |_,_|async{panic!("compatible cached performance must not trigger discovery")},
+                |_,_,_minimum_history|async{panic!("compatible cached performance must not trigger discovery")},
                 |_,_,_,_|async{panic!("compatible cached performance must not trigger inference")}, |_|Ok(())).await.unwrap();
             assert!(result.reused);
             assert_eq!(result.row.context,184064);
@@ -4812,17 +6081,157 @@ mod native {
             assert_eq!(adaptive_winner(&rows,&DEVICES,25,&contexts,&[live_free[0],9000*1048576],host,workload,"off",Some(false),&[]).unwrap().context,120832);
             let rejected=AdaptiveCandidate{context:184064,split:vec![15,10],mmap:"none".into(),pipeline:Some(false)};
             assert_eq!(adaptive_winner(&rows,&DEVICES,25,&contexts,&live_free,host,workload,"off",Some(false),&[rejected]).unwrap().context,179968);
-            let prior=Profile{schema:3,key:"b".repeat(64),full_layers:25,searched_free:measured_free.clone(),searched_policy:Some("off".into()),
+            let prior=Profile{searched_min_context:0,schema:3,key:"b".repeat(64),full_layers:25,searched_free:measured_free.clone(),searched_policy:Some("off".into()),
                 prompt_tokens:workload[0],generated_tokens:workload[1],rows,expanded:true,observed_at:0,calibration_seconds:None};
             let dir=tempfile::tempdir().unwrap();let report=AttemptHandle::start(dir.path(),"heretic-global-memory-drift");
-            let result=run_candidate_flow(SearchInput{baseline:&[16,9],devices:&DEVICES,contexts,seeds:&[],mode:"none".into(),
+            let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&[16,9],native_proportional:None,devices:&DEVICES,contexts,seeds:&[],mode:"none".into(),
                 explicit_pipeline:Some(false),recommended:true,policy:"off",slots:1,workload,prior:Some(&prior),requested:false,initial_free:live_free.clone(),initial_host:host,rejected:&[],recheck:&[]},
                 &report,&||false,||async{Ok((live_free.clone(),host))},||async{idle.clone()},
-                |_,_|async{panic!("global memory drift must not trigger discovery")},
+                |_,_,_minimum_history|async{panic!("global memory drift must not trigger discovery")},
                 |_,_,_,_|async{panic!("global memory drift must not trigger fresh calibration")}, |_|Ok(())).await.unwrap();
             assert!(result.reused);
             assert_eq!(result.row.context,184064);
             assert!(result.row.is_qualified());
+        }
+
+        #[tokio::test]
+        async fn capacity_challenger_and_direct_ram_share_production_search_and_ranking() {
+            let base=[3,2];let free=vec![4*GIB,4*GIB];let host=Some(16*GIB);
+            let env=BenchmarkEnvironment{pool:ContentionSnapshot::default(),gpu_utilization:Some(vec![0,0])};
+            let workload=[1024,1024];
+            // Reproduce the observed ranking: the larger context's two
+            // complete workload observations overlap the smaller one's
+            // empirical uncertainty, despite a slightly worse median.
+            let rows_for=|context:u32,split:Vec<u32>,pairs:&[(f64,f64)]|{
+                let c=AdaptiveCandidate{context,split,mmap:"none".into(),pipeline:Some(false)};
+                let mut rows=Vec::new();
+                for (index,&(p,d)) in pairs.iter().enumerate(){
+                    let mut r=single_rate(&c,&free,d,format!("{:?}-{context}-{index}",c.split),env.clone());
+                    r.prefill_tps=p;r.sample_pairs[0].prefill_tps=p;
+                    merge_measurement_for_workload(&mut rows,r,workload);
+                }
+                (c,rows.pop().unwrap())
+            };
+            let small=rows_for(2816,base.to_vec(),&[(2552.38,111.85),(2539.17,112.07)]);
+            let large=rows_for(13056,vec![4,1],&[(2196.03,111.70),(2625.81,111.58)]);
+            let partial=rows_for(65536,vec![3,1],&[(2500.,111.8),(2510.,112.)]);
+            let slow=rows_for(131072,vec![2,2],&[(1500.,70.),(1505.,71.)]);
+            assert!(workload_seconds(&small.1,workload)<workload_seconds(&large.1,workload));
+            assert!(near_equivalent_workload(&small.1,&large.1,workload));
+            assert!(!near_equivalent_workload(&small.1,&slow.1,workload));
+            let live_rows=[
+                rows_for(104192,base.to_vec(),&[(2542.29,101.88),(2604.94,103.56)]).1,
+                rows_for(109312,base.to_vec(),&[(2483.68,100.09),(2295.74,98.17)]).1,
+                rows_for(157440,vec![3,1],&[(2304.60,95.84),(2339.31,99.76)]).1,
+                rows_for(162560,vec![3,1],&[(2370.89,97.89),(2400.,98.51)]).1,
+            ];
+            assert!(near_equivalent_workload(&live_rows[0],&live_rows[2],workload));
+            assert!(workload_seconds(&live_rows[3],workload)<workload_seconds(&live_rows[2],workload));
+            let winner=adaptive_winner(&live_rows,&DEVICES,5,&[104192,109312,157440,162560],&free,host,workload,"direct:light",Some(false),&[]).unwrap();
+            assert_eq!(winner.context,162560,"direct RAM must exclude full GPU and reject a noisy dominated partial placement");
+            for policy in ["off","light","direct:light","direct:balanced","direct:aggressive"] {
+                let dir=tempfile::tempdir().unwrap();
+                let report=AttemptHandle::start(dir.path(),"direct-capacity");
+                let calls=Mutex::new(Vec::<Vec<u32>>::new());
+                let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:vec![131072],seeds:&[],
+                    mode:"none".into(),explicit_pipeline:Some(false),recommended:true,policy,slots:1,workload,
+                    prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
+                    &report,&||false,||async{Ok((free.clone(),host))},||async{env.clone()},
+                    |family,_,_minimum_history|{let calls=&calls;let small=&small;let large=&large;let partial=&partial;let slow=&slow;async move{
+                        let split=family[0].split.clone();calls.lock().unwrap().push(split.clone());
+                        let depth=split.iter().sum::<u32>();
+                        if depth==5 && split==[3,2] {
+                            return Ok(DiscoveryOutcome{measurements:vec![small.clone()],capacity_challengers:vec![(vec![4,1],13056)],..Default::default()});
+                        }
+                        if depth==5 && split==[4,1] {return Ok(DiscoveryOutcome{measurements:vec![large.clone()],..Default::default()});}
+                        if depth==4 && split==[3,1] {return Ok(DiscoveryOutcome{measurements:vec![partial.clone()],..Default::default()});}
+                        if depth==4 && split==[2,2] {return Ok(DiscoveryOutcome{measurements:vec![slow.clone()],..Default::default()});}
+                        // A lower depth with unresolved capacity has no proven
+                        // winning allocation and cannot manufacture a result.
+                        Ok(DiscoveryOutcome{unresolved:true,..Default::default()})
+                    }},|_,_,_,_|async{panic!("retained complete samples must not reload weights")}, |_|Ok(())).await.unwrap();
+                assert!(!attempt(dir.path(),"direct-capacity").unwrap().full_scan_failed);
+                let calls=calls.lock().unwrap();
+                let journal=std::fs::read_to_string(report.archive_dir().join("trials.jsonl")).unwrap();
+                if direct_ram_policy(policy){
+                    assert_eq!(calls[0].iter().sum::<u32>(),4,"first placement must already offload to RAM");
+                    assert!(calls.iter().all(|s|s.iter().sum::<u32>()<5),"direct mode must never benchmark full GPU");
+                    assert!(journal.contains("direct_ram_entry") && !journal.contains("authorized_ram_transition"));
+                    assert_eq!(result.row.context,65536,"direct RAM should select within partial placements");
+                }else{
+                    assert!(calls.iter().any(|s|s==&vec![4,1]),"capacity challenger not compared");
+                    assert!(calls.iter().all(|s|s.iter().sum::<u32>()==5));
+                    assert_eq!(result.row.context,13056,"recovery-only mode must preserve full GPU");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn native_payload_excludes_only_proven_depths_and_preserves_consent() {
+            let base=[3,2];let free=vec![4*GIB,4*GIB];let host=Some(16*GIB);
+            let payload=DepthPayloadProof::from_layers(&[vec![3*GIB;5],vec![3*GIB;5]],5,2).unwrap();
+            assert!(payload.excludes(3,&free));
+            assert!(!payload.excludes(2,&free));
+            assert!(!payload.excludes(3,&[5*GIB,5*GIB]));
+            assert!(DepthPayloadProof::from_layers(&[vec![u64::MAX;2]],2,1).is_none());
+            assert!(DepthPayloadProof::from_layers(&[vec![1;2]],3,1).is_none());
+            for policy in ["off","light"] {
+                let dir=tempfile::tempdir().unwrap();
+                let report=AttemptHandle::start(dir.path(),"payload-capacity");
+                let calls=Mutex::new(Vec::<u32>::new());
+                let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:vec![8192],seeds:&[],
+                    mode:"none".into(),explicit_pipeline:Some(false),recommended:true,policy,slots:1,workload:[1024,1024],
+                    prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
+                    &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},
+                    |family,_,_minimum_history|{let calls=&calls;let payload=payload.clone();async move{
+                        let depth=family[0].split.iter().sum::<u32>();calls.lock().unwrap().push(depth);
+                        if depth==5{return Ok(DiscoveryOutcome{depth_payload:Some(payload),weight_rejected:true,rejected:true,..Default::default()});}
+                        assert_eq!(depth,2,"impossible depths must not invoke metadata/weight scheduling");
+                        Ok(DiscoveryOutcome{finalists:family.into_iter().map(screened_fixture).collect(),..Default::default()})
+                    }},|c,f,_,_|async move{
+                        assert_eq!(policy,"light");assert_eq!(c.split.iter().sum::<u32>(),2);
+                        Ok(TrialOutcome::Verified(single_rate(&c,&f,60.,format!("payload-{:?}",c.split),BenchmarkEnvironment::default())))
+                    }, |_|Ok(())).await;
+                assert!(attempt(dir.path(),"payload-capacity").unwrap().full_scan_failed);
+                if policy=="off"{assert!(result.is_err());assert_eq!(*calls.lock().unwrap(),vec![5]);}
+                else {assert_eq!(result.unwrap().row.split.iter().sum::<u32>(),2);assert!(calls.lock().unwrap().iter().all(|&d|d==5||d==2));}
+            }
+        }
+
+        #[tokio::test]
+        async fn proven_weight_capacity_transitions_only_with_consent() {
+            let base=[2,1];let free=vec![4*GIB,4*GIB];let host=Some(16*GIB);
+            for policy in ["off","light"] {
+                let dir=tempfile::tempdir().unwrap();
+                let report=AttemptHandle::start(dir.path(),"weight-capacity");
+                let calls=Mutex::new(Vec::<u32>::new());
+                let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:vec![8192],seeds:&[],
+                    mode:"none".into(),explicit_pipeline:Some(false),recommended:true,policy,slots:1,workload:[1024,1024],
+                    prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
+                    &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},
+                    |family,_,_minimum_history|{let calls=&calls;async move{
+                        let depth=family[0].split.iter().sum::<u32>();calls.lock().unwrap().push(depth);
+                        if depth==3 {
+                            // Each full cut has an independently measured hard
+                            // weight deficit. Missing context windows do not
+                            // matter when the actual weights cannot fit.
+                            let assigned_weights=(0..=3).map(|i|(vec![i,3-i],vec![u64::from(i)*3*GIB,u64::from(3-i)*3*GIB])).collect();
+                            return Ok(DiscoveryOutcome{assigned_weights,weight_rejected:true,rejected:true,..Default::default()});
+                        }
+                        // A valid partial geometry still needs real execution.
+                        Ok(DiscoveryOutcome{finalists:family.into_iter().map(screened_fixture).collect(),..Default::default()})
+                    }},|c,f,_,_|async move{
+                        assert_eq!(policy,"light");assert_eq!(c.split.iter().sum::<u32>(),2);
+                        Ok(TrialOutcome::Verified(single_rate(&c,&f,60.,format!("partial-{:?}",c.split),BenchmarkEnvironment::default())))
+                    }, |_|Ok(())).await;
+                assert!(attempt(dir.path(),"weight-capacity").unwrap().full_scan_failed);
+                if policy=="off" {assert!(result.is_err());assert!(calls.lock().unwrap().iter().all(|d|*d==3));}
+                else {assert_eq!(result.unwrap().row.split.iter().sum::<u32>(),2);}
+            }
+            let mut weights=HashMap::new();weights.insert(vec![2,1],vec![6*GIB,3*GIB]);
+            assert!(!depth_weights_exhausted(3,&free,&weights),"one cut is not a global proof");
+            weights.insert(vec![1,2],vec![4*GIB,4*GIB]);
+            assert!(!weights_exceed_physical(&weights[&vec![1,2]],&free),"buffered-only shortage is not physical weight failure");
         }
 
         #[tokio::test]
@@ -4831,11 +6240,11 @@ mod native {
             let report=AttemptHandle::start(dir.path(),"ram");
             let base=[2,1];let free=vec![4*GIB,4*GIB];let host=Some(16*GIB);
             for (recommended,policy) in [(false,"off"),(false,"light"),(true,"light")] {
-                let contexts=adaptive_contexts(8192,recommended,8192,1,&[]);
+                let contexts=adaptive_contexts(8192,recommended,8192,1,&[],0);
                 let calls=Mutex::new(Vec::new());
-                let result=run_candidate_flow(SearchInput{baseline:&base,devices:&DEVICES,contexts:contexts.clone(),seeds:&[],mode:"none".into(),
+                let result=run_candidate_flow(SearchInput{requested_minimum:0,baseline:&base,native_proportional:None,devices:&DEVICES,contexts:contexts.clone(),seeds:&[],mode:"none".into(),
                     explicit_pipeline:Some(false),recommended,policy,slots:1,workload:[1024,1024],prior:None,requested:false,initial_free:free.clone(),initial_host:host,rejected:&[],recheck:&[]},
-                    &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},|c,_|async{Ok(DiscoveryOutcome{finalists:c.into_iter().map(screened_fixture).collect(),..Default::default()})},
+                    &report,&||false,||async{Ok((free.clone(),host))},||async{BenchmarkEnvironment::default()},|c,_,_minimum_history|async{Ok(DiscoveryOutcome{finalists:c.into_iter().map(screened_fixture).collect(),..Default::default()})},
                     |c,f,_,_| {let calls=&calls;async move {
                         calls.lock().unwrap().push(c.clone());
                         if c.split.iter().sum::<u32>()==3 {return Ok(TrialOutcome::Failed{oom:true});}
@@ -4860,6 +6269,7 @@ mod native {
         prep.expected_pipeline=row.pipeline_parallelism;
         prep.expected_cpu_layers=full-row.split.iter().sum::<u32>();
         prep.host_model_mib=row.host_model_mib;
+        prep.file_backed_model_bytes=row.file_backed_model_bytes;
         prep.gpu_model_mib=row.gpu_model_mib.clone();
         prep.allocation_pci=row.allocation_pci.clone();
         report.update(|a|{a.status=status.into();a.context=Some(row.context);a.selected=Some(row.split.clone());
@@ -4884,6 +6294,7 @@ pub(crate) async fn prepare_adaptive(
     launch:&Launch,
     report:&AttemptHandle,
     recommended_context:bool,
+    requested_minimum:u32,
     ram_policy:&str,
     seeds:&[crate::model_profiles::PlacementSeed],
     rejected:&[AdaptiveCandidate],
@@ -4892,9 +6303,9 @@ pub(crate) async fn prepare_adaptive(
 )->Result<Prepared,String>{
     let started=Instant::now();
     #[cfg(windows)]
-    let result=native::prepare_adaptive(launch,report,recommended_context,ram_policy,seeds,rejected,cancelled,contention).await;
+    let result=native::prepare_adaptive(launch,report,recommended_context,requested_minimum,ram_policy,seeds,rejected,cancelled,contention).await;
     #[cfg(not(windows))]
-    let result={let _=(launch,recommended_context,ram_policy,seeds,rejected,cancelled,contention);Err("Adaptive placement is not supported on this runtime.".into())};
+    let result={let _=(launch,recommended_context,requested_minimum,ram_policy,seeds,rejected,cancelled,contention);Err("Adaptive placement is not supported on this runtime.".into())};
     report.finish_preparation(started,result.is_ok());
     result
 }
@@ -4965,7 +6376,7 @@ mod tests {
         let model=tmp.path().join("model.gguf"); fixture_gguf(&model,"inkling2_loop");
         let plan=PlacementEstimatePlan {schema:3,args:vec!["--model".into(),model.to_string_lossy().into_owned(),"--parallel".into(),"4".into()],
             placements:PlacementEstimateSpec{context:262144,cache_k:"q8_0".into(),cache_v:"q8_0".into(),unified:true,splits:splits.clone()}};
-        let mem=|name:&str,total:u64|ContextMemoryRow{name:name.into(),model:total*mib,context:0,compute:0};
+        let mem=|name:&str,total:u64|ContextMemoryRow{name:name.into(),model:total*mib,context:0,compute:0,file_backed_lookup_bytes:None,file_backed_model_bytes:None};
         let result=PlacementEstimateResult{schema:3,architecture:"inkling2_loop".into(),context:262144,
             cache_k:"q8_0".into(),cache_v:"q8_0".into(),unified:true,parallel:4,
             devices:vec![PlacementEstimateDevice{name:"CUDA0".into(),pci:"0000:01:00.0".into()},PlacementEstimateDevice{name:"CUDA1".into(),pci:"0000:02:00.0".into()}],
@@ -4980,8 +6391,34 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_mmap_accounting_preserves_cache_and_context_residency() {
+        let mapped=51_219_961_720u64;
+        let mut row=ContextMemoryRow{name:"Host".into(),model:mapped+17_359_712,
+            context:56_741_888,compute:40_099_136,file_backed_lookup_bytes:Some(110_595_290_400),
+            file_backed_model_bytes:Some(mapped)};
+        assert_eq!(row.resident_model_bytes(),Some(17_359_712));
+        assert_eq!(row.resident_total_bytes(),Some(114_200_736));
+        row.file_backed_model_bytes=None;
+        assert_eq!(row.resident_total_bytes(),Some(mapped+114_200_736));
+        row.file_backed_model_bytes=Some(row.model+1);
+        assert_eq!(row.resident_total_bytes(),None);
+        row.name="CUDA0".into();row.file_backed_model_bytes=Some(0);
+        assert_eq!(row.resident_total_bytes(),None);
+    }
+
+    #[test]
+    fn log_host_budget_excludes_only_attested_ordinary_mappings() {
+        let log="load_tensors: CPU_Mapped model buffer size = 48847.16 MiB
+load_tensors: CPU model buffer size = 16.50 MiB
+sched_reserve: CUDA_Host compute buffer size = 32.00 MiB
+load_tensors: CPU_Mapped file-backed lookup buffer size = 105471.89 MiB";
+        assert_eq!(native::host_buffer_bytes(log,Some(51_219_961_720)),Some((48.5*1048576.) as u64));
+        assert!(native::host_buffer_bytes(log,None).unwrap()>51_219_961_720);
+    }
+
+    #[test]
     fn adaptive_mmap_preserves_requested_args_and_rechecks_host_memory() {
-        let prep=Prepared {expected_pipeline:None,expected_cpu_layers:0,host_model_mib:None,gpu_model_mib:vec![],allocation_pci:vec![], state: PathBuf::new(), prompt:1024, generate:1024,
+        let prep=Prepared {expected_pipeline:None,expected_cpu_layers:0,host_model_mib:None,file_backed_model_bytes:None,gpu_model_mib:vec![],allocation_pci:vec![], state: PathBuf::new(), prompt:1024, generate:1024,
             ram:Some(("a".repeat(64),vec![14,8])),ram_mode:Some(("none".into(),8<<30)),recommended_context:None };
         let original=vec!["--fit".into(),"on".into(),"--ctx-size".into(),"262144".into(),
             "--cache-type-k".into(),"q8_0".into(),"--load-mode".into(),"mmap".into()];
@@ -5441,7 +6878,7 @@ mod tests {
     fn recommended_calibration_uses_the_approved_workload() {
         assert_eq!(benchmark_workload(262_144, &History::default()), [256, 64]);
         for slots in [1,4] {
-            let contexts=adaptive_contexts(0,true,262_144,slots,&[]);
+            let contexts=adaptive_contexts(0,true,262_144,slots,&[],0);
             assert_eq!(contexts.first(),Some(&(262_144*slots)));
             assert_eq!(contexts.last(),Some(&(512*slots)));
             assert!(contexts.iter().all(|&c|c%(256*slots)==0 && sustained_context_fits(c,slots,INTERACTIVE_SHAPE)));
@@ -5456,7 +6893,7 @@ mod tests {
             Rate{context:8192,split:vec![25],prefill_tps:500.,decode_tps:60.,samples:1,
                 sample_pairs:vec![BenchmarkSample{id:id.into(),prefill_tps:500.,decode_tps:60.,conditions:c.clone()}],
                 qualified:true,conditions:Some(c),memory:test_memory(&[25]),pipeline_parallelism:Some(false),
-                host_model_mib:Some(1.),gpu_model_mib:vec![1.],allocation_pci:vec![],
+                host_model_mib:Some(1.),file_backed_model_bytes:None,gpu_model_mib:vec![1.],allocation_pci:vec![],
                 allocated_gpu_mib_lower_bound:vec![],load_mode:None,host_required_bytes:None}
         };
         let interactive=make(INTERACTIVE_SHAPE,"interactive");
@@ -5497,7 +6934,7 @@ mod tests {
     #[test]
     fn ram_candidates_are_distinct_and_reproduce_the_verified_layer_count() {
         assert!(residency_neighbors(&[14,10]).contains(&vec![14,9]));
-        let prep = Prepared {expected_pipeline:None,expected_cpu_layers:0,host_model_mib:None,gpu_model_mib:vec![],allocation_pci:vec![], state: PathBuf::new(), prompt: 1024, generate: 1024, ram: Some(("a".repeat(64), vec![14,9])), ram_mode: None,recommended_context:None };
+        let prep = Prepared {expected_pipeline:None,expected_cpu_layers:0,host_model_mib:None,file_backed_model_bytes:None,gpu_model_mib:vec![],allocation_pci:vec![], state: PathBuf::new(), prompt: 1024, generate: 1024, ram: Some(("a".repeat(64), vec![14,9])), ram_mode: None,recommended_context:None };
         let mut args = vec!["--ctx-size".into(),"262144".into(),"--fit".into(),"on".into(),"--kv-unified".into()];
         prep.apply_ram_args(&mut args).unwrap();
         assert_eq!(args, ["--ctx-size","262144","--fit","off","--kv-unified","--n-gpu-layers","23","--tensor-split","14,9","--fit-target","0"]);
@@ -5621,9 +7058,9 @@ mod tests {
         let b = AttemptHandle::start(state, "repo/a_gguf");
         let key = "a".repeat(64);
         let conditions=BenchmarkConditions{shape:INTERACTIVE_SHAPE,before:BenchmarkEnvironment::default(),observed_pool:vec![],after:Some(BenchmarkEnvironment::default())};
-        let p = Profile {full_layers:25,searched_free:vec![], searched_policy:None, schema: 3, key: key.clone(), prompt_tokens: 2048, generated_tokens: 128,
-            rows: vec![Rate {context:8192,pipeline_parallelism:Some(false),host_model_mib:Some(0.),gpu_model_mib:vec![1.,1.], allocation_pci:vec![], allocated_gpu_mib_lower_bound:vec![], split: vec![16, 9], prefill_tps: 100., decode_tps: 20., samples: 1,sample_pairs:vec![BenchmarkSample{id:"first".into(),prefill_tps:100.,decode_tps:20.,conditions:conditions.clone()}],qualified:false,conditions:Some(conditions.clone()), memory: test_memory(&[16, 9]), load_mode: None, host_required_bytes: None },
-                       Rate {context:8192,pipeline_parallelism:Some(false),host_model_mib:Some(0.),gpu_model_mib:vec![1.,1.], allocation_pci:vec![], allocated_gpu_mib_lower_bound:vec![], split: vec![25, 0], prefill_tps: 120., decode_tps: 30., samples: 1,sample_pairs:vec![BenchmarkSample{id:"second".into(),prefill_tps:120.,decode_tps:30.,conditions:conditions.clone()}],qualified:false,conditions:Some(conditions), memory: test_memory(&[25, 0]), load_mode: None, host_required_bytes: None }],
+        let p = Profile {searched_min_context:0,full_layers:25,searched_free:vec![], searched_policy:None, schema: 3, key: key.clone(), prompt_tokens: 2048, generated_tokens: 128,
+            rows: vec![Rate {context:8192,pipeline_parallelism:Some(false),host_model_mib:Some(0.),file_backed_model_bytes:None,gpu_model_mib:vec![1.,1.], allocation_pci:vec![], allocated_gpu_mib_lower_bound:vec![], split: vec![16, 9], prefill_tps: 100., decode_tps: 20., samples: 1,sample_pairs:vec![BenchmarkSample{id:"first".into(),prefill_tps:100.,decode_tps:20.,conditions:conditions.clone()}],qualified:false,conditions:Some(conditions.clone()), memory: test_memory(&[16, 9]), load_mode: None, host_required_bytes: None },
+                       Rate {context:8192,pipeline_parallelism:Some(false),host_model_mib:Some(0.),file_backed_model_bytes:None,gpu_model_mib:vec![1.,1.], allocation_pci:vec![], allocated_gpu_mib_lower_bound:vec![], split: vec![25, 0], prefill_tps: 120., decode_tps: 30., samples: 1,sample_pairs:vec![BenchmarkSample{id:"second".into(),prefill_tps:120.,decode_tps:30.,conditions:conditions.clone()}],qualified:false,conditions:Some(conditions), memory: test_memory(&[25, 0]), load_mode: None, host_required_bytes: None }],
             expanded: true, observed_at: 0, calibration_seconds: Some(32.) };
         let path = state.join("profiles").join(format!("{key}.json"));
         write_json(&path, &p).unwrap();

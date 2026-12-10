@@ -478,9 +478,9 @@ function finishStream(index: number, content: string, finishReason: "stop" | "ab
 }
 
 async function waitFor(predicate: () => boolean, label: string, timeoutMs = 2000): Promise<void> {
-  const started = Date.now();
+  const started = performance.now();
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
+    if (performance.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
     await new Promise((resolve) => setTimeout(resolve, 2));
   }
 }

@@ -2351,8 +2351,10 @@ mod tests {
             );
         };
         git(&["init", "--initial-branch=main"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "Code Dweller Test"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &root, &[("user.email", "test@example.com"), ("user.name", "Code Dweller Test")],
+            |key, value| { git(&["config", key, value]); },
+        );
         fs::write(root.join("tracked.txt"), "tracked\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);

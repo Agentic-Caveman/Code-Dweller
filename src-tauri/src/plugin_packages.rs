@@ -636,7 +636,7 @@ fn stream_package_file(path: &Path, expected_bytes: u64, output: &mut impl Write
     if !meta.is_file() || meta.len() != expected_bytes {
         return Err(format!("{} changed after validation or is not a regular file", path.display()));
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0u8; 64 * 1024];
     let mut bytes = 0u64;
     loop {
@@ -652,7 +652,7 @@ fn stream_package_file(path: &Path, expected_bytes: u64, output: &mut impl Write
     if bytes != expected_bytes {
         return Err(format!("{} changed after validation", path.display()));
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hasher.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Walk `dir` collecting every regular file (relative, forward-slashed).
@@ -1146,37 +1146,58 @@ mod tests {
     }
 
     #[test]
-    fn rejects_traversal_symlinks_and_bad_ids() {
-        let root = temp_root("reject");
+    fn rejects_traversal_and_bad_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         write(&root.join(".code-dweller/plugin.json"), r#"{"schemaVersion":1,"id":"../escape","version":"1"}"#);
-        let package = validate_package(&root).unwrap();
+        let package = validate_package(root).unwrap();
         assert!(package.errors.iter().any(|e| e.message.contains("plugin id")));
+        for path in ["../escape", "a/../../escape", "/absolute", "C:/absolute", "a/./file"] {
+            assert!(safe_relative_path(path).is_err(), "{path}");
+        }
+        assert_eq!(safe_relative_path("a/file").unwrap(), PathBuf::from("a/file"));
+    }
 
-        // Symlink escape attempt.
-        let root2 = temp_root("symlink");
-        write(&root2.join(".code-dweller/plugin.json"), r#"{"schemaVersion":1,"id":"ok-id","version":"1"}"#);
-        write(&root2.join("real.txt"), "outside content");
+    #[test]
+    fn rejects_package_directory_link_escape() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("package");
+        let outside = temp.path().join("outside");
+        write(&package.join(".code-dweller/plugin.json"), r#"{"schemaVersion":1,"id":"ok-id","version":"1"}"#);
+        write(&outside.join("secret.txt"), "outside content");
+        let link = package.join("link");
         #[cfg(unix)]
-        std::os::unix::fs::symlink("../real.txt", root2.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
         #[cfg(windows)]
         {
-            // CI runs elevated; ordinary Windows hosts may lack symlink
-            // privilege. Do not claim that a failed creation tested a link.
-            std::os::windows::fs::symlink_file("../real.txt", root2.join("link.txt"))
-                .expect("create Windows package symlink fixture");
+            let mut command = std::process::Command::new("cmd.exe");
+            crate::windows_spawn::mark_no_window(&mut command);
+            assert!(command.args(["/c", "mklink", "/J"]).arg(&link).arg(&outside)
+                .status().expect("create directory junction").success());
         }
-        match validate_package(&root2) {
-            Err(error) => assert!(error.contains("symlink"), "{error}"),
-            Ok(package) => assert!(
-                package.errors.iter().any(|e| e.message.contains("symlink"))
-                    || package.files.iter().all(|f| f.path != "link.txt"),
-                "symlinked file must never enter the inventory: {:?} / {:?}",
-                package.errors,
-                package.files
-            ),
-        }
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&root2);
+        assert_eq!(fs::canonicalize(&link).unwrap(), fs::canonicalize(&outside).unwrap());
+        let result = validate_package(&package);
+        assert!(result.unwrap_err().contains("symlink"));
+        assert_eq!(fs::read_to_string(outside.join("secret.txt")).unwrap(), "outside content");
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires Windows file symlink privilege; mandatory public and release verification")]
+    fn rejects_package_file_symlink_escape() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("package");
+        let outside = temp.path().join("outside.txt");
+        write(&package.join(".code-dweller/plugin.json"), r#"{"schemaVersion":1,"id":"ok-id","version":"1"}"#);
+        write(&outside, "outside content");
+        let link = package.join("link.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, &link).expect("create Windows package symlink fixture");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::canonicalize(&link).unwrap(), fs::canonicalize(&outside).unwrap());
+        assert!(validate_package(&package).unwrap_err().contains("symlink"));
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside content");
     }
 
     #[test]

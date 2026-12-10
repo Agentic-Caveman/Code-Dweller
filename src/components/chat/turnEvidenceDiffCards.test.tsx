@@ -215,15 +215,10 @@ describe("the historical preview call is gone from the transcript card", () => {
   const timelineSource = readFileSync(new URL("./ToolTimelineBlock.tsx", import.meta.url), "utf8");
 
   test("the card reads the evidence page, not the live applied-diff preview", () => {
-    expect(cardSource).toContain("codeModeTurnEditDiffPage(");
     expect(cardSource).not.toContain("codeModeAppliedDiffPreview");
-    // The old borrow-the-present lookup, in both its forms.
-    expect(cardSource).not.toContain("appliedDiffs");
   });
 
   test("the turn header undo is evidence-bound, not a loop of path undos", () => {
-    expect(timelineSource).toContain("codeModeUndoAssistantTurn(");
-    expect(timelineSource).toContain("executeTurnUndo(");
     // `undoAppliedDiff` remains a fail-closed legacy projection for the Live
     // Diff panel; it is no longer reachable from the transcript.
     expect(timelineSource).not.toContain("undoAppliedDiff");

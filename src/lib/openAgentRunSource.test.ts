@@ -30,7 +30,7 @@ vi.mock("../ipc/trackedFolders", () => ({
 }));
 vi.mock("../ipc/codeMode", () => ({
   codeModeReadAdditionalCitationFile: folders.extra,
-  codeModeReadUserCitationFile: folders.userRead,
+  codeModeOpenUserCitation: folders.userRead,
   codeModeWorkspaceFileSearch: folders.search,
 }));
 const owner = vi.hoisted(() => ({ enabled: false }));
@@ -116,7 +116,8 @@ test("a repository citation, even with a registered report, remains in Files", a
   registerCreatedReport();
   const openFiles = vi.fn();
   await openAgentRunSource({ sourcePath: "README.md:47" } as AgentRunSource, "parent", "E:/project", openFiles);
-  expect(navigation.selectFile).toHaveBeenCalledWith("parent", "README.md");
+  expect(folders.userRead).toHaveBeenCalledWith("README.md", "parent");
+  expect(navigation.selectCitationPreview).toHaveBeenCalledWith("parent", expect.objectContaining({ readOnly: true }), 0);
   expect(navigation.line).toHaveBeenCalledWith(47);
   expect(openFiles).toHaveBeenCalledWith("parent");
 });
@@ -175,11 +176,12 @@ test("a relative citation remains owned by the session that cited it", async () 
   const open = vi.fn();
   await openAgentRunSource({ sourcePath: "src/main.rs" } as AgentRunSource, "parent", "E:/project", open);
   expect(open).toHaveBeenCalledWith("parent");
-  expect(navigation.selectFile).toHaveBeenCalledWith("parent", "src/main.rs");
+  expect(folders.userRead).toHaveBeenCalledWith("src/main.rs", "parent");
+  expect(navigation.selectCitationPreview).toHaveBeenCalledWith("parent", expect.objectContaining({ readOnly: true }), 0);
 });
 
 test("a worker's historical bare boot.rs link resolves only the unique exact filename in its own project", async () => {
-  navigation.errorsByFile["worker:boot.rs"] = "read workspace file metadata: The system cannot find the file specified. (os error 2)";
+  folders.userRead.mockRejectedValueOnce(new Error("Cited path is unavailable: The system cannot find the file specified. (os error 2)"));
   folders.search.mockResolvedValueOnce({ query: "boot.rs", files: [
     { path: "src-tauri/src/boot.rs" }, { path: "scripts/check_boot.rs.txt" },
   ], directoryStats: [] });
@@ -187,30 +189,30 @@ test("a worker's historical bare boot.rs link resolves only the unique exact fil
   await openAgentRunSource({ sourcePath: "boot.rs:142" } as AgentRunSource,
     "worker", "E:/project", open);
   expect(folders.search).toHaveBeenCalledExactlyOnceWith("boot.rs", "worker");
-  expect(navigation.selectFile).toHaveBeenNthCalledWith(1, "worker", "boot.rs");
-  expect(navigation.selectFile).toHaveBeenNthCalledWith(2, "worker", "src-tauri/src/boot.rs");
+  expect(folders.userRead).toHaveBeenNthCalledWith(1, "boot.rs", "worker");
+  expect(folders.userRead).toHaveBeenNthCalledWith(2, "src-tauri/src/boot.rs", "worker");
   expect(navigation.line).toHaveBeenCalledWith(142);
   expect(open).toHaveBeenCalledWith("worker");
 });
 
 test("ambiguous worker basename citations show an error instead of choosing another file", async () => {
-  navigation.errorsByFile["worker:boot.rs"] = "read workspace file metadata: No such file or directory (os error 2)";
+  folders.userRead.mockRejectedValueOnce(new Error("Cited path is unavailable: No such file or directory (os error 2)"));
   folders.search.mockResolvedValueOnce({ query: "boot.rs", files: [
     { path: "src-tauri/src/boot.rs" }, { path: "other/boot.rs" },
   ], directoryStats: [] });
   await openAgentRunSource({ sourcePath: "boot.rs" } as AgentRunSource,
     "worker", "E:/project", vi.fn());
-  expect(navigation.selectFile).toHaveBeenCalledExactlyOnceWith("worker", "boot.rs");
+  expect(folders.userRead).toHaveBeenCalledExactlyOnceWith("boot.rs", "worker");
   expect(navigation.showCitationError).toHaveBeenCalledWith("worker", "boot.rs",
     expect.stringContaining("Ambiguous file citation"));
 });
 
 test("a permission failure never triggers filename search or unscoped fallback", async () => {
-  navigation.errorsByFile["worker:boot.rs"] = "file access denied (os error 5)";
+  folders.userRead.mockRejectedValueOnce(new Error("file access denied (os error 5)"));
   await openAgentRunSource({ sourcePath: "boot.rs" } as AgentRunSource,
     "worker", "E:/project", vi.fn());
   expect(folders.search).not.toHaveBeenCalled();
-  expect(navigation.selectFile).toHaveBeenCalledOnce();
+  expect(folders.userRead).toHaveBeenCalledOnce();
 });
 
 test("filename recovery rejects ambiguous and non-exact candidate names", () => {
@@ -244,7 +246,7 @@ test("first citation click waits for Files hydration before selecting the user p
 test("full nested project-relative citation selects the exact file and line, without basename search", async () => {
   const open = vi.fn();
   await openAgentRunSource({ sourcePath: "src/flint/executor.rs:2702" } as AgentRunSource, "parent", "E:/project", open);
-  expect(navigation.selectFile).toHaveBeenCalledExactlyOnceWith("parent", "src/flint/executor.rs");
+  expect(folders.userRead).toHaveBeenCalledExactlyOnceWith("src/flint/executor.rs", "parent");
   expect(navigation.line).toHaveBeenCalledWith(2702);
   expect(folders.list).not.toHaveBeenCalled();
   expect(open).toHaveBeenCalledOnce();
@@ -294,15 +296,15 @@ test("clicking a delegated report citation is a user viewer operation, not a wor
   expect(navigation.line).toHaveBeenCalledWith(178);
 });
 
-test("user viewer authorization errors remain visible in the originating Files pane", async () => {
-  folders.userRead.mockRejectedValueOnce(new Error("Cited file is outside the user's authorized viewing folders"));
+test("operating system access errors remain visible in the originating Files pane", async () => {
+  folders.userRead.mockRejectedValueOnce(new Error("Access is denied. (os error 5)"));
   const open = vi.fn();
   await openAgentRunSource({ sourcePath: "E:/experimental/src/secret.tsx:12" } as AgentRunSource,
     "worker", "E:/private/worker", open);
   expect(folders.list).not.toHaveBeenCalled();
   expect(folders.extra).not.toHaveBeenCalled();
   expect(navigation.showCitationError).toHaveBeenCalledWith("worker", "E:/experimental/src/secret.tsx",
-    expect.stringContaining("outside the user's authorized viewing folders"));
+    expect.stringContaining("Access is denied"));
   expect(open).toHaveBeenCalledWith("worker");
 });
 
@@ -321,14 +323,24 @@ test("an out-of-range tracked-folder citation shows an error instead of a mislea
   expect(open).toHaveBeenCalledOnce();
 });
 
-test("an unapproved absolute citation fails visibly without trying a different file", async () => {
-  folders.userRead.mockRejectedValueOnce(new Error("Cited file is outside the user's authorized viewing folders"));
+test("an unavailable absolute citation fails visibly without trying a different file", async () => {
+  folders.userRead.mockRejectedValueOnce(new Error("Cited path is unavailable: file not found (os error 2)"));
   const open = vi.fn();
   await openAgentRunSource({ sourcePath: "E:/stranger/src/executor.rs:27" } as AgentRunSource,
     "parent", "E:/project", open);
   expect(navigation.showCitationError).toHaveBeenCalledWith("parent", "E:/stranger/src/executor.rs",
-    expect.stringContaining("outside the user's authorized viewing folders"));
+    expect.stringContaining("Cited path is unavailable"));
   expect(navigation.selectFile).not.toHaveBeenCalled();
   expect(navigation.line).not.toHaveBeenCalled();
   expect(open).toHaveBeenCalledOnce();
+});
+
+test("a directory citation opens natively without creating a Files preview", async () => {
+  folders.userRead.mockResolvedValueOnce(null);
+  const open = vi.fn();
+  await openAgentRunSource({ sourcePath: "C:\\Users\\sampleuser\\.cache" } as AgentRunSource, "parent", "E:/project", open);
+  expect(folders.userRead).toHaveBeenCalledExactlyOnceWith("C:/Users/sampleuser/.cache", "parent");
+  expect(open).not.toHaveBeenCalled();
+  expect(navigation.selectCitationPreview).not.toHaveBeenCalled();
+  expect(folders.list).not.toHaveBeenCalled();
 });

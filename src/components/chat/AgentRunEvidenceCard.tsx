@@ -4,7 +4,7 @@ import { parseGitDiffLines } from "../../lib/gitDiffModel";
 import { openLiveDiffSurface } from "../../lib/openWorkspaceSurface";
 import { logicalWorkspacePath } from "../../lib/workspaceDisplayPath";
 import { useOptionalChatHistoryStore } from "../../stores/chatHistoryContext";
-import { DiffRowsView } from "../diff/DiffRowsView";
+import { DiffRowsView, type DiffLayout } from "../diff/DiffRowsView";
 import type { DetailLevel } from "../../lib/interactionModePolicy";
 import { cn } from "../../lib/cn";
 import { ChangeCounts, ChangePathLabel, ChangeSummaryCard } from "./ChangeSummaryCard";
@@ -67,6 +67,9 @@ export function AgentRunEvidenceCard({
   initiallyExpandedPaths = [],
   variant = "full",
   disposition = null,
+  review = false,
+  layout,
+  wrap,
 }: {
   artifact: AgentRunEvidenceArtifact;
   /** Paths whose exact diff renders expanded (also used by tests to render
@@ -81,11 +84,14 @@ export function AgentRunEvidenceCard({
   variant?: DetailLevel;
   /** Whether these changes await review, landed, or conflict. */
   disposition?: RunEvidenceDisposition;
+  review?: boolean;
+  layout?: DiffLayout;
+  wrap?: boolean;
 }) {
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(
     () => new Set(initiallyExpandedPaths),
   );
-  const [showAllFiles, setShowAllFiles] = useState(false);
+  const [showAllFiles, setShowAllFiles] = useState(review);
   // The card renders wherever evidence is shown, including outside a surface;
   // the Review action simply is not offered when no session owns it.
   const chatStore = useOptionalChatHistoryStore();
@@ -109,11 +115,11 @@ export function AgentRunEvidenceCard({
     });
   };
 
-  const reviewButton = sessionId ? (
+  const reviewButton = sessionId && !review ? (
     <button
       type="button"
       data-agent-evidence-review="true"
-      onClick={() => openLiveDiffSurface(sessionId)}
+      onClick={() => openLiveDiffSurface(sessionId, { kind: "run", artifact, disposition })}
       className="shrink-0 rounded-control border border-[var(--glass-border)] px-2 py-1 text-meta text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
     >
       {variant === "full" ? "Review" : "Review changes"}
@@ -180,6 +186,7 @@ export function AgentRunEvidenceCard({
 
   return (
     <ChangeSummaryCard
+      className={review ? "!max-w-full" : undefined}
       totalFiles={totalFiles}
       added={totalAdded}
       removed={totalRemoved}
@@ -224,7 +231,7 @@ export function AgentRunEvidenceCard({
                   data-agent-evidence-diff="true"
                   className="max-h-96 overflow-auto border-y border-[var(--glass-border)] bg-[rgba(0,0,0,0.28)]"
                 >
-                  <DiffRowsView lines={parseGitDiffLines(file.diff)} path={logicalWorkspacePath(file.path)} />
+                  <DiffRowsView lines={parseGitDiffLines(file.diff)} path={logicalWorkspacePath(file.path)} layout={layout} wrap={wrap} />
                 </div>
               )}
             </div>

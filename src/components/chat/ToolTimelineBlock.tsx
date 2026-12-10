@@ -47,6 +47,9 @@ import { BrowserScreenshotCard } from "./BrowserScreenshotCard";
 import { parseGitDiffLines } from "../../lib/gitDiffModel";
 import type { DetailLevel } from "../../lib/interactionModePolicy";
 import { openLiveDiffSurface } from "../../lib/openWorkspaceSurface";
+import { turnReviewTarget } from "../../lib/diffReview";
+import { pathsInScope, type DiffScope } from "../../lib/workspaceTreeModel";
+import type { DiffLayout } from "../diff/DiffRowsView";
 import { describeError } from "../../lib/describeError";
 import {
   executeTurnUndo,
@@ -1392,15 +1395,23 @@ const DIFF_CARDS_VISIBLE = 3;
 export function TurnDiffCards({
   timeline,
   streaming = false,
+  review = false,
+  scope = null,
+  layout,
+  wrap,
 }: {
   timeline?: ToolTimeline;
   streaming?: boolean;
+  review?: boolean;
+  scope?: DiffScope;
+  layout?: DiffLayout;
+  wrap?: boolean;
   /** Kept in the public shape while mode presentation is being reconsidered.
    *  The pre-mode diff presentation renders the same inspectable card in every
    *  mode. */
   detail?: DetailLevel;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(review);
   const [undoBusy, setUndoBusy] = useState(false);
   const [undoRun, setUndoRun] = useState<TurnUndoRun | null>(null);
   const [undoError, setUndoError] = useState<string | null>(null);
@@ -1420,8 +1431,8 @@ export function TurnDiffCards({
   // Keep the full set for Undo safety below, but render/count only real net
   // changes.
   const visibleDiffCards = useMemo(
-    () => diffCards.filter((item) => item.added !== 0 || item.removed !== 0),
-    [diffCards],
+    () => pathsInScope(diffCards.filter((item) => item.added !== 0 || item.removed !== 0), scope),
+    [diffCards, scope],
   );
   // The plan is derived from the cards alone: which turn evidence exists, and
   // which cards were never bound to any. Live workspace state decides what a
@@ -1440,7 +1451,7 @@ export function TurnDiffCards({
   // file back to whatever the ledger said, which is how a later edit to the
   // same file could be clobbered by an older turn's inverse.
   const undoCardChanges = async () => {
-    if (undoBusy || !sessionId) return;
+    if (undoBusy || !sessionId || (review && plan.stagedPaths.length > 0)) return;
     setUndoError(null);
     setUndoRun(null);
     // "Undo" means the whole turn. If any part of the turn lacks an exact
@@ -1478,27 +1489,28 @@ export function TurnDiffCards({
       <button
         type="button"
         data-turn-diff-undo="true"
-        disabled={undoBusy}
+        disabled={undoBusy || (review && plan.stagedPaths.length > 0)}
+        title={review && plan.stagedPaths.length > 0 ? "Review pending edits in Session Changes; historical review cannot reject a newer staging." : undefined}
         onClick={() => void undoCardChanges()}
         className="inline-flex items-center gap-1.5 px-1.5 py-1 text-ui text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-45"
       >
         Undo <RotateCcw size={13} />
       </button>
-      <button
+      {!review && timeline && <button
         type="button"
         data-turn-diff-review="true"
-        onClick={() => openLiveDiffSurface(sessionId)}
+        onClick={() => openLiveDiffSurface(sessionId, turnReviewTarget(timeline))}
         className="rounded-overlay border border-[var(--glass-border)] px-3 py-1.5 text-ui text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--text-primary)]"
       >
         Review
-      </button>
+      </button>}
     </div>
   ) : null;
 
   return (
     <ChangeSummaryCard
       data-tool-timeline-diff-cards="true"
-      className="mt-3"
+      className={review ? "!max-w-full" : "mt-3"}
       totalFiles={visibleDiffCards.length}
       added={totalAdded}
       removed={totalRemoved}
@@ -1533,7 +1545,7 @@ export function TurnDiffCards({
       )}
       <div className="border-t border-[var(--glass-border)]">
         {visible.map((item) => (
-          <DiffTimelineCard key={item.id} item={item} turnId={timeline?.host?.messageId ?? null} />
+          <DiffTimelineCard key={item.id} item={item} turnId={timeline?.host?.messageId ?? null} defaultOpen={review} review={review} layout={layout} wrap={wrap} />
         ))}
       </div>
       {(hiddenCount > 0 || expanded) && visibleDiffCards.length > DIFF_CARDS_VISIBLE && (

@@ -9,6 +9,8 @@ export type BackgroundCommandStatus =
   | "lost";
 
 export interface BackgroundCommandUiJob {
+  activityTitle?: string | null;
+  agentIntent?: string | null;
   handle: string;
   jobId: string;
   sessionId: string;

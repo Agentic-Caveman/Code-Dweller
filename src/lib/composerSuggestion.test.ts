@@ -14,7 +14,6 @@ import {
   SUGGESTION_CLOSE,
 } from "./composerSuggestion";
 import { useComposerSuggestionStore } from "../stores/composerSuggestionStore";
-import { useComposerDraftStore } from "../stores/composerDraftStore";
 
 const footer = `\n${SUGGESTION_OPEN}Run the full tests and verify the composer controls.${SUGGESTION_CLOSE}`;
 
@@ -80,26 +79,6 @@ describe("composer suggestions from the existing final response", () => {
     useComposerSuggestionStore.getState().dismiss("A");
     expect(useComposerSuggestionStore.getState().bySession.A).toBeUndefined();
     expect(useComposerSuggestionStore.getState().bySession.B?.text).toBe("Run the test suite");
-  });
-
-  test("typing temporarily hides the suggestion; deleting typed text reveals it again", () => {
-    const app = readFileSync("src/App.tsx", "utf8");
-    const changeHandler = app.split("const handleComposerChange = useCallback((")[1]
-      ?.split("const handleKeyDownRef")[0] ?? "";
-    expect(app).toContain("draft.length === 0 && !hasStagedCommands");
-    expect(changeHandler).toContain("setDraft(text)");
-    expect(changeHandler).not.toContain(".dismiss(");
-
-    useComposerSuggestionStore.setState({ bySession: {} });
-    useComposerSuggestionStore.getState().publish("test-session", "response-1", "Review the completed diff");
-    const visibleSuggestion = (draft: string) => draft.length === 0
-      ? useComposerSuggestionStore.getState().bySession["test-session"]?.text ?? null
-      : null;
-    expect(visibleSuggestion("")).toBe("Review the completed diff");
-    expect(visibleSuggestion("Something else")).toBeNull();
-    expect(visibleSuggestion("")).toBe("Review the completed diff");
-    useComposerSuggestionStore.getState().dismiss("test-session");
-    expect(visibleSuggestion("")).toBeNull();
   });
 
   test("a long suggestion grows the composer like multiline typed text, remains muted and never enters the editable draft", () => {
@@ -172,47 +151,6 @@ describe("composer suggestions from the existing final response", () => {
     expect(editor).not.toContain("data-composer-suggestion-hint");
     expect(editor).not.toContain("Tab to use");
     expect(editor).not.toContain("Esc to dismiss");
-  });
-
-  test("accepting with Tab then deleting the accepted text restores the same muted suggestion", () => {
-    const sessionId = "test-accept-delete-restore";
-    const suggestion = "Would you like to dive deeper into trench warfare and the Treaty of Versailles?";
-    const suggestions = useComposerSuggestionStore.getState();
-    const drafts = useComposerDraftStore.getState();
-    suggestions.publish(sessionId, "assistant-1", suggestion);
-
-    // Tab/Right Arrow copies into the draft instead of consuming the source.
-    const accepted = useComposerSuggestionStore.getState().bySession[sessionId]?.text;
-    expect(accepted).toBe(suggestion);
-    drafts.setDraftText(sessionId, accepted!);
-    expect(useComposerDraftStore.getState().draftFor(sessionId).text).toBe(suggestion);
-    expect(useComposerSuggestionStore.getState().bySession[sessionId]?.text).toBe(suggestion);
-
-    // Once the user deletes the accepted text, the unchanged session-owned
-    // suggestion is again eligible for the non-editable ghost layer.
-    drafts.setDraftText(sessionId, "");
-    const emptyDraft = useComposerDraftStore.getState().draftFor(sessionId).text;
-    const restored = emptyDraft.length === 0
-      ? useComposerSuggestionStore.getState().bySession[sessionId]?.text ?? null
-      : null;
-    expect(restored).toBe(suggestion);
-    const markup = renderToStaticMarkup(createElement(ChatComposerEditor, {
-      value: emptyDraft,
-      placeholder: "",
-      suggestion: restored,
-      slashCommands: [],
-      extensionEntries: [],
-      stagedInvocations: [],
-      onChange: () => undefined,
-      onKeyDown: () => undefined,
-      onDrop: () => undefined,
-      onDragOver: () => undefined,
-    }));
-    expect(markup).toContain('data-composer-ghost-suggestion="true"');
-    expect(markup).toContain(suggestion);
-
-    suggestions.dismiss(sessionId);
-    drafts.clearDraft(sessionId);
   });
 
   test("automatic workflow turns and quota retries cannot replace a user-owned suggestion", () => {

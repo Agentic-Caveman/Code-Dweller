@@ -519,11 +519,19 @@ export async function codeModeActOnAdditionalCitationFile(path: string, sessionI
   return invoke<void>("act_on_additional_citation_file", { path, sessionId, action });
 }
 
-/** A human-clicked, read-only citation preview. The host validates source
- * session identity and the user's already approved viewing roots; this is
- * not a tool or a permission grant to a delegated run. */
+/** Human-only local file preview. Session identity resolves relative paths;
+ * OS permissions govern access. This does not grant an agent any authority. */
 export async function codeModeReadUserCitationFile(path: string, sourceSessionId: string): Promise<WorkspaceFileContent> {
   return invoke<WorkspaceFileContent>("read_user_citation_file", { path, sourceSessionId });
+}
+
+/** An explicit click opens a directory in Explorer, or returns a read-only file preview. */
+export async function codeModeOpenUserCitation(path: string, sourceSessionId: string): Promise<WorkspaceFileContent | null> {
+  return invoke<WorkspaceFileContent | null>("open_user_citation", { path, sourceSessionId });
+}
+
+export async function codeModeResolveUserCitationPath(path: string, sourceSessionId: string): Promise<string> {
+  return invoke<string>("resolve_user_citation_path", { path, sourceSessionId });
 }
 
 export async function codeModeActOnUserCitationFile(path: string, sourceSessionId: string, action: "reveal" | "open-default"): Promise<void> {

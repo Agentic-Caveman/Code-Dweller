@@ -240,8 +240,8 @@ test("file-reference path actions use authorization and surface denial through t
   expect(mocks.authorizedSourcePath).toHaveBeenCalledWith("src/App.tsx", "session-1");
   expect(writeText).toHaveBeenCalledWith("src/App.tsx");
   await dispatchContextMenuAction(target, "copy-mention");
-  expect(mocks.readWorkspaceFile).toHaveBeenCalledWith("src/App.tsx", "session-1");
-  expect(attachment).toHaveBeenCalledWith("export const app = true;", "App.tsx");
+  expect(mocks.readUserCitationFile).toHaveBeenCalledWith("E:/repo/src/App.tsx", "session-1");
+  expect(attachment).toHaveBeenCalledWith("table { border: 0 }", "App.tsx");
 
   mocks.authorizedSourcePath.mockRejectedValueOnce(new Error("Outside authorized workspace."));
   await expect(dispatchContextMenuAction(target, "reveal")).rejects.toThrow("Outside authorized workspace.");

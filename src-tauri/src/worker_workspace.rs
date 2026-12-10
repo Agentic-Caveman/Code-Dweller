@@ -8608,10 +8608,10 @@ mod tests {
         let root = temp.path().join(label);
         std::fs::create_dir_all(&root).unwrap();
         run_git_assert(&root, &["init", "--initial-branch", branch]);
-        run_git_assert(&root, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&root, &["config", "user.name", "Code Dweller Test"]);
-        run_git_assert(&root, &["config", "commit.gpgsign", "false"]);
-        run_git_assert(&root, &["config", "core.autocrlf", "false"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &root, &[("user.email", "test@example.com"), ("user.name", "Code Dweller Test"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")],
+            |key, value| { run_git_assert(&root, &["config", key, value]); },
+        );
         (temp, root)
     }
 
@@ -8754,9 +8754,6 @@ mod tests {
             temp.path().join("source"),
         );
         let (_repo_temp, repo) = git_init_repo_on("f2-domains", "main");
-        run_git_assert(&repo, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&repo, &["config", "user.name", "Code Dweller Test"]);
-        run_git_assert(&repo, &["config", "commit.gpgsign", "false"]);
         write_file(&repo, "base.txt", "base\n");
         commit_all(&repo, "initial");
 
@@ -9289,8 +9286,10 @@ mod tests {
         let nested = root.join("website-concept");
         std::fs::create_dir_all(&nested).unwrap();
         run_git_assert(&nested, &["init", "--initial-branch", "main"]);
-        run_git_assert(&nested, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&nested, &["config", "user.name", "Nested Test"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &nested, &[("user.email", "test@example.com"), ("user.name", "Nested Test")],
+            |key, value| { run_git_assert(&nested, &["config", key, value]); },
+        );
         write_file(&nested, "inner.txt", "nested only\n");
         commit_all(&nested, "nested base");
         run_git_assert(&root, &["init", "--bare", "bare-cache"]);
@@ -9332,8 +9331,10 @@ mod tests {
 
         let nested = root.join("nested");
         run_git_assert(&nested, &["init", "--initial-branch", "main"]);
-        run_git_assert(&nested, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&nested, &["config", "user.name", "Nested Test"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &nested, &[("user.email", "test@example.com"), ("user.name", "Nested Test")],
+            |key, value| { run_git_assert(&nested, &["config", key, value]); },
+        );
         write_file(&nested, "inner-only.txt", "nested only\n");
         run_git_assert(&nested, &["add", "inner-only.txt"]);
         run_git_assert(&nested, &["commit", "-m", "nested base"]);
@@ -9365,8 +9366,10 @@ mod tests {
         let nested = root.join("modules/child");
         std::fs::create_dir_all(&nested).unwrap();
         run_git_assert(&nested, &["init", "--initial-branch", "main"]);
-        run_git_assert(&nested, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&nested, &["config", "user.name", "Nested Test"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &nested, &[("user.email", "test@example.com"), ("user.name", "Nested Test")],
+            |key, value| { run_git_assert(&nested, &["config", key, value]); },
+        );
         write_file(&nested, "child.txt", "v1\n");
         let v1 = commit_all(&nested, "child v1");
 
@@ -9405,8 +9408,10 @@ mod tests {
         let nested = root.join("modules/child");
         std::fs::create_dir_all(&nested).unwrap();
         run_git_assert(&nested, &["init", "--initial-branch", "main"]);
-        run_git_assert(&nested, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&nested, &["config", "user.name", "Nested Test"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &nested, &[("user.email", "test@example.com"), ("user.name", "Nested Test")],
+            |key, value| { run_git_assert(&nested, &["config", key, value]); },
+        );
         write_file(&nested, "child.txt", "v1\n");
         let v1 = commit_all(&nested, "child v1");
         run_git_assert(
@@ -9442,8 +9447,10 @@ mod tests {
         let nested = root.join("modules/child");
         std::fs::create_dir_all(&nested).unwrap();
         run_git_assert(&nested, &["init", "--initial-branch", "main"]);
-        run_git_assert(&nested, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&nested, &["config", "user.name", "Nested Test"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &nested, &[("user.email", "test@example.com"), ("user.name", "Nested Test")],
+            |key, value| { run_git_assert(&nested, &["config", key, value]); },
+        );
         write_file(&nested, "child.txt", "v1\n");
         let v1 = commit_all(&nested, "child v1");
         run_git_assert(
@@ -10146,8 +10153,10 @@ mod tests {
         let nested = repo.join("website-concept");
         std::fs::create_dir_all(&nested).unwrap();
         run_git_assert(&nested, &["init", "--initial-branch", "main"]);
-        run_git_assert(&nested, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&nested, &["config", "user.name", "Nested Test"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &nested, &[("user.email", "test@example.com"), ("user.name", "Nested Test")],
+            |key, value| { run_git_assert(&nested, &["config", key, value]); },
+        );
         write_file(&nested, "inner.txt", "nested data\n");
         let nested_head = commit_all(&nested, "nested base");
 
@@ -10209,8 +10218,10 @@ mod tests {
         let child_origin = temp.path().join("child-origin");
         std::fs::create_dir_all(&child_origin).unwrap();
         run_git_assert(&child_origin, &["init", "--initial-branch", "main"]);
-        run_git_assert(&child_origin, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&child_origin, &["config", "user.name", "Child Origin"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &child_origin, &[("user.email", "test@example.com"), ("user.name", "Child Origin")],
+            |key, value| { run_git_assert(&child_origin, &["config", key, value]); },
+        );
         write_file(&child_origin, "child.txt", "v1\n");
         let v1 = commit_all(&child_origin, "child v1");
         write_file(&child_origin, "child.txt", "v2\n");
@@ -10219,10 +10230,10 @@ mod tests {
         let repo = temp.path().join("outer");
         std::fs::create_dir_all(&repo).unwrap();
         run_git_assert(&repo, &["init", "--initial-branch", "feature/foo"]);
-        run_git_assert(&repo, &["config", "user.email", "test@example.com"]);
-        run_git_assert(&repo, &["config", "user.name", "Code Dweller Test"]);
-        run_git_assert(&repo, &["config", "commit.gpgsign", "false"]);
-        run_git_assert(&repo, &["config", "core.autocrlf", "false"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "test@example.com"), ("user.name", "Code Dweller Test"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")],
+            |key, value| { run_git_assert(&repo, &["config", key, value]); },
+        );
         write_file(&repo, "outer.txt", "outer\n");
         run_git_assert(&repo, &["add", "outer.txt"]);
         let origin = child_origin.to_string_lossy().to_string();
@@ -11268,8 +11279,10 @@ mod tests {
         let source_root = temp.path().join("source");
         std::fs::create_dir_all(&source_root).unwrap();
         run_git_assert(&source_root, &["init", "--initial-branch=main"]);
-        run_git_assert(&source_root, &["config", "user.email", "t@t"]);
-        run_git_assert(&source_root, &["config", "user.name", "T"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &source_root, &[("user.email", "t@t"), ("user.name", "T")],
+            |key, value| { run_git_assert(&source_root, &["config", key, value]); },
+        );
         write_file(&source_root, "app.ts", "one\n");
         commit_all(&source_root, "initial");
 

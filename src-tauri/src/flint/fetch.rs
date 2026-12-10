@@ -15,7 +15,7 @@ use std::time::Duration;
 /// The supported alias surface, rendered into steered denials for anything
 /// outside it.
 const CURL_SUPPORTED: &str =
-    "-s -S -f -L -o <file> -O -H <header> -X <method> -d/--data/--data-raw <data> -m/--max-time <secs> -I/--head -i -u <user>:{{secret:ref-...}}";
+    "-s -S -f -L -o <file> -O -D/--dump-header <file|-> -H <header> -X <method> -d/--data/--data-raw <data> -m/--max-time <secs> -I/--head -i -w/--write-out <format> (http_code, response_code, size_download, content_type) -u <user>:{{secret:ref-...}}";
 const WGET_SUPPORTED: &str = "-q -O <file> --header <header> --timeout <secs>";
 const FETCH_SUPPORTED: &str =
     "-i -I -L -f -X <method> -H <header> -d <data> -o <file> -m <secs>";
@@ -23,6 +23,8 @@ const FETCH_SUPPORTED: &str =
 #[derive(Debug)]
 struct FetchPlan {
     method: String,
+    explicit_method: bool,
+    implicit_content_type: bool,
     url: Option<String>,
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
@@ -31,15 +33,21 @@ struct FetchPlan {
     head_only: bool,
     include_headers: bool,
     fail_on_http_error: bool,
+    curl_silent: bool,
+    curl_show_error: bool,
     output_file: Option<String>,
+    dump_header: Option<String>,
     remote_name_output: bool,
     basic_auth: Option<BasicAuth>,
+    write_out: Vec<WriteOutPart>,
 }
 
 impl FetchPlan {
     fn new() -> Self {
         Self {
             method: "GET".to_string(),
+            explicit_method: false,
+            implicit_content_type: false,
             url: None,
             headers: Vec::new(),
             body: None,
@@ -48,9 +56,13 @@ impl FetchPlan {
             head_only: false,
             include_headers: false,
             fail_on_http_error: false,
+            curl_silent: false,
+            curl_show_error: false,
             output_file: None,
+            dump_header: None,
             remote_name_output: false,
             basic_auth: None,
+            write_out: Vec::new(),
         }
     }
 }
@@ -131,8 +143,141 @@ fn take_value<'a>(
     })
 }
 
+/// Expand curl short option clusters without interpreting option values
+/// as switches. The same plan is used by the executor's write preflight.
+fn curl_options(args: &[String]) -> Result<Vec<String>, FlintError> {
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg.starts_with("--") {
+            result.push(arg.clone());
+            if matches!(arg.as_str(), "--request"|"--header"|"--data"|"--data-raw"|
+                "--max-time"|"--timeout"|"--output"|"--user"|"--write-out"|"--dump-header") {
+                if let Some(value) = args.get(i) { result.push(value.clone()); i += 1; }
+            }
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            result.push(arg.clone());
+            continue;
+        }
+        let mut flags = arg[1..].char_indices().peekable();
+        while let Some((_, flag)) = flags.next() {
+            let single = format!("-{flag}");
+            if "sSfLIOiq".contains(flag) {
+                result.push(single);
+            } else if "oHXdmuwD".contains(flag) {
+                result.push(single);
+                if let Some((offset, _)) = flags.peek() {
+                    result.push(arg[1 + *offset..].to_string());
+                } else if let Some(value) = args.get(i) {
+                    result.push(value.clone());
+                    i += 1;
+                }
+                break;
+            } else {
+                return Err(flag_subset_denial("curl", &single, CURL_SUPPORTED));
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Debug)]
+enum WriteOutPart {
+    Literal(String),
+    Status,
+    SizeDownload,
+    ContentType,
+}
+
+/// Only bounded inline formats are supported. Never interpret a format as
+/// a path or a request to write a new file, execute a command, or disclose
+/// unmasked request metadata. Parse before any network or filesystem effect.
+fn parse_write_out(raw: &str) -> Result<Vec<WriteOutPart>, FlintError> {
+    let invalid = || flag_subset_denial("curl", "write-out format (inline http_code, response_code, size_download, content_type only)", CURL_SUPPORTED);
+    if raw.len() > 8192 || raw.starts_with('@') || raw.contains('\0') {
+        return Err(invalid());
+    }
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' if chars.peek() == Some(&'%') => { chars.next(); literal.push('%'); }
+            '%' if chars.peek() == Some(&'{') => {
+                chars.next();
+                if !literal.is_empty() { parts.push(WriteOutPart::Literal(std::mem::take(&mut literal))); }
+                let mut name = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(c) if name.len() < 64 => name.push(c),
+                        _ => return Err(invalid()),
+                    }
+                }
+                parts.push(match name.as_str() {
+                    "http_code"|"response_code" => WriteOutPart::Status,
+                    "size_download" => WriteOutPart::SizeDownload,
+                    "content_type" => WriteOutPart::ContentType,
+                    _ => return Err(invalid()),
+                });
+            }
+            // Reject curl output-routing extensions rather than treating
+            // their syntax as a harmless literal.
+            '%' if chars.peek() == Some(&'o') => return Err(invalid()),
+            '\\' => match chars.next() {
+                Some('n') => literal.push('\n'),
+                Some('r') => literal.push('\r'),
+                Some('t') => literal.push('\t'),
+                Some(c) => { literal.push('\\'); literal.push(c); }
+                None => literal.push('\\'),
+            },
+            c => literal.push(c),
+        }
+    }
+    if !literal.is_empty() { parts.push(WriteOutPart::Literal(literal)); }
+    Ok(parts)
+}
+
+fn render_write_out(parts: &[WriteOutPart], status: u16, size: usize, content_type: &str, text_mode: bool) -> Vec<u8> {
+    let mut result = Vec::new();
+    for part in parts {
+        match part {
+            WriteOutPart::Literal(value) => result.extend_from_slice(value.as_bytes()),
+            WriteOutPart::Status => result.extend_from_slice(format!("{:03}", status).as_bytes()),
+            // This is the size of the bounded, sanitized response exposed
+            // by the broker, not an unbounded transfer or secret byte count.
+            WriteOutPart::SizeDownload => result.extend_from_slice(size.to_string().as_bytes()),
+            WriteOutPart::ContentType => {
+                result.extend_from_slice(content_type.as_bytes());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if !text_mode { return result; }
+        let mut text_stream = Vec::with_capacity(result.len());
+        for byte in result {
+            if byte == b'\n' { text_stream.push(b'\r'); }
+            text_stream.push(byte);
+        }
+        text_stream
+    }
+    #[cfg(not(windows))]
+    { result }
+}
+
 fn parse_plan(name: &str, args: &[String]) -> Result<FetchPlan, FlintError> {
+    let expanded;
+    let args = if name == "curl" {
+        expanded = curl_options(args)?;
+        expanded.as_slice()
+    } else { args };
     let mut plan = FetchPlan::new();
+    plan.follow_redirects = name != "curl";
     let supported = match name {
         "curl" => CURL_SUPPORTED,
         "wget" => WGET_SUPPORTED,
@@ -152,6 +297,8 @@ fn parse_plan(name: &str, args: &[String]) -> Result<FetchPlan, FlintError> {
                 }
                 plan.url = Some(value.to_string());
             }
+            "-s" | "--silent" if name == "curl" => plan.curl_silent = true,
+            "-S" | "--show-error" if name == "curl" => plan.curl_show_error = true,
             "-s" | "-S" | "-q" | "--silent" | "--show-error" => {}
             "-f" | "--fail" => plan.fail_on_http_error = true,
             "-L" | "--location" => plan.follow_redirects = true,
@@ -163,6 +310,7 @@ fn parse_plan(name: &str, args: &[String]) -> Result<FetchPlan, FlintError> {
             "-X" | "--request" => {
                 plan.method = take_value(args, &mut index, arg, name)?.to_ascii_uppercase();
                 explicit_method = true;
+                plan.explicit_method = true;
             }
             "-H" | "--header" => {
                 let raw = take_value(args, &mut index, arg, name)?;
@@ -170,7 +318,13 @@ fn parse_plan(name: &str, args: &[String]) -> Result<FetchPlan, FlintError> {
             }
             "-d" | "--data" | "--data-raw" => {
                 let raw = take_value(args, &mut index, arg, name)?;
-                plan.body = Some(raw.as_bytes().to_vec());
+                if name == "curl" && plan.body.is_some() {
+                    let body = plan.body.as_mut().unwrap();
+                    body.push(b'&');
+                    body.extend_from_slice(raw.as_bytes());
+                } else {
+                    plan.body = Some(raw.as_bytes().to_vec());
+                }
                 if !explicit_method {
                     plan.method = "POST".to_string();
                 }
@@ -182,9 +336,15 @@ fn parse_plan(name: &str, args: &[String]) -> Result<FetchPlan, FlintError> {
             "-o" | "--output" => {
                 plan.output_file = Some(take_value(args, &mut index, arg, name)?.to_string());
             }
+            "-D" | "--dump-header" if name == "curl" => {
+                plan.dump_header = Some(take_value(args, &mut index, arg, name)?.to_string());
+            }
             "-O" if name == "curl" => plan.remote_name_output = true,
             "-O" if name == "wget" => {
                 plan.output_file = Some(take_value(args, &mut index, arg, name)?.to_string());
+            }
+            "-w" | "--write-out" if name == "curl" => {
+                plan.write_out = parse_write_out(take_value(args, &mut index, arg, name)?)?;
             }
             "-u" | "--user" if name == "curl" => {
                 let raw = take_value(args, &mut index, arg, name)?;
@@ -204,6 +364,7 @@ fn parse_plan(name: &str, args: &[String]) -> Result<FetchPlan, FlintError> {
     if plan.body.is_some()
         && !plan.headers.iter().any(|(header, _)| header.eq_ignore_ascii_case("content-type"))
     {
+        plan.implicit_content_type = true;
         plan.headers.push((
             "Content-Type".to_string(),
             "application/x-www-form-urlencoded".to_string(),
@@ -235,18 +396,44 @@ pub fn output_targets(name: &str, args: &[String]) -> Vec<String> {
     let Ok(plan) = parse_plan(name, args) else {
         return Vec::new();
     };
-    let mut targets = Vec::new();
-    if let Some(file) = plan.output_file {
-        targets.push(file);
-    }
-    if plan.remote_name_output {
-        if let Some(url) = plan.url {
-            if let Ok(file) = remote_name(&url) {
-                targets.push(file);
-            }
-        }
+    let mut targets: Vec<String> = effective_output(name, &plan).ok().flatten()
+        .filter(|file| !is_discard(name, file)).into_iter().collect();
+    if let Some(file) = plan.dump_header {
+        if file != "-" && !is_discard(name, &file) { targets.push(file); }
     }
     targets
+}
+
+fn effective_output(name: &str, plan: &FetchPlan) -> Result<Option<String>, FlintError> {
+    if let Some(file) = &plan.output_file {
+        return Ok(if name == "curl" && file == "-" { None } else { Some(file.clone()) });
+    }
+    if plan.remote_name_output {
+        if let Some(url) = &plan.url {
+            return remote_name(url).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+// Treat only the explicit null-device spellings as discard. All real files
+// continue through the effect broker; no device path is opened.
+fn is_discard(name: &str, path: &str) -> bool {
+    name == "curl" && (path == "/dev/null" || (cfg!(windows) && path.eq_ignore_ascii_case("NUL")))
+}
+
+fn append_curl_head(out: &mut Vec<u8>, status: u16, version: &str, headers: &[(String,String)]) {
+    let reason = http::canonical_status_reason(status);
+    let first = if matches!(version, "2"|"3") {
+        format!("HTTP/{version} {status}\r\n")
+    } else {
+        format!("HTTP/{version} {status} {reason}\r\n")
+    };
+    out.extend_from_slice(first.as_bytes());
+    for (header,value) in headers {
+        out.extend_from_slice(format!("{header}: {value}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
 }
 
 pub fn run(
@@ -258,39 +445,49 @@ pub fn run(
     let Some(url) = plan.url.clone() else {
         return Ok(CommandResult::failure(format!("{name}: missing URL\n")));
     };
-    let output_file = if let Some(file) = plan.output_file.clone() {
-        Some(file)
-    } else if plan.remote_name_output {
-        Some(remote_name(&url)?)
-    } else {
-        None
-    };
+    let output_file = effective_output(name, &plan)?;
+    // curl -s suppresses transfer diagnostics; -S restores them. This
+    // affects only command-result stderr, never broker/policy errors.
+    let report_transfer_error = name != "curl" || !plan.curl_silent || plan.curl_show_error;
 
+    let text_mode = output_file.as_ref().is_some_and(|file| file != "-");
+    let mut report = http::TransferReport::default();
+    let (effective_timeout, _) = context.io.effective_timeout(Some(plan.timeout));
     let request = HttpRequest {
         method: plan.method,
         url,
         headers: plan.headers,
         body: plan.body,
-        timeout: plan.timeout,
+        timeout: effective_timeout.unwrap_or(plan.timeout),
         follow_redirects: plan.follow_redirects,
         head_only: plan.head_only,
         basic_auth: plan.basic_auth,
     };
     let mut user_wait = Duration::ZERO;
-    let performed = http::perform(context.host, request, &mut user_wait);
+    let performed = http::perform_reported(context.host, request, &mut user_wait,
+        http::TransferOptions {
+            strict_redirects: name == "curl",
+            explicit_method: name == "curl" && plan.explicit_method,
+            implicit_content_type: name == "curl" && plan.implicit_content_type,
+        }, &mut report);
     // Time spent waiting for the user to approve a credential is not execution
     // time; the rest of the script keeps the foreground budget it had.
     context.io.exclude_user_wait(user_wait);
+    context.io.assert_within_deadline_public()?;
     let response = match performed {
         Ok(response) => response,
         Err(error) if error.code == FlintErrorCode::ExecutionFailed => {
             // Transport failure: curl's exit-7 convention keeps pipelines and
             // `||` recovery behaving instead of aborting the whole script.
+            let status = if name == "curl" && report.status != 0 { report.status } else { 7 };
+            let diagnostic = if name == "curl" {
+                format!("curl: ({status}) {}{}", error.message, if cfg!(windows) { "\r\n" } else { "\n" })
+            } else { format!("{}\n", error.message) };
             return Ok(CommandResult {
-                status: 7,
+                status,
                 native_status: None,
-                stdout: Vec::new(),
-                stderr: format!("{}\n", error.message).into_bytes(),
+                stdout: render_write_out(&plan.write_out, report.http_status, report.size, &report.content_type, text_mode),
+                stderr: if report_transfer_error { diagnostic.into_bytes() } else { Vec::new() },
                 network: None,
             });
         }
@@ -299,9 +496,26 @@ pub fn run(
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    if plan.include_headers {
+    let mut output_headers = Vec::new();
+    if name == "curl" && (plan.include_headers || plan.dump_header.is_some()) {
+        // Include every completed redirect head, in hop order, using only
+        // broker-masked values. Original wire case/order/reason text is not
+        // available through reqwest and must not be fabricated.
+        for head in &response.redirect_heads {
+            append_curl_head(&mut output_headers, head.status, &head.version, &head.headers);
+        }
+        append_curl_head(&mut output_headers, response.status, &response.version, &response.headers);
+        if let Some(file) = &plan.dump_header {
+            if file == "-" {
+                stdout.extend_from_slice(&output_headers);
+            } else if !is_discard(name, file) {
+                context.io.write(&resolve_path(context.cwd, file), &output_headers, false)?;
+            }
+        }
+        if !plan.include_headers { output_headers.clear(); }
+    } else if plan.include_headers {
         let mut head = format!("HTTP/1.1 {}\r\n", response.status);
-        for (header, value) in &response.headers {
+        for (header,value) in &response.headers {
             head.push_str(&format!("{header}: {value}\r\n"));
         }
         head.push_str("\r\n");
@@ -310,26 +524,44 @@ pub fn run(
 
     let http_error = response.status >= 400;
     if !(plan.fail_on_http_error && http_error) {
-        let mut body = response.body.clone();
+        let mut body = output_headers;
+        body.extend_from_slice(&response.body);
         if response.truncated {
             body.extend_from_slice(TRUNCATION_MARKER.as_bytes());
         }
         if let Some(file) = &output_file {
-            let path = resolve_path(context.cwd, file);
-            context.io.write(&path, &body, false)?;
+            if !is_discard(name, file) {
+                let path = resolve_path(context.cwd, file);
+                if let Err(error) = context.io.write_transfer(&path, &body) {
+                    if name != "curl" || plan.dump_header.is_some() || error.mutation_operand.is_none() || !error.partial_mutations.is_empty() {
+                        return Err(error);
+                    }
+                    if report_transfer_error {
+                        stderr.extend_from_slice(format!("curl: (23) client returned ERROR on write of {} bytes{}", body.len(), if cfg!(windows) { "\r\n" } else { "\n" }).as_bytes());
+                    }
+                    stdout.extend(render_write_out(&plan.write_out, response.status, 0, &report.content_type, text_mode));
+                    return Ok(CommandResult { status: 23, native_status: None, stdout, stderr, network: Some(response.evidence) });
+                }
+            }
         } else {
-            stdout = body;
+            stdout.extend_from_slice(&body);
         }
     }
 
     let status = if plan.fail_on_http_error && http_error {
-        stderr.extend_from_slice(
-            format!("{name}: the requested URL returned error: {}\n", response.status).as_bytes(),
-        );
+        if report_transfer_error {
+            if name == "curl" {
+                let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+                stderr.extend_from_slice(format!("curl: (22) The requested URL returned error: {}{newline}", response.status).as_bytes());
+            } else {
+                stderr.extend_from_slice(format!("{name}: the requested URL returned error: {}\n", response.status).as_bytes());
+            }
+        }
         22
     } else {
         0
     };
+    stdout.extend(render_write_out(&plan.write_out, response.status, if status == 22 { 0 } else { response.body.len() }, &report.content_type, text_mode));
     Ok(CommandResult {
         status,
         native_status: None,
@@ -424,6 +656,26 @@ mod tests {
         }
         let error = parse_plan("fetch", &["-m".into(), "NaN".into(), url]).unwrap_err();
         assert_eq!(error.code, FlintErrorCode::ExecutionFailed);
+    }
+
+    #[test]
+    fn curl_clusters_and_writeout_share_the_preflight_plan() {
+        let args = ["-sSLoout.txt", "-m3", "-w", "%{http_code} %{size_download} %{content_type}\\n", "http://127.0.0.1/x"]
+            .into_iter().map(str::to_string).collect::<Vec<_>>();
+        let plan = parse_plan("curl", &args).unwrap();
+        assert!(plan.follow_redirects);
+        assert_eq!(plan.timeout, Duration::from_secs(3));
+        assert_eq!(output_targets("curl", &args), vec!["out.txt".to_string()]);
+        assert!(!plan.write_out.is_empty());
+        let head = parse_plan("curl", &["-sI".into(), "http://127.0.0.1/x".into()]).unwrap();
+        assert!(head.head_only && head.include_headers);
+        let stdout = ["-so-", "http://127.0.0.1/x"].into_iter().map(str::to_string).collect::<Vec<_>>();
+        assert!(output_targets("curl", &stdout).is_empty());
+        for raw in ["@secret.txt", "%{url_effective}", "%{stderr}", "%output{a}", "%{http_code"] {
+            assert!(parse_write_out(raw).is_err());
+        }
+        assert!(parse_plan("curl", &["-sZ".into(), "http://127.0.0.1/x".into()]).is_err());
+        assert!(parse_plan("curl", &["-suuser:plaintext".into(), "http://127.0.0.1/x".into()]).is_err());
     }
 
     #[test]

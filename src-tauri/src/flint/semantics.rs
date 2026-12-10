@@ -294,7 +294,32 @@ pub fn analyze_command_semantics(
     cwd: &Path,
 ) -> Result<CommandSemantics, FlintError> {
     let script = parser::parse(command)?;
-    Ok(analyze_script(&script, cwd))
+    let mut result = analyze_script(&script, cwd);
+    let mut brace_operand = false;
+    for list in &script.lists {
+        for pipeline in std::iter::once(&list.first).chain(list.rest.iter().map(|(_, pipeline)| pipeline)) {
+            for node in &pipeline.commands {
+                let head = node.words.iter().position(|word| super::expand::assignment_name(&word.raw).is_none());
+                for (index, word) in node.words.iter().enumerate() {
+                    // Assignment RHS is scalar and does not undergo brace
+                    // expansion. Raw brace-bearing head words are dynamic,
+                    // never a pre-approved executable identity.
+                    if head.is_some_and(|head| index >= head) && super::expand::source_has_brace_expansion(&word.raw) {
+                        if head == Some(index) { result.degrade(Completeness::Opaque); }
+                        brace_operand = true;
+                    }
+                }
+                if node.redirections.iter().any(|redirect| super::expand::source_has_brace_expansion(&redirect.target.raw)) {
+                    brace_operand = true;
+                }
+            }
+        }
+    }
+    if brace_operand && result.mutates() {
+        result.degrade(Completeness::Partial);
+        result.mutation_targets.clear();
+    }
+    Ok(result)
 }
 
 /// Analyze one direct-argv validation invocation through the same semantic
@@ -460,6 +485,13 @@ fn analyze_command_head(
             return sem;
         }
         super::executor::authorize_builtin_effects(&lower, args, cwd, None, io);
+        // HOME and OLDPWD are runtime shell state, not statically known paths.
+        // Keep the possible cwd transition visible even without a path effect.
+        if lower == "cd" && (args.is_empty() || (args.len() == 1 && args[0] == "-")) {
+            sem.local_read = true;
+            sem.cwd = true;
+            sem.degrade(Completeness::Partial);
+        }
         // The WS-A network builtins' network effect is not a path declaration;
         // name the family here so a piped/curl command reports the facet.
         if matches!(lower.as_str(), "fetch" | "curl" | "wget") {
@@ -680,15 +712,17 @@ fn resolve_command_head(words: &[String]) -> Head {
             }
             "xargs" => {
                 stdin_fed = true;
-                index += 1;
-                while let Some(next) = words.get(index) {
-                    if matches!(next.as_str(), "-n" | "-I" | "-E") {
-                        index += 2;
-                    } else if next.starts_with('-') {
-                        index += 1;
-                    } else {
-                        break;
-                    }
+                let Ok(plan) = super::executor::parse_xargs(&rest) else {
+                    return Head::Dynamic;
+                };
+                // The child is a suffix of the original argv, except for the
+                // implicit echo default. Preserve nested wrapper resolution.
+                if rest.ends_with(&plan.command_argv) {
+                    index = words.len() - plan.command_argv.len();
+                } else {
+                    return Head::Command {
+                        name: "echo".to_string(), args: Vec::new(), stdin_fed,
+                    };
                 }
             }
             _ => {

@@ -4,6 +4,7 @@ import { placementEvidence, requestPlacementRecalibration, type PlacementEvidenc
 import { useModelControlStore } from "../../stores/modelControlStore";
 import type { RuntimePlacementReport } from "../../ipc/modelControl";
 import { Dropdown } from "../ui/Dropdown";
+import { isAdaptivePlacement } from "../modelControlSettings";
 import { ParserProfilesPanel } from "./ParserProfilesPanel";
 
 const panel = "rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4";
@@ -56,7 +57,7 @@ export function RuntimePlacementDetails({ report }: { report?: RuntimePlacementR
   const partialRam = report?.partialRamOffload == null ? "Not reported by runtime" : report.partialRamOffload ? "Enabled" : "Disabled";
   const modelBuffers = Object.entries(report?.modelBuffersMib ?? {})
     .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
-    .map(([name, mib]) => `${name}: ${mib.toLocaleString()} MiB`)
+    .map(([name, mib]) => `${name === "CPU_Mapped" ? "CPU file-backed weights" : name}: ${mib.toLocaleString()} MiB`)
     .join(", ") || "Not reported by runtime";
   return <div className="flex flex-wrap gap-x-4 gap-y-1 text-[var(--text-secondary)]">
     <span>Actual GPU layer split: {ratio}{entries.length > 0 && <span> ({entries.map(([name, count]) => `${name}: ${count}`).join(", ")})</span>}</span>
@@ -65,6 +66,12 @@ export function RuntimePlacementDetails({ report }: { report?: RuntimePlacementR
     <span>Effective mmap: {mmap}</span>
     <span>Partial RAM offload: {partialRam}</span>
     <span>Model buffers: {modelBuffers}</span>
+    {Boolean(report?.fileBackedModelBytes) && <span>Ordinary model weights: {((report?.fileBackedModelBytes ?? 0) / 1024 ** 3).toFixed(2)} GiB file-backed (mmap)</span>}
+    {!report?.mtp?.sharedWeights && Boolean(report?.mtp?.fileBackedModelBytes) && <span>Draft ordinary weights: {((report?.mtp?.fileBackedModelBytes ?? 0) / 1024 ** 3).toFixed(2)} GiB file-backed (mmap)</span>}
+    {Object.entries(report?.lookupCache ?? {}).map(([tier, cache]) => <span key={tier}>Lookup {tier} cache ({cache.device}): {(cache.payloadBytes / 1048576).toFixed(2)} MiB payload + {(cache.tagBytes / 1048576).toFixed(2)} MiB host indices</span>)}
+    {!report?.mtp?.sharedWeights && Object.entries(report?.mtp?.lookupCache ?? {}).map(([tier, cache]) => <span key={`draft-${tier}`}>Draft lookup {tier} cache ({cache.device}): {(cache.payloadBytes / 1048576).toFixed(2)} MiB payload + {(cache.tagBytes / 1048576).toFixed(2)} MiB host indices</span>)}
+    {Boolean(report?.fileBackedLookupBytes || report?.ramLookupBytes) && <span>Lookup table: {report?.fileBackedLookupBytes ? `${(report.fileBackedLookupBytes / 1024 ** 3).toFixed(2)} GiB file-backed (SSD)` : ""}{report?.fileBackedLookupBytes && report?.ramLookupBytes ? "; " : ""}{report?.ramLookupBytes ? `${(report.ramLookupBytes / 1024 ** 3).toFixed(2)} GiB RAM allocation` : ""}</span>}
+    {report?.mtp && !report.mtp.sharedWeights && Boolean(report.mtp.fileBackedLookupBytes || report.mtp.ramLookupBytes) && <span>Draft lookup table: {report.mtp.fileBackedLookupBytes ? `${(report.mtp.fileBackedLookupBytes / 1024 ** 3).toFixed(2)} GiB file-backed (SSD)` : ""}{report.mtp.fileBackedLookupBytes && report.mtp.ramLookupBytes ? "; " : ""}{report.mtp.ramLookupBytes ? `${(report.mtp.ramLookupBytes / 1024 ** 3).toFixed(2)} GiB RAM allocation` : ""}</span>}
   </div>;
 }
 
@@ -72,6 +79,7 @@ export function PlacementMeasurements({ evidence }: { evidence: PlacementEvidenc
   const { calibration, attempt } = evidence;
   if (!calibration) return <p className={muted}>No compatible calibration measurements recorded for this attempt.</p>;
   const stock = calibration.rows[0];
+  const fullLayers = attempt?.baseline?.reduce((total, n) => total + n, 0);
   const shapes = [...new Set(calibration.rows.flatMap(row => row.conditions?.shape ? [row.conditions.shape.join("/")] : []))];
   const measuredShape = shapes.length === 1 && calibration.rows.every(row => row.conditions?.shape) ? shapes[0].split("/") : null;
   const change = (value: number, baseline: number) => {
@@ -82,12 +90,13 @@ export function PlacementMeasurements({ evidence }: { evidence: PlacementEvidenc
     <p className={muted}>{calibration.expanded ? "Saved measured shortlist" : "Legacy partial calibration (not qualified for reuse)"} · {measuredShape ? `${Number(measuredShape[0]).toLocaleString()} prompt / ${Number(measuredShape[1]).toLocaleString()} generated tokens per sample` : "Sample workload varies or is not recorded"} · ranking workload {calibration.prompt_tokens.toLocaleString()} / {calibration.generated_tokens.toLocaleString()} · calibration {duration(calibration.calibration_seconds)}</p>
     <div className="overflow-x-auto">
       <table className="w-full text-left text-body text-[var(--text-primary)]">
-        <thead className="text-[var(--text-muted)]"><tr><th>Context</th><th>GPU split</th><th>Pipeline</th><th>Prefill (t/s)</th><th>Decode (t/s)</th><th>Samples</th><th>Observed VRAM (MiB)</th><th>Host RAM required</th></tr></thead>
+        <thead className="text-[var(--text-muted)]"><tr><th>Context</th><th>GPU split</th><th>CPU layers</th><th>Pipeline</th><th>Prefill (t/s)</th><th>Decode (t/s)</th><th>Samples</th><th>Observed VRAM (MiB)</th><th>Host RAM required</th></tr></thead>
         <tbody>{calibration.rows.map((row, index) => {
           const selected = (attempt?.selectionSource === "measured" || attempt?.selectionSource === "measured_ram") && row.qualified === true && row.context === attempt.context && typeof row.pipeline_parallelism === "boolean" && row.pipeline_parallelism === attempt.selectedPipeline && split(attempt.selected) === split(row.split) && (attempt.selectedLoadMode ?? null) === (row.load_mode ?? null);
           return <tr key={`${row.context ?? "unknown"}:${split(row.split)}:${row.load_mode ?? "requested"}:${row.pipeline_parallelism}:${row.sample_pairs?.[0]?.id ?? index}`} className="border-t border-[var(--glass-border)]">
             <td>{row.context?.toLocaleString() ?? "Not recorded"}</td>
             <td className="py-2">{split(row.split)}{row.load_mode ? ` · mmap ${row.load_mode === "mmap" ? "on" : "off"}` : ""}{index === 0 ? " · First measured row" : ""}{selected ? " · Selected by fitter" : ""}</td>
+            <td>{fullLayers == null ? "Not recorded" : Math.max(0, fullLayers - row.split.reduce((total, n) => total + n, 0))}</td>
             <td>{row.pipeline_parallelism == null ? "Not recorded" : row.pipeline_parallelism ? "On" : "Off"}</td>
             <td>{row.prefill_tps.toFixed(2)} {index > 0 && stock && <span className="text-[var(--text-muted)]">({change(row.prefill_tps, stock.prefill_tps)})</span>}</td>
             <td>{row.decode_tps.toFixed(2)} {index > 0 && stock && <span className="text-[var(--text-muted)]">({change(row.decode_tps, stock.decode_tps)})</span>}</td>
@@ -127,7 +136,7 @@ export function OptimizationPanel() {
   currentId.current = selectedId;
   const [evidenceId, setEvidenceId] = useState<string | null>(null);
   const visible = evidenceId === selectedId ? evidence : null;
-  const adaptive = profile.gpuLayersMode === "adaptive";
+  const adaptive = isAdaptivePlacement(profile.gpuLayersMode);
   const requestedPipeline = profile.pipelineParallelism === null ? "Auto" : profile.pipelineParallelism ? "Enabled" : "Disabled";
 
   useEffect(() => {
@@ -175,13 +184,13 @@ export function OptimizationPanel() {
         <h2 className={title}><Cpu size={15} className="text-[var(--mode-accent)]" />Adaptive GPU Placement</h2>
         <div className="flex flex-wrap items-center gap-2">
           <Dropdown ariaLabel="Local model for GPU placement" className="min-w-[280px] flex-1" triggerClassName="h-9 rounded-panel px-3 text-body" value={selectedId ?? ""} disabled={selecting || busy} placeholder="Select a local model" options={(models ?? []).filter(m => m.role === "llm").map(m => ({ value: m.id, label: `${m.displayName || m.name} · ${m.quant} · ${m.id}` }))} onChange={id => { setSelecting(true); void selectModel(id).catch(err => setError(String(err))).finally(() => setSelecting(false)); }} />
-          <button type="button" className={control} disabled={!selected || selecting || busy} onClick={() => updateProfile({ gpuLayersMode: adaptive ? "auto" : "adaptive", ...(adaptive ? { contextMode: "custom" as const } : {}) })}>{adaptive ? "Switch to standard fitting" : "Use adaptive fitting"}</button>
+          <button type="button" className={control} disabled={!selected || selecting || busy} onClick={() => updateProfile({ gpuLayersMode: adaptive ? "auto" : "adaptive", ...(adaptive ? { contextMode: "custom" as const } : {}), ...(profile.gpuLayersMode === "adaptive_ram" ? { adaptiveRamOffload: false, adaptiveRamMode: "off" as const } : {}) })}>{adaptive ? "Switch to standard fitting" : "Use adaptive fitting"}</button>
           <button type="button" className={control} disabled={!selected || !adaptive || selecting || busy || visible?.recalibrationRequested || attempt?.status === "calibrating" || attempt?.status === "calibrating_ram" || attempt?.status === "checking"} onClick={() => void recalibrate()}>Recalibrate on next load</button>
         </div>
         <p className={muted}>Adaptive fitting measures GPU placements and validates allocation with the runtime. The first compatible load may take longer. Saved results are reused until relevant settings change or recalibration is requested. Recalibration does not restart an active model.</p>
         {error && <p role="alert" className="text-body text-[var(--status-amber)]">{error}</p>}
         {selected && <div className="mt-3 flex flex-col gap-2">
-          <div className="text-body text-[var(--text-primary)]">Current fitting mode: {adaptive ? "Adaptive" : profile.gpuLayersMode === "auto" ? "Standard" : profile.gpuLayersMode === "all" ? "All layers" : "Manual"}</div>
+          <div className="text-body text-[var(--text-primary)]">Current fitting mode: {adaptive ? (profile.gpuLayersMode === "adaptive_ram" ? "Adaptive GPU + RAM" : "Adaptive") : profile.gpuLayersMode === "auto" ? "Standard" : profile.gpuLayersMode === "all" ? "All layers" : "Manual"}</div>
           <div className="text-body text-[var(--text-primary)]">Pipeline control request: {requestedPipeline}</div>
           {residents.map(server => <div key={server.serverId} className="text-body">
             {residents.length > 1 && <span className={muted}>{server.serverId} · PID {server.pid ?? "unknown"}</span>}

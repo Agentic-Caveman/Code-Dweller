@@ -24,6 +24,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkUpdaterSignatureEnvelope } from "./lib/updater-release.mjs";
+import { createNativeQualification, HEAVY_CASES } from "./lib/native-qualification.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TAURI = join(ROOT, "src-tauri");
@@ -36,6 +37,7 @@ const MSYS_SMOKE = join(ROOT, "scripts", "windows-release-msys-smoke.mjs");
 const MSYS_SHIM_BUILD = join(ROOT, "scripts", "build-msys-shim.mjs");
 const CURATED_GGUF_VERIFY = join(ROOT, "scripts", "verify-curated-gguf.mjs");
 const PUBLISHED_LLAMA_VERIFY = join(ROOT, "scripts", "verify-published-llama-runtime.mjs");
+const RUNTIME_DOWNLOAD_GATE_VERIFY = join(ROOT, "scripts", "runtime-download-gate", "verify-live.mjs");
 const CURATED_INFERENCE_CERTIFY = join(ROOT, "scripts", "certify-curated-inference.mjs");
 const REPORT = join(BUNDLE_DIR, "release-gate.json");
 const args = new Set(process.argv.slice(2).filter((arg) => arg !== "--"));
@@ -46,40 +48,15 @@ if (unknown.length) {
   process.exit(2);
 }
 
-const HEAVY_CASES = [
-  "differential_oracle_language_semantics_meet_frozen_floors",
-  "generalization_certificates_are_earned_by_differential",
-  "shell_transformation_certificates_are_earned_by_differential",
-];
-const MSYS_UNIT_REQUIRED = [
-  "tampered_source_shim_is_rejected_before_staging",
-  "missing_source_shim_is_rejected_before_staging",
-  "staged_shim_tampering_is_detected_before_injection",
-  "native_process_passes_architecture_check",
-  "wow64_target_is_rejected_before_injection",
-  "shared_id_parser_accepts_other_runtime_identities",
-  "shared_id_parser_rejects_unverifiable_blobs",
-  "installed_git_runtime_namespace_matches_the_runtime_blob",
-  "multiple_installed_runtimes_get_distinct_roots",
-  "shim_artifact_does_not_embed_a_fixed_namespace",
-];
-const MSYS_PRODUCTION_REQUIRED = [
-  "contained_production_msys_shim_same_workspace_workflow",
-  "contained_production_msys_shim_same_workspace_workflow_without_trace",
-  "contained_production_msys_shim_bash_git_environment",
-  "contained_production_msys_shim_cross_workspace_user_shared_denial",
-  "contained_production_msys_shim_cancellation_reaps_process_tree",
-  "contained_production_msys_shim_concurrent_workspaces",
-];
 const phases = [
   ["preflight", "native Windows x64, clean Git revision, Bun/Rust prerequisites, release UI harness"],
   ["gguf", "Hugging Face live verification: 20 curated Explorer picks each have complete GGUF weight files"],
-  ["llama", "match all five published runtime manifests against the verified release lock"],
+  ["llama", "match all five published runtime manifests and enforce exact download terms on actual CDN"],
   ["inference", "OPTIONAL full 20-model execution certification on a provisioned test host (not a release requirement)"],
   ["frontend", "bun run test (all bun:test and Vitest files)"],
-  ["rust", "build pinned x64 MSYS shim and debug app runner; cargo test --locked --all-targets"],
+  ["rust", "build pinned x64 MSYS shim and debug app runner; cargo test --locked --all-targets; mandatory privileged file symlink witness"],
   ["host", "discover then RUN Windows release smoke tests, reject zero/ignored/skipped"],
-  ["msys", "run msys_compat unit, all six production shim, and stdio-capture tests"],
+  ["msys", "build native section ACL probe; run msys_compat unit, all six production shim, and stdio-capture tests"],
   ["heavy", "run all three heavyweight Flint differential acceptance banks against Git Bash"],
   ["installer", "bun run build:installer (includes release voice helper, frontend and Tauri packaging)"],
   ["binary", "launch compiled release EXE --cdw-build-info and verify baked commit/build id"],
@@ -207,6 +184,10 @@ function gitStatusClean(porcelain) {
 }
 
 async function preflight() {
+  const { validateRuntimeLock, LOCK } = await import("./verify-published-llama-runtime.mjs");
+  validateRuntimeLock(LOCK);
+  const { validateRuntimeLicenseLock } = await import("./runtime-license-policy.mjs");
+  validateRuntimeLicenseLock(LOCK);
   assert(process.platform === "win32" && process.arch === "x64", "release gate needs a native Windows x64 host");
   assert(existsSync(join(ROOT, "bun.lock")), "bun.lock is missing; lockfile is required");
   assert(existsSync(join(TAURI, "Cargo.lock")), "Cargo.lock is missing");
@@ -222,7 +203,10 @@ async function preflight() {
   assert(existsSync(UI_SMOKE), `mandatory packaged-app IPC harness missing: ${UI_SMOKE}`);
   assert(existsSync(MSYS_SMOKE), `mandatory packaged MSYS compatibility harness missing: ${MSYS_SMOKE}`);
   assert(existsSync(MSYS_SHIM_BUILD), `mandatory pinned MSYS shim build missing: ${MSYS_SHIM_BUILD}`);
+  assert(existsSync(join(ROOT, "src-tauri/msys-shim/section-probe/build.ts")), "mandatory MSYS section ACL probe builder missing");
+  assert(existsSync(join(ROOT, "src-tauri/msys-shim/section-probe/section_probe.cpp")), "mandatory MSYS section ACL probe source missing");
   assert(existsSync(CURATED_GGUF_VERIFY), `mandatory curated GGUF check missing: ${CURATED_GGUF_VERIFY}`);
+  assert(existsSync(RUNTIME_DOWNLOAD_GATE_VERIFY), "mandatory live runtime download gate verification missing");
   assert(existsSync(PUBLISHED_LLAMA_VERIFY), `mandatory published llama.cpp check missing: ${PUBLISHED_LLAMA_VERIFY}`);
   assert(existsSync(CURATED_INFERENCE_CERTIFY), `real 20-model GGUF inference certification harness missing: ${CURATED_INFERENCE_CERTIFY}`);
   assert(existsSync(join(ROOT, "scripts", "run-tests.mjs")), "complete frontend test runner is missing");
@@ -259,162 +243,6 @@ async function preflight() {
   await run("reference Git Bash", bash, ["--version"], { capture: true });
   console.log(`[release-gate] verified clean source ${commit}`);
   return commit;
-}
-
-async function discoverSmoke() {
-  const result = await run(
-    "compile/list Windows host smoke",
-    "cargo",
-    ["test", "--locked", "--lib", "windows_release_smoke_", "--", "--list"],
-    { cwd: TAURI, capture: true },
-  );
-  const names = result.stdout.split(/\r?\n/)
-    .map((line) => line.match(/^\s*([\w:]+windows_release_smoke_[\w]+): test\s*$/)?.[1])
-    .filter(Boolean);
-  assert(names.length >= 2, `only ${names.length} Windows host release smoke test(s) were discovered; at least 2 independent paths required`);
-  assert(new Set(names).size === names.length, "duplicate Windows smoke test identities");
-  // The previously broken windows permit path must be represented; a suite
-  // composed only of easy generic tests is insufficient for this release.
-  assert(names.some((name) => name.includes("assignment_based_execution_admission")),
-    "missing main/worker assignment-based execution admission regression smoke");
-  assert(names.some((name) => /(?:git|tls|credential|remote)/i.test(name)),
-    "missing real Windows Git/remote/credential smoke test");
-  console.log(`[release-gate] discovered ${names.length} host smoke cases:\n  ${names.join("\n  ")}`);
-  return names;
-}
-
-async function executeSmoke(names) {
-  const output = await run(
-    "real Windows host smoke",
-    "cargo",
-    ["test", "--locked", "--lib", "windows_release_smoke_", "--", "--nocapture", "--test-threads=1"],
-    {
-      cwd: TAURI,
-      capture: true,
-      env: { ...process.env, CODE_DWELLER_RELEASE_REAL_HOST: "1" },
-    },
-  );
-  const summary = [...output.stdout.matchAll(/test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out/g)].at(-1);
-  assert(summary, "Rust smoke harness printed no test-result summary");
-  const [, result, passed, failed, ignored] = summary;
-  assert(result === "ok" && Number(passed) === names.length && Number(failed) === 0 && Number(ignored) === 0,
-    `host smoke incomplete: discovered=${names.length}, passed=${passed}, failed=${failed}, ignored=${ignored}`);
-  console.log(`[release-gate] Windows host smoke PASS: ${passed} run, 0 skipped/ignored`);
-  return Number(passed);
-}
-
-function listedTests(output) {
-  return output.split(/\r?\n/)
-    .map((line) => line.match(/^\s*([\w:]+): test\s*$/)?.[1])
-    .filter(Boolean);
-}
-
-function testSummary(output, label) {
-  const summary = [...output.matchAll(
-    /test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out/g,
-  )].at(-1);
-  assert(summary, `${label} harness printed no test-result summary`);
-  return {
-    result: summary[1],
-    passed: Number(summary[2]),
-    failed: Number(summary[3]),
-    ignored: Number(summary[4]),
-    filtered: Number(summary[6]),
-  };
-}
-
-async function verifyMsys() {
-  const unitListing = listedTests((await run(
-    "discover MSYS compatibility unit tests",
-    "cargo", ["test", "--locked", "--lib", "msys_compat", "--", "--list"],
-    { cwd: TAURI, capture: true },
-  )).stdout);
-  assert(unitListing.length >= MSYS_UNIT_REQUIRED.length,
-    `only ${unitListing.length} MSYS unit test(s) discovered; ${MSYS_UNIT_REQUIRED.length} required`);
-  for (const name of MSYS_UNIT_REQUIRED) {
-    assert(unitListing.some((test) => test.endsWith(`::${name}`)),
-      `required MSYS unit test is absent: ${name}`);
-  }
-  const unit = testSummary((await run(
-    "MSYS compatibility unit tests",
-    "cargo", ["test", "--locked", "--lib", "msys_compat", "--", "--test-threads=1"],
-    { cwd: TAURI, capture: true },
-  )).stdout, "MSYS unit");
-  assert(unit.result === "ok" && unit.passed === unitListing.length
-    && unit.failed === 0 && unit.ignored === 0,
-  `MSYS unit tests incomplete: discovered=${unitListing.length}, passed=${unit.passed}, ` +
-    `failed=${unit.failed}, ignored=${unit.ignored}`);
-
-  const productionListing = listedTests((await run(
-    "discover production MSYS shim tests",
-    "cargo", ["test", "--locked", "--features", "msys-compat-shim", "--lib",
-      "contained_production_msys_shim_", "--", "--list"],
-    { cwd: TAURI, capture: true },
-  )).stdout);
-  assert(productionListing.length === MSYS_PRODUCTION_REQUIRED.length,
-    `production MSYS shim suite must expose exactly ${MSYS_PRODUCTION_REQUIRED.length} tests; ` +
-      `discovered ${productionListing.length}`);
-  for (const name of MSYS_PRODUCTION_REQUIRED) {
-    assert(productionListing.some((test) => test.endsWith(`::${name}`)),
-      `required production MSYS shim test is absent: ${name}`);
-  }
-  const production = testSummary((await run(
-    "production MSYS shim integration tests",
-    "cargo", ["test", "--locked", "--features", "msys-compat-shim", "--lib",
-      "contained_production_msys_shim_", "--", "--ignored", "--nocapture", "--test-threads=1"],
-    { cwd: TAURI, capture: true },
-  )).stdout, "production MSYS shim");
-  assert(production.result === "ok" && production.passed === MSYS_PRODUCTION_REQUIRED.length
-    && production.failed === 0 && production.ignored === 0,
-  `production MSYS shim tests incomplete: passed=${production.passed}, ` +
-    `failed=${production.failed}, ignored=${production.ignored}`);
-
-  const stdioFilter = "contained_child_stdio_capture_v1_gate";
-  const stdioListing = listedTests((await run(
-    "discover contained child stdio capture",
-    "cargo", ["test", "--locked", "--features", "msys-compat-shim", "--lib",
-      stdioFilter, "--", "--list"],
-    { cwd: TAURI, capture: true },
-  )).stdout);
-  assert(stdioListing.length === 1 && stdioListing[0].endsWith(`::${stdioFilter}`),
-    `contained child stdio capture test is absent or ambiguous: ${stdioListing.join(", ")}`);
-  const stdio = testSummary((await run(
-    "contained child stdio capture",
-    "cargo", ["test", "--locked", "--features", "msys-compat-shim", "--lib",
-      stdioFilter, "--", "--ignored", "--nocapture", "--test-threads=1"],
-    { cwd: TAURI, capture: true },
-  )).stdout, "contained child stdio capture");
-  assert(stdio.result === "ok" && stdio.passed === 1 && stdio.failed === 0 && stdio.ignored === 0,
-    `contained child stdio capture incomplete: passed=${stdio.passed}, ` +
-      `failed=${stdio.failed}, ignored=${stdio.ignored}`);
-
-  console.log(`[release-gate] MSYS compatibility PASS: ${unit.passed} unit, ` +
-    `${production.passed} production shim, ${stdio.passed} stdio capture`);
-  return {
-    unitTests: unit.passed,
-    productionShimTests: production.passed,
-    stdioCapture: stdio.passed,
-  };
-}
-
-async function verifyHeavyCases() {
-  for (const name of HEAVY_CASES) {
-    const listing = await run(`discover heavyweight Flint ${name}`, "cargo",
-      ["test", "--locked", "--lib", "--features", "flint-heavy", name, "--", "--list"],
-      { cwd: TAURI, capture: true });
-    const matches = listing.stdout.split(/\r?\n/)
-      .filter((line) => line.trim().endsWith(`::${name}: test`));
-    assert(matches.length === 1,
-      `heavy Flint acceptance ${name} is absent, disabled, or ambiguous (matches: ${matches.length})`);
-    const result = await run(`heavyweight Flint acceptance ${name}`, "cargo",
-      ["test", "--locked", "--lib", "--features", "flint-heavy", name, "--", "--nocapture", "--test-threads=1"],
-      { cwd: TAURI, capture: true });
-    const summary = [...result.stdout.matchAll(/test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out/g)].at(-1);
-    assert(summary && summary[1] === "ok" && summary[2] === "1"
-      && summary[3] === "0" && summary[4] === "0",
-    `heavy acceptance skipped, ignored or failed: ${name}; summary: ${summary?.[0] ?? "missing"}`);
-    console.log(`[release-gate] PASS heavy Flint: ${name}`);
-  }
 }
 
 async function certifyCuratedInference() {
@@ -528,6 +356,8 @@ async function verifyBuiltBinary(commit, buildId, started) {
   }
 }
 
+const { discoverSmoke, runNativeQualification } = createNativeQualification({ run, assert, TAURI });
+
 async function main() {
   const commit = await preflight();
   if (args.has("--dry-run")) {
@@ -546,6 +376,7 @@ async function main() {
   // backend. A tested CUDA-only candidate does not cover CPU/Vulkan/ROCm/SYCL.
   await run("verify published llama.cpp runtimes", "bun",
     [PUBLISHED_LLAMA_VERIFY], { timeoutMs: 150_000 });
+  await run("live runtime vendor download gate", "bun", [RUNTIME_DOWNLOAD_GATE_VERIFY], { timeoutMs: 240_000 });
   const curatedInference = await certifyCuratedInference();
 
   // Once a real release run starts, a previous green report cannot survive
@@ -554,21 +385,12 @@ async function main() {
   const buildId = randomUUID();
   const releaseEnv = {
     ...process.env,
+    CODE_DWELLER_INTERNAL_FLINT_ORACLE: "0", // Private corpus is for qualification, not shipped builds.
     CODE_DWELLER_RELEASE_COMMIT: commit,
     CODE_DWELLER_RELEASE_BUILD_ID: buildId,
   };
   await run("complete frontend suite", "bun", ["run", "test"]);
-  // The all-targets suite includes msys_compat tests. Build the exact
-  // reproducible DLL before compiling that suite so its debug pin and the
-  // dedicated MSYS phase below use the same bytes.
-  await run("pinned MSYS compatibility shim build", "bun", ["run", "build:msys-shim"]);
-  // Strict Windows tests launch the app alongside the test harness with
-  // --cdw-runner. Cargo's binary test harness is not that executable.
-  await run("debug app runner build", "cargo", ["build", "--locked", "--bin", "code-dweller"], { cwd: TAURI });
-  await run("standard Rust suite", "cargo", ["test", "--locked", "--all-targets"], { cwd: TAURI });
-  const executed = await executeSmoke(smoke);
-  const msys = await verifyMsys();
-  await verifyHeavyCases();
+  const { executed, msys } = await runNativeQualification(smoke);
   const buildStarted = Date.now();
   await run("release installer build", "bun", ["run", "build:installer"], { env: releaseEnv });
   const builtInfo = await verifyBuiltBinary(commit, buildId, buildStarted);

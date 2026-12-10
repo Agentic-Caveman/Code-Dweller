@@ -153,12 +153,21 @@ pub(crate) fn start(app: &AppHandle) -> CommandResult<()> {
     let paths = app.state::<CodeDwellerPaths>();
     let registry = app.state::<ExtensionRegistry>();
     migrate_legacy_package_roots(&paths)?;
-    registry.snapshot(&paths)?;
+    // The renderer requests the initial snapshot as soon as it mounts, and
+    // every invocation independently validates the registry. Do not duplicate
+    // a full plugin inventory/hash scan on the native setup thread.
     let handle = app.clone();
     let mut watcher = new_debouncer(std::time::Duration::from_millis(300), move |events: notify_debouncer_mini::DebounceEventResult| {
         match events {
-            Ok(_) => {
+            Ok(events) => {
                 let paths = handle.state::<CodeDwellerPaths>();
+                // The config directory is shared with unrelated, frequently
+                // written settings. Only the registry settings affect this
+                // snapshot; plugin/skill/command changes still refresh it.
+                if !events.iter().any(|event| {
+                    !event.path.starts_with(&paths.config)
+                        || event.path == paths.config.join("extensions.json")
+                }) { return; }
                 if let Err(e) = handle.state::<ExtensionRegistry>().publish(&handle, &paths) {
                     eprintln!("[extensions] registry refresh failed: {e:?}");
                 }
@@ -528,17 +537,20 @@ pub(crate) struct SkillInvocation {
 }
 
 #[tauri::command]
-pub(crate) fn extensions_snapshot(paths: State<'_, CodeDwellerPaths>, registry: State<'_, ExtensionRegistry>) -> CommandResult<RegistrySnapshot> {
-    registry.snapshot(&paths)
+pub(crate) async fn extensions_snapshot(app: AppHandle) -> CommandResult<RegistrySnapshot> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = app.state::<CodeDwellerPaths>();
+        app.state::<ExtensionRegistry>().snapshot(&paths)
+    }).await.map_err(|e| error(format!("registry snapshot task failed: {e}")))?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn extensions_set_enabled(app: AppHandle, paths: State<'_, CodeDwellerPaths>, registry: State<'_, ExtensionRegistry>, id: String, enabled: bool) -> CommandResult<RegistrySnapshot> {
     registry.set_enabled(&paths, &id, enabled)?;
     registry.publish(&app, &paths)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn extensions_plugin_skill_set_included(app: AppHandle, paths: State<'_, CodeDwellerPaths>, registry: State<'_, ExtensionRegistry>, id: String, included: bool) -> CommandResult<RegistrySnapshot> {
     registry.set_plugin_skill_included(&paths, &id, included)?;
     registry.publish(&app, &paths)
@@ -580,7 +592,7 @@ fn change_hook_approval(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn extensions_review_hooks(
     paths: State<'_, CodeDwellerPaths>, registry: State<'_, ExtensionRegistry>, id: String,
 ) -> CommandResult<Vec<HookReview>> {
@@ -588,7 +600,7 @@ pub(crate) fn extensions_review_hooks(
     installed_hook_reviews(&paths, &load_state(&paths)?, &id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn extensions_set_hook_approval(
     app: AppHandle, paths: State<'_, CodeDwellerPaths>, registry: State<'_, ExtensionRegistry>,
     id: String, hook_id: String, expected_digest: String, approved: bool,
@@ -603,7 +615,7 @@ pub(crate) fn extensions_set_hook_approval(
     installed_hook_reviews(&paths, &load_state(&paths)?, &id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn extensions_set_always_on(app: AppHandle, paths: State<'_, CodeDwellerPaths>, registry: State<'_, ExtensionRegistry>, id: String, enabled: bool, session_id: Option<String>) -> CommandResult<RegistrySnapshot> {
     {
         let _guard = registry.gate.lock().map_err(|_| error("registry lock poisoned"))?;
@@ -670,7 +682,7 @@ pub(crate) fn always_on_hooks(paths: &CodeDwellerPaths, session: Option<&str>) -
     Ok(hooks)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn extensions_skill_invoke(app: AppHandle, paths: State<'_, CodeDwellerPaths>, registry: State<'_, ExtensionRegistry>, input: SkillInvokeInput) -> CommandResult<SkillInvocation> {
     let session_id = input.session_id.clone();
     let result = registry.invoke(&paths, input)?;
@@ -690,7 +702,7 @@ pub(crate) struct CommandExpansion {
     pub registry_revision: u64,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn extensions_expand_command(paths: State<'_, CodeDwellerPaths>, registry: State<'_, ExtensionRegistry>, id: String, args: String) -> CommandResult<CommandExpansion> {
     let snapshot = registry.snapshot(&paths)?;
     let entry = resolve(&snapshot, &id, "command")?;

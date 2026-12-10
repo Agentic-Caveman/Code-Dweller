@@ -12,7 +12,7 @@ export const SIDECAR_COMMANDS = {
 
 export interface ModelProfile {
   nGpuLayers?: number;
-  gpuLayersMode?: "manual" | "auto" | "adaptive" | "all";
+  gpuLayersMode?: "manual" | "auto" | "adaptive" | "adaptive_ram" | "all";
   adaptiveRamOffload?: boolean;
   adaptiveRamMode?: "off" | "light" | "balanced" | "aggressive";
   pipelineParallelism?: boolean | null;
@@ -21,6 +21,8 @@ export interface ModelProfile {
   mainGpu?: number;
   ctxSize?: number;
   contextMode?: "recommended" | "custom";
+  /** Optional hard minimum in context tokens (per slot for reserved KV). */
+  recommendedMinContext?: number | null;
   threads?: number;
   /** Projector GGUF id; null/undefined = auto-match a sibling mmproj file in the model's folder at load time. */
   mmproj?: string | null;
@@ -34,6 +36,9 @@ export interface ModelProfile {
   batchSize?: number;
   ubatchSize?: number;
   seed?: number;
+  lookupTablePlacement?: "auto" | "ram" | "ssd" | "hybrid";
+  lookupCacheRamMib?: number | null;
+  lookupCacheGpuMib?: number | null;
   mmap?: boolean;
   mlock?: boolean;
   parallel?: number;

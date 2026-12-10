@@ -45,8 +45,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, FlintError> {
     let mut word = String::new();
     let mut word_offset = 0usize;
     let mut quote: Option<char> = None;
-    let mut command_sub_depth = 0usize;
-    let mut arithmetic_depth = 0usize;
+    let scalar_chars = chars.iter().map(|(_, ch)| *ch).collect::<Vec<_>>();
     let mut index = 0usize;
 
     let flush = |tokens: &mut Vec<Token>, word: &mut String, offset: usize| {
@@ -66,6 +65,15 @@ pub fn lex(input: &str) -> Result<Vec<Token>, FlintError> {
             word_offset = offset;
         }
 
+        if ch == '$' && quote.is_none() && next == Some('\'') {
+            return Err(compatibility::refusal_for_construct("ANSI-C quoted strings", offset));
+        }
+        if ch == '$' && quote != Some('\'') && matches!(next, Some('{' | '(')) {
+            let end = super::expand::dollar_expansion_end(&scalar_chars, index)?;
+            word.extend(scalar_chars[index..end].iter());
+            index = end;
+            continue;
+        }
         if let Some(active) = quote {
             word.push(ch);
             if ch == '\\' && active == '"' {
@@ -109,38 +117,6 @@ pub fn lex(input: &str) -> Result<Vec<Token>, FlintError> {
             index += 1;
             continue;
         }
-        if ch == '$' && next == Some('(') {
-            word.push('$');
-            word.push('(');
-            if next2 == Some('(') {
-                word.push('(');
-                arithmetic_depth += 1;
-                index += 3;
-            } else {
-                command_sub_depth += 1;
-                index += 2;
-            }
-            continue;
-        }
-        if ch == ')' && arithmetic_depth > 0 && next == Some(')') {
-            word.push(')');
-            word.push(')');
-            arithmetic_depth -= 1;
-            index += 2;
-            continue;
-        }
-        if ch == ')' && command_sub_depth > 0 {
-            word.push(ch);
-            command_sub_depth -= 1;
-            index += 1;
-            continue;
-        }
-        if command_sub_depth > 0 || arithmetic_depth > 0 {
-            word.push(ch);
-            index += 1;
-            continue;
-        }
-
         if ch == '#' && word.is_empty() {
             while index < chars.len() && chars[index].1 != '\n' {
                 index += 1;
@@ -148,7 +124,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, FlintError> {
             continue;
         }
 
-        if ch.is_whitespace() {
+        if matches!(ch, ' ' | '\t' | '\n' | '\r') {
             flush(&mut tokens, &mut word, word_offset);
             if ch == '\n' {
                 if !matches!(tokens.last().map(|token| &token.kind), Some(TokenKind::Semicolon)) {
@@ -162,6 +138,13 @@ pub fn lex(input: &str) -> Result<Vec<Token>, FlintError> {
             continue;
         }
 
+        // Process substitution is not a file redirection. Refuse it before
+        // tokenization can reinterpret "(command" as a filename or argument.
+        // Quoted/escaped occurrences were already handled above.
+        if matches!(ch, '<' | '>') && next == Some('(')
+            || matches!(ch, '2' | '&') && next == Some('>') && next2 == Some('(') {
+            return Err(compatibility::refusal_for_construct("process substitution", offset));
+        }
         let operator = match (ch, next, next2) {
             ('&', Some('&'), _) => Some((TokenKind::AndIf, 2)),
             ('|', Some('|'), _) => Some((TokenKind::OrIf, 2)),
@@ -220,12 +203,6 @@ pub fn lex(input: &str) -> Result<Vec<Token>, FlintError> {
     if let Some(active) = quote {
         return Err(FlintError::parse(
             format!("unterminated {active} quote"),
-            input.len(),
-        ));
-    }
-    if command_sub_depth > 0 || arithmetic_depth > 0 {
-        return Err(FlintError::parse(
-            "unterminated command or arithmetic substitution",
             input.len(),
         ));
     }

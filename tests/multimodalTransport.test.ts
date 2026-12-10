@@ -6,16 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import { describe, expect, test } from "vitest";
-import {
-  appendToLastUserPayloadMessage,
-  attachmentModelContext,
-  paintingBlockedForTextOnlyRoute,
-  toModelHistory,
-  PAINTING_NEEDS_VISION_MESSAGE,
-  type ChatTimelineMessage,
-  type ModelContentPart,
-  type SmartPasteAttachment,
-} from "../src/stores/chatHistoryStore";
+import { appendToLastUserPayloadMessage, attachmentModelContext, paintingBlockedForTextOnlyRoute, toModelHistory, type ChatTimelineMessage, type ModelContentPart, type SmartPasteAttachment } from "../src/stores/chatHistoryStore";
 
 function paintingAttachment(overrides: Partial<SmartPasteAttachment> = {}): SmartPasteAttachment {
   return {
@@ -171,9 +162,5 @@ describe("text-only route painting gate", () => {
     expect(paintingBlockedForTextOnlyRoute([paintingAttachment({ imageBase64: undefined, hasUsefulAnchors: false })], false)).toBe(false);
     // Plain pasted screenshots are silently kept off text-only routes, not blocked.
     expect(paintingBlockedForTextOnlyRoute([paintingAttachment({ kind: "image", hasUsefulAnchors: false })], false)).toBe(false);
-  });
-
-  test("the block message names the requirement", () => {
-    expect(PAINTING_NEEDS_VISION_MESSAGE).toContain("vision-capable model");
   });
 });

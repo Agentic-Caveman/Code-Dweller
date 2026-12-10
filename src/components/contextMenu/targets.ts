@@ -244,7 +244,7 @@ export function resolveContextMenuTarget(
   if (link) {
     const inlineReference = link.dataset.sourceReferencePath
       || link.dataset.sourceMarkdown?.replace(/^`|`$/g, "") || link.getAttribute("title");
-    const source = parseSourceReference(link.getAttribute("href")) ?? parseSourceReference(inlineReference);
+    const source = parseSourceReference(link.getAttribute("href"), true) ?? parseSourceReference(inlineReference, true);
     if (source?.path) return {
       kind: "workspace-file", element: link, sessionId: sessionIdFor(link), path: source.path,
       source: "reference", openElement: link,

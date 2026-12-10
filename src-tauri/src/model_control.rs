@@ -275,6 +275,8 @@ pub struct ModelControlState {
     pub hardware: ModelHardwareSummary,
     pub runtime: RuntimeLaneState,
     pub runtime_build_signature: String,
+    pub lookup_table_architectures: Vec<String>,
+    pub lookup_table_hybrid_architectures: Vec<String>,
     pub inference_status: SidecarStatus,
     pub embedding_status: SidecarStatus,
     pub local_servers: Vec<sidecar::LocalServerStatus>,
@@ -717,6 +719,8 @@ fn model_control_state(
             runtime.resolved.lane,
             &runtime_lanes::hardware_identity_signature(&runtime),
         ),
+        lookup_table_architectures: sidecar::lookup_placement_architectures(app, runtime.resolved.lane),
+        lookup_table_hybrid_architectures: sidecar::lookup_hybrid_architectures(app, runtime.resolved.lane),
         runtime,
         inference_status,
         embedding_status,
@@ -771,7 +775,7 @@ struct HeaderCache {
     entries: HashMap<String, HeaderCacheEntry>,
 }
 
-const HEADER_CACHE_VERSION: u32 = 5;
+const HEADER_CACHE_VERSION: u32 = 6;
 
 fn header_cache_path(paths: &CodeDwellerPaths) -> PathBuf {
     paths.data_root.join("model-header-cache.json")
@@ -954,12 +958,7 @@ fn model_entry(
         .map(|entry| entry.metadata_available)
         .unwrap_or_else(|| gguf.is_some());
     let role = cached.as_ref().map(|entry| entry.role).unwrap_or_else(|| {
-        classify_model(
-            &local_id,
-            gguf.as_ref().and_then(|info| info.architecture.as_deref()),
-            gguf.as_ref().and_then(|info| info.general.model_type.as_deref()),
-            gguf.as_ref().and_then(|info| info.block_count),
-        )
+        classify_model_file(&local_id, &path, gguf.as_ref())
     });
     let general_now = cached
         .as_ref()
@@ -1160,14 +1159,32 @@ pub enum ModelRole {
     Embedding,
 }
 
-/// Classify a file from its GGUF header, falling back to the filename only
+/// Apply tensor-directory evidence to models whose metadata looks like a
+/// standalone LLM. Detached MTP files can copy the full parent's metadata.
+/// This runs only on a cache miss; ordinary embedded MTP models stay LLMs.
+fn classify_model_file(id: &str, path: &Path, info: Option<&crate::gguf::GgufModelInfo>) -> ModelRole {
+    let role = classify_model(
+        id,
+        info.and_then(|info| info.architecture.as_deref()),
+        info.and_then(|info| info.general.model_type.as_deref()),
+        info.and_then(|info| info.block_count),
+    );
+    if role == ModelRole::Llm && info.is_some() && crate::gguf::has_only_mtp_blocks(path) == Some(true) {
+        ModelRole::Draft
+    } else {
+        role
+    }
+}
+
+/// Classify a file from its GGUF metadata, falling back to the filename only
 /// when there is no header to read.
 ///
 /// The filename cannot do this job. `gemma-4-12B-it-MTP-Q8_0.gguf` reads like an
 /// ordinary chat model and is a 4-layer speculative draft module; a real chat
 /// model can carry `-MTP-` in the middle of its name because it *supports*
-/// multi-token prediction. Only the header separates them, and it does so
-/// cleanly:
+/// multi-token prediction. Header metadata identifies these common roles;
+/// the file classifier additionally checks the tensor directory for detached
+/// prediction heads that reuse the parent architecture:
 ///
 /// - projectors declare `general.type = "mmproj"` and `general.architecture =
 ///   "clip"`;
@@ -1175,7 +1192,7 @@ pub enum ModelRole {
 ///   `dflash`, `dspark` — and carry a handful of layers;
 /// - embedding models declare a BERT-family architecture.
 ///
-/// Everything else is a model you can talk to.
+/// Other files are provisional LLMs, subject to the tensor-directory check.
 fn classify_model(
     id: &str,
     architecture: Option<&str>,
@@ -1202,9 +1219,9 @@ fn classify_model(
         if arch.contains("bert") || arch.contains("embed") {
             return ModelRole::Embedding;
         }
-        // A known architecture with a real depth is a chat model whatever the
-        // file is called. This is what keeps `Qwen3.8-27B-MTP` (65 layers) out
-        // of the draft bucket.
+        // Real declared depth is provisional evidence of a chat model. The
+        // file-level tensor check distinguishes copied parent metadata from
+        // actual full models such as `Qwen3.8-27B-MTP` (65 layers).
         if block_count.is_some_and(|count| count > DRAFT_MAX_BLOCKS) {
             return ModelRole::Llm;
         }
@@ -3676,6 +3693,68 @@ fn now() -> String {
 #[cfg(test)]
 mod role_tests {
     use super::*;
+
+    #[test]
+    fn library_reclassifies_detached_mtp_without_hiding_embedded_models_or_shards() {
+        fn string(bytes: &mut Vec<u8>, text: &str) {
+            bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        fn fixture(path: &Path, tensors: &[&str], split: bool) {
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&(if split { 5u64 } else { 4u64 }).to_le_bytes());
+            for (key, value) in [("general.architecture", "qwen4exp"), ("general.type", "model")] {
+                string(&mut bytes, key);
+                bytes.extend_from_slice(&8u32.to_le_bytes());
+                string(&mut bytes, value);
+            }
+            for (key, value) in [("qwen4exp.block_count", 41u32), ("qwen4exp.nextn_predict_layers", 1)] {
+                string(&mut bytes, key);
+                bytes.extend_from_slice(&4u32.to_le_bytes());
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            if split {
+                string(&mut bytes, "split.count");
+                bytes.extend_from_slice(&2u32.to_le_bytes());
+                bytes.extend_from_slice(&2u16.to_le_bytes());
+            }
+            for name in tensors {
+                string(&mut bytes, name);
+                bytes.extend_from_slice(&1u32.to_le_bytes()); // dimensions
+                bytes.extend_from_slice(&32u64.to_le_bytes()); // shape
+                bytes.extend_from_slice(&8u32.to_le_bytes()); // Q8_0
+                bytes.extend_from_slice(&0u64.to_le_bytes()); // offset
+            }
+            fs::write(path, bytes).unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CodeDwellerPaths::for_data_root(dir.path().join("data"));
+        fs::create_dir_all(&paths.models).unwrap();
+        let heads = ["output.weight", "token_embd.weight", "blk.40.attn_q.weight", "blk.40.nextn.eh_proj.weight"];
+        // A filename without an MTP marker must still be classified by its tensors.
+        fixture(&paths.models.join("renamed-Q8_0.gguf"), &heads, false);
+        fixture(&paths.models.join("mtp-full-Q8_0.gguf"), &["blk.0.attn_q.weight", "blk.40.nextn.eh_proj.weight"], false);
+        fixture(&paths.models.join("shard-Q8_0.gguf"), &heads, true);
+
+        let check = |models: Vec<ModelLibraryEntry>| {
+            assert_eq!(models.len(), 3);
+            for model in models {
+                let expected = if model.id == "renamed-Q8_0.gguf" { ModelRole::Draft } else { ModelRole::Llm };
+                assert_eq!(model.role, expected, "{}", model.id);
+            }
+        };
+        check(list_models(&paths).unwrap());
+        let mut stale = read_header_cache(&paths);
+        stale.version = HEADER_CACHE_VERSION - 1;
+        stale.entries.get_mut("renamed-Q8_0.gguf").unwrap().role = ModelRole::Llm;
+        write_header_cache(&paths, &stale);
+        check(list_models(&paths).unwrap());
+        assert_eq!(read_header_cache(&paths).version, HEADER_CACHE_VERSION);
+        check(list_models(&paths).unwrap()); // warm-cache path
+    }
 
     /// Every case here is a real file out of a real models folder, with the
     /// header values it actually declares. The filename alone cannot separate

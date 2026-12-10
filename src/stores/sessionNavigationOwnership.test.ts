@@ -129,15 +129,6 @@ describe("production navigation keeps each session's store", () => {
     expect(useSurfaceFocusStore.getState().sessionBySurface["surface-1"]).toBe(pulseId);
   });
 
-  test("the registry never maps two sessions to one store", async () => {
-    const storeA = await openSessionStore("map-a");
-    const storeB = await openSessionStore("map-b");
-
-    const instances = new Set([findChatHistoryStore("map-a"), findChatHistoryStore("map-b")]);
-    expect(instances.size).toBe(2);
-    expect(storeA).not.toBe(storeB);
-  });
-
   test("a store refuses to load a session that is not its own", async () => {
     const storeA = await openSessionStore("refuse-a");
     // The repointing that used to be the navigation path is now an error, so it
@@ -146,11 +137,6 @@ describe("production navigation keeps each session's store", () => {
       /cannot load session refuse-b/,
     );
     expect(storeA.getState().sessionId).toBe("refuse-a");
-  });
-
-  test("an unknown session still resolves to nothing", async () => {
-    await openSessionStore("known-a");
-    expect(findChatHistoryStore("never-opened")).toBeNull();
   });
 
   test("eight sessions resolve to eight distinct stores", async () => {

@@ -57,6 +57,42 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Local inference runtime: separately licensed libraries
+
+Code Dweller's first-party source and application are AGPL-3.0-only. The optional
+MIT-licensed llama.cpp runtime runs as a separate executable and communicates
+with the application over HTTP. The runtime is installed on demand, outside the
+application installer. It is not a copy of a GPU driver or a general-purpose
+vendor SDK. The AGPL license does not grant rights to proprietary third-party
+binaries, and their terms do not restrict the AGPL rights to Code Dweller itself.
+
+The selected backend may include these separately licensed components:
+
+| Backend/component | Attribution and governing terms |
+| --- | --- |
+| CUDA: CUDA Runtime, cuBLAS, cuBLASLt (`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`) | NVIDIA Corporation; [CUDA Toolkit EULA](https://docs.nvidia.com/cuda/archive/13.5.0/eula/index.html). Distributed as unmodified application-runtime redistributables for use with Code Dweller, not as a standalone SDK. The runtime package includes `LICENSE-NVIDIA-CUDA`, `LICENSE-NVIDIA-CCCL` and `LICENSE-NVIDIA-NVTX`. |
+| ROCm: HIP, COMGR, kpack and applicable BLAS components and device data | Advanced Micro Devices, Inc. and respective contributors; [ROCm component licenses](https://rocm.docs.amd.com/en/docs-10.0.0/about/license.html). Each component retains its own applicable terms and third-party notices. |
+| SYCL: Intel oneAPI compiler runtimes, oneMKL, oneDNN, oneTBB, Unified Runtime, Unified Memory Framework, Thread Control Module, hwloc and Level Zero components where included | Intel Corporation and respective contributors; [Intel Developer Tools EULA](https://www.intel.com/content/www/us/en/content-details/777700/intel-end-user-license-agreement-for-developer-tools-august-2024.html) and [Intel Simplified Software License](https://www.intel.com/content/www/us/en/content-details/749362/intel-simplified-software-license-version-october-2022.html). The compiler redistributable and oneMKL terms and all applicable open-source notices govern the respective binaries, not a single blanket MIT license. |
+| Microsoft Visual C++ runtime and OpenMP (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `vcomp140.dll`) | Microsoft Corporation; [Visual C++ Runtime terms](https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/) and [Visual Studio redistribution conditions](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution). Only unmodified permitted redistributables are eligible. |
+| LLVM OpenMP (`libomp.dll` or other applicable LLVM OpenMP runtime) | LLVM contributors; [LLVM license](https://llvm.org/docs/DeveloperPolicy.html#new-llvm-project-license-framework). The applicable license and exceptions are included with the runtime when distributed. |
+
+Before installing, reinstalling or upgrading the managed runtime, review the
+exact artifact-specific download agreement and original notices. The managed
+installer must transmit affirmative acceptance of that agreement's SHA-256 for
+the reviewed immutable manifest. The runtime download gateway requires the same
+declaration for proprietary vendor binaries, not for public notices, the
+application, source code or independently licensed open-source files. No
+account, identity check or new first-party license restriction applies.
+Preserve vendor notices and comply with the applicable redistribution grants
+and protective downstream terms; those conditions apply only to the separately
+licensed vendor materials.
+Each new published runtime must carry its exact upstream MIT license, applicable
+vendor license texts, copyright and third-party notices, and a component-specific
+notice inventory. The installer verifies these files with the binary hashes.
+No GPU driver or full development toolkit is distributed by this runtime service.
+All trademarks remain the property of their respective owners; no endorsement
+is implied.
+
 ## sherpa-onnx (voice runtime: Parakeet STT, Kokoro TTS)
 
 Speech recognition and synthesis use

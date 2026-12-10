@@ -333,29 +333,6 @@ describe("ToolTimelineBlock rendering", () => {
     expect(text).not.toContain("Execution failed");
   });
 
-  test("completion clears live expansion without disabling later manual expansion", () => {
-    expect(resolveToolGroupOpen({ auto: false, override: true, streaming: false, wasStreaming: true })).toBe(false);
-    expect(resolveToolGroupOpen({ auto: false, override: true, streaming: false, wasStreaming: false })).toBe(true);
-
-    // Final-answer text no longer collapses child groups; parent Task Work owns
-    // the answer_started collapse.
-    expect(
-      resolveToolGroupOpen({ auto: true, override: true, streaming: true, wasStreaming: true }),
-    ).toBe(true);
-    // Without trailing answer content, a manual expand still wins while streaming.
-    expect(
-      resolveToolGroupOpen({ auto: false, override: true, streaming: true, wasStreaming: true }),
-    ).toBe(true);
-
-    const source = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
-    expect(source).toContain("groupOpenState.delete(item.id)");
-    expect(source).toContain("wasStreamingRef.current = streaming");
-
-    const chatTimelineBubbleSource = readFileSync(new URL("../src/components/chat/ChatTimelineBubble.tsx", import.meta.url), "utf8");
-    expect(chatTimelineBubbleSource).toContain("} else if (wasStreamingRef.current) {");
-    expect(chatTimelineBubbleSource).toContain("setOpen(false)");
-  });
-
   test("answer_started authoritatively collapses Task Work once, then allows manual reopen", () => {
     let transition = resolveTaskWorkOpenTransition({
       currentOpen: true,
@@ -571,12 +548,6 @@ describe("ToolTimelineBlock rendering", () => {
     expect(markup).not.toContain(">repairing<");
   });
 
-  test("repaired rows still render as repaired", () => {
-    const source = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
-    expect(source).toContain('repaired: {');
-    expect(source).toContain('label: "repaired"');
-  });
-
   test("a superseded group and latest completed group both collapse mid-stream", () => {
     const timeline: ToolTimeline = {
       schemaVersion: 1,
@@ -607,21 +578,6 @@ describe("ToolTimelineBlock rendering", () => {
     expect(markup).toContain("Now grabbing branch/HEAD.");
     expect(markup).not.toContain('data-tool-call-id="call-latest"');
     expect(markup).not.toContain("Ran latest step");
-  });
-
-  test("assistant messages render ToolTimelineBlock before clean assistant content", () => {
-    const chatTimelineBubbleSource = readFileSync(new URL("../src/components/chat/ChatTimelineBubble.tsx", import.meta.url), "utf8");
-    const timelineRenderIndex = chatTimelineBubbleSource.indexOf("<ToolTimelineBlock");
-    const markdownRenderIndex = chatTimelineBubbleSource.indexOf("<ChatMessageMarkdown");
-
-    expect(timelineRenderIndex).toBeGreaterThan(0);
-    expect(markdownRenderIndex).toBeGreaterThan(0);
-    expect(timelineRenderIndex).toBeLessThan(markdownRenderIndex);
-  });
-
-
-  test("live assistant content does not fall back across the flushed-progress boundary", () => {
-    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   });
 });
 

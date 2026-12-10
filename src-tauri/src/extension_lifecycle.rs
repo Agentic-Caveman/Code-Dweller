@@ -1521,7 +1521,7 @@ pub(crate) fn verify(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn extensions_verify(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,

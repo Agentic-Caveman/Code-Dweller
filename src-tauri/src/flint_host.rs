@@ -9,7 +9,7 @@
 use crate::flint::host::{
     disk_space_standalone, CapabilityRequest, FlintHost, FlintOutputSink, HostSpawnOutput,
 };
-use crate::flint::io::FlintBoundFile;
+use crate::flint::io::{FlintBoundFile, BoundWriteRequest, BoundRedirectRenameRequest, BoundLinkedWriteRequest, io_error};
 use crate::tools::OutsidePathAuthorization;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -240,6 +240,7 @@ impl CodeDwellerFlintHost {
             target.identity(),
             target.logical_path(),
             operation,
+            true,
         )
     }
 
@@ -248,6 +249,7 @@ impl CodeDwellerFlintHost {
         identity: &str,
         logical_path: &Path,
         operation: BoundMutationOperation,
+        consume: bool,
     ) -> std::io::Result<()> {
         let Some(authority) = self.bound_mutation_authority()? else {
             return Ok(());
@@ -271,7 +273,7 @@ impl CodeDwellerFlintHost {
         // approval buys exactly one mutation of exactly this target. The
         // permission broker already decided this call; the armed state the
         // authorization was derived from is only what let it reach the broker.
-        if self.consume_bound_mutation_authorization(identity, logical_path, operation, &authority) {
+        if self.match_bound_mutation_authorization(identity, logical_path, operation, &authority, consume) {
             return Ok(());
         }
         let canonical_root =
@@ -295,12 +297,13 @@ impl CodeDwellerFlintHost {
     /// Every field is compared structurally, so a different target, workspace,
     /// session, tool, or effect leaves the authorization untouched and the
     /// commit denied.
-    fn consume_bound_mutation_authorization(
+    fn match_bound_mutation_authorization(
         &self,
         identity: &str,
         _logical_path: &Path,
         operation: BoundMutationOperation,
         authority: &BoundMutationAuthority,
+        consume: bool,
     ) -> bool {
         let Ok(mut carried) = self.outside_path_authorization.lock() else {
             return false;
@@ -314,7 +317,9 @@ impl CodeDwellerFlintHost {
         }) else {
             return false;
         };
-        carried.remove(position);
+        if consume {
+            carried.remove(position);
+        }
         true
     }
 
@@ -1829,7 +1834,7 @@ pub(crate) fn spawn_assigned_external_program_with_lifecycle(
 ) -> Result<crate::agent_subprocess::AgentSubprocessOutput, String> {
     spawn_assigned_program_with_lease_policy(
         paths, session_id, authority, program, expected_sha256, args, cwd, envs, stdin,
-        timeout, upstream_cancel, sink, lifecycle, WorkspaceLeasePolicy::Command,
+        timeout, upstream_cancel, sink, lifecycle, WorkspaceLeasePolicy::Command, None,
     )
 }
 
@@ -1873,7 +1878,7 @@ pub(crate) fn spawn_approved_daemon_program_with_lifecycle(
         paths, session_id, approved.authority(), approved.executable().to_path_buf(),
         approved.executable_sha256(), approved.args().to_vec(),
         approved.working_directory().to_path_buf(), approved.environment().to_vec(),
-        stdin, timeout, upstream_cancel, sink, lifecycle, WorkspaceLeasePolicy::Daemon,
+        stdin, timeout, upstream_cancel, sink, lifecycle, WorkspaceLeasePolicy::Daemon, None,
     )
 }
 
@@ -1893,6 +1898,7 @@ fn spawn_assigned_program_with_lease_policy(
     sink: Option<crate::agent_subprocess::OutputSink>,
     lifecycle: Option<crate::agent_subprocess::ProcessLifecycleSink>,
     lease_policy: WorkspaceLeasePolicy,
+    before_native_launch: Option<&mut dyn FnMut() -> Result<(), String>>,
 ) -> Result<crate::agent_subprocess::AgentSubprocessOutput, String> {
     // Timing is recorded as one local technical event per slow child command.
     // Deliberately omit commands, file paths, credentials, and command output.
@@ -1923,7 +1929,7 @@ fn spawn_assigned_program_with_lease_policy(
     timing.advance("resource_admission");
     // The Git read classifier rejects unknown, writing, config and external
     // forms. Anything less certain retains the exclusive mutation lease.
-    let proven_read_only_git = git_invocation && git_shared_read_lease_eligible(&args, &cwd);
+    let proven_read_only_git = before_native_launch.is_none() && git_invocation && git_shared_read_lease_eligible(&args, &cwd);
     let resource_mode = if proven_read_only_resource_inspection(&program, &args, &cwd) {
         crate::worker_execution::ResourceAdmissionMode::ReadOnlyInspection
     } else {
@@ -2506,7 +2512,7 @@ fn spawn_assigned_program_with_lease_policy(
     // read-only subset) bind to the current revision without incrementing it.
     // This prevents one read from making a sibling read's queued permit stale.
     let requires_source_mutation_epoch =
-        external_invocation_requires_source_mutation_epoch(&program, &args, &cwd);
+        before_native_launch.is_some() || external_invocation_requires_source_mutation_epoch(&program, &args, &cwd);
     let mut source_mutation_epoch = if requires_source_mutation_epoch {
         match crate::workspace_assignment::begin_source_mutation_epoch_for_owner(paths, session_id) {
             Ok(epoch) => Some(epoch),
@@ -2612,6 +2618,24 @@ fn spawn_assigned_program_with_lease_policy(
             }
         }
     } else { None };
+    if let Some(prepare_native) = before_native_launch {
+        if let Err(error) = prepare_native() {
+            let close_epoch = source_mutation_epoch.as_mut().map(|epoch| epoch.close()).transpose();
+            let git_cleanup = if private_git_metadata {
+                crate::worker_execution::release_private_git_metadata_access(paths, session_id).err()
+            } else { None };
+            #[cfg(windows)]
+            let ancestor_cleanup = ancestor_metadata.as_mut().and_then(|guard| guard.close().err());
+            #[cfg(not(windows))]
+            let ancestor_cleanup: Option<String> = None;
+            let access_cleanup = release_runtime_facade_access_opt(paths, facade_access);
+            let facade_cleanup = remove_execution_facade_opt(&facade);
+            let evidence = format!("native redirection preparation refused: {error}; sourceEpochClose={close_epoch:?}; gitMetadataCleanup={git_cleanup:?}; ancestorMetadataCleanup={ancestor_cleanup:?}; accessCleanup={access_cleanup:?}; facadeCleanup={facade_cleanup:?}");
+            crate::worker_execution::finalize_execution_owner(paths, &owner_id, launch.owner_revision,
+                crate::worker_execution::ExecutionFinalizationKind::RejectedBeforeLaunch, &evidence)?;
+            return Err(evidence);
+        }
+    }
     timing.advance("subprocess_until_started");
     // The spawn seam consumes the pre-process proof: from here on a process
     // may exist, so no failure can be retried on the host. This is the
@@ -3276,6 +3300,38 @@ pub(crate) fn authorize_session_runtime_read_with_registry_pool(
     ))
 }
 
+impl CodeDwellerFlintHost {
+    #[cfg(windows)]
+    fn create_native_redirection_under_lease(&self, request: crate::flint::io::BoundNativeCreateRequest<'_, '_>) -> Result<(), crate::flint::FlintError> {
+        use crate::flint::io::NativeRedirectionGrant;
+        // Do not expose a live placeholder unless the final publication can
+        // use the durable transaction store, even without a recording workspace.
+        let paths = self.execution_paths().ok_or_else(|| crate::flint::FlintError::runtime(
+            crate::flint::FlintErrorCode::ExecutionFailed,
+            "durable native redirection transaction store unavailable"))?;
+        let store = paths.cache.join("tool-loop").join("transactions");
+        let created = request.execute(&store, |target| {
+            let authority = self.bound_mutation_authority()
+                .map_err(|e| io_error("resolve native output authority", target.logical_path(), e))?;
+            let outside = authority.as_ref().is_some_and(|authority|
+                !bound_target_is_authorized(&authority.root, target.identity(), &authority.additional));
+            let scope = authority.as_ref().map(|a| (a.workspace_root_id.clone(), a.source_session.clone()));
+            self.authorize_bound_mutation(target, BoundMutationOperation::Write)
+                .map_err(|e| io_error("authorize native output creation", target.logical_path(), e))?;
+            Ok(NativeRedirectionGrant { scope, outside })
+        })?;
+        if let Some(path) = created.as_ref() {
+            if let Some((paths, root)) = self.workspace() {
+                if self.identity_is_within(&root, &crate::path_safety::resolve_for_containment(path)) {
+                    self.record_mutation(&paths, &root, path, "flint_native_output_created")
+                        .map_err(|e| io_error("record native output creation", path, e))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl FlintHost for CodeDwellerFlintHost {
     fn native_host_environment(&self) -> Option<Vec<(String, String)>> {
         if self.worker_execution.as_ref().is_some_and(|authority|
@@ -3348,7 +3404,11 @@ impl FlintHost for CodeDwellerFlintHost {
                 format!("unsupported bound mutation operation: {operation}"),
             ));
         };
-        self.authorize_bound_path_identity(identity, logical_path, operation)
+        self.authorize_bound_path_identity(identity, logical_path, operation, true)
+    }
+
+    fn preview_bound_write(&self, identity: &str, logical_path: &Path) -> std::io::Result<()> {
+        self.authorize_bound_path_identity(identity, logical_path, BoundMutationOperation::Write, false)
     }
 
     fn find_executable_on_path(&self, command: &str) -> Option<PathBuf> {
@@ -3371,41 +3431,233 @@ impl FlintHost for CodeDwellerFlintHost {
         })
     }
 
-    fn commit_write_bound(
-        &self,
-        target: &mut FlintBoundFile,
-        bytes: &[u8],
-    ) -> std::io::Result<()> {
-        self.authorize_bound_mutation(target, BoundMutationOperation::Write)?;
-        let _workspace_lease = self.workspace_mutation_lease()?;
-        let mut source_mutation_epoch = self
-            .begin_source_mutation_epoch()
-            .map_err(std::io::Error::other)?;
-        let workspace = self.workspace();
-        let journal_workspace = workspace
-            .as_ref()
-            .filter(|(_, root)| self.identity_is_within(root, target.identity()));
-        if let Some((paths, _)) = journal_workspace {
-            crate::tool_loop::commit_bound_file_bytes(
-                &paths.cache.join("tool-loop").join("transactions"),
-                target,
-                bytes.to_vec(),
-            )
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        } else {
-            target.replace_contents(bytes)?;
-        }
-        if let Some((paths, root)) = workspace.as_ref() {
-            if self.identity_is_within(root, target.identity()) {
-                self.record_mutation(paths, root, target.logical_path(), "flint_write")?;
-            }
-        }
-        if let Some(source_mutation_epoch) = source_mutation_epoch.as_mut() {
-            source_mutation_epoch
-                .close()
-                .map_err(|error| std::io::Error::other(format!("close workspace source mutation epoch: {error:?}")))?;
+    #[cfg(windows)]
+    fn create_native_redirection(&self, request: crate::flint::io::BoundNativeCreateRequest<'_, '_>) -> Result<(), crate::flint::FlintError> {
+        use crate::flint::{FlintError, FlintErrorCode};
+        let _lease = self.workspace_mutation_lease()
+            .map_err(|e| FlintError::runtime(FlintErrorCode::ExecutionFailed, e.to_string()))?;
+        let mut epoch = self.begin_source_mutation_epoch()
+            .map_err(|e| FlintError::runtime(FlintErrorCode::ExecutionFailed, e))?;
+        self.create_native_redirection_under_lease(request)?;
+        if let Some(epoch) = epoch.as_mut() {
+            epoch.close().map_err(|e| FlintError::runtime(FlintErrorCode::ExecutionFailed,
+                format!("close native output creation epoch: {e:?}")))?;
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn cleanup_native_redirection(&self, request: crate::flint::io::BoundNativeCleanupRequest) -> Result<(), crate::flint::FlintError> {
+        use crate::flint::{FlintError, FlintErrorCode};
+        let _lease = self.workspace_mutation_lease()
+            .map_err(|e| FlintError::runtime(FlintErrorCode::ExecutionFailed, e.to_string()))?;
+        let mut epoch = self.begin_source_mutation_epoch()
+            .map_err(|e| FlintError::runtime(FlintErrorCode::ExecutionFailed, e))?;
+        // Compensation is confined to the exact unchanged object created
+        // under this descriptor's write approval. It is not a Delete grant.
+        if let Some(path) = request.execute()? {
+            if let Some((paths, root)) = self.workspace() {
+                if self.identity_is_within(&root, &crate::path_safety::resolve_for_containment(&path)) {
+                    self.record_mutation(&paths, &root, &path, "flint_native_output_cleanup")
+                        .map_err(|e| io_error("record native output cleanup", &path, e))?;
+                }
+            }
+        }
+        if let Some(epoch) = epoch.as_mut() {
+            epoch.close().map_err(|e| FlintError::runtime(FlintErrorCode::ExecutionFailed,
+                format!("close native output cleanup epoch: {e:?}")))?;
+        }
+        Ok(())
+    }
+
+    fn commit_write_bound(
+        &self,
+        request: BoundWriteRequest<'_>,
+    ) -> Result<(), crate::flint::FlintError> {
+        // The existing workspace lease now covers binding and byte
+        // materialization, not just promotion. The request's entry lock also
+        // coordinates Flint writes shared across workspace domains.
+        let _workspace_lease = self.workspace_mutation_lease()
+            .map_err(|e| crate::flint::FlintError::runtime(crate::flint::FlintErrorCode::ExecutionFailed, e.to_string()))?;
+        request.execute(|target, intent| {
+            let requested = target.logical_path().to_path_buf();
+            // A native-created destination consumed its precise Write grant
+            // before launch. Revalidate the same workspace/session and hard
+            // protected boundary, without spending that grant a second time.
+            #[cfg(windows)]
+            let early_authorized = if let Some(grant) = target.native_redirection_grant() {
+                let authority = self.bound_mutation_authority().map_err(|e| io_error("write", &requested, e))?;
+                let scope = authority.as_ref().map(|a| (a.workspace_root_id.clone(), a.source_session.clone()));
+                let permitted = scope == grant.scope && authority.as_ref().map_or(true, |a|
+                    !a.protected.iter().any(|root| crate::path_safety::is_within(target.identity(), root)) &&
+                    (grant.outside || bound_target_is_authorized(&a.root, target.identity(), &a.additional)));
+                if !permitted {
+                    return Err(crate::flint::FlintError::runtime(crate::flint::FlintErrorCode::IoDenied,
+                        format!("native output authority changed before publication: {}", requested.display())));
+                }
+                true
+            } else { false };
+            #[cfg(not(windows))]
+            let early_authorized = false;
+            if !early_authorized {
+                self.authorize_bound_mutation(target, BoundMutationOperation::Write)
+                    .map_err(|e| io_error("write", &requested, e))?;
+            }
+            let stamp = intent.timestamp;
+            let metadata_only = stamp.is_some() && target.existed();
+            let bytes = if stamp.is_some() { Vec::new() } else { intent.materialize(target)? };
+            let mut source_mutation_epoch = self
+                .begin_source_mutation_epoch()
+                .map_err(|e| io_error("write", &requested, std::io::Error::other(e)))?;
+            let workspace = self.workspace();
+            let journal_workspace = workspace
+                .as_ref()
+                .filter(|(_, root)| self.identity_is_within(root, target.identity()));
+            let journal_paths = if target.is_native_placeholder() {
+                Some(self.execution_paths().ok_or_else(|| crate::flint::FlintError::runtime(
+                    crate::flint::FlintErrorCode::ExecutionFailed,
+                    "durable native redirection transaction store unavailable"))?)
+            } else { journal_workspace.map(|(paths, _)| paths.clone()) };
+            if metadata_only {
+                // Existing object: never rewrite bytes or replace its identity.
+                // The same host authorization and workspace lease cover this.
+            } else if let Some(paths) = journal_paths {
+                let store = paths.cache.join("tool-loop").join("transactions");
+                let committed = if let Some(stamp) = stamp {
+                    crate::tool_loop::commit_bound_timestamp_create(&store, target, stamp)
+                } else {
+                    crate::tool_loop::commit_bound_file_bytes(&store, target, bytes)
+                };
+                committed.map_err(|e| {
+                    let uncertain = e.details.get("transactionCommitted").and_then(serde_json::Value::as_bool) == Some(true);
+                    let error = io_error("write", &requested, std::io::Error::other(e.to_string()));
+                    if uncertain { error.with_partial_mutations(vec![requested.clone()]) } else { error }
+                })?;
+            } else if let Some(stamp) = stamp {
+                target.create_timestamp_target(stamp)?;
+            } else {
+                target.replace_contents(&bytes).map_err(|e| io_error("write", &requested, e))?;
+            }
+            if metadata_only {
+                target.set_bound_times(stamp.expect("metadata-only timestamp"))?;
+            }
+            if let Some((paths, root)) = workspace.as_ref() {
+                if self.identity_is_within(root, target.identity()) {
+                    self.record_mutation(paths, root, target.logical_path(), "flint_write")
+                        .map_err(|e| io_error("write", &requested, e).with_partial_mutations(vec![requested.clone()]))?;
+                }
+            }
+            if let Some(source_mutation_epoch) = source_mutation_epoch.as_mut() {
+                source_mutation_epoch.close()
+                    .map_err(|e| io_error("write", &requested,
+                        std::io::Error::other(format!("close workspace source mutation epoch: {e:?}"))).with_partial_mutations(vec![requested.clone()]))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn commit_linked_redirection(&self, request: BoundLinkedWriteRequest<'_>) -> Result<(), crate::flint::FlintError> {
+        use crate::flint::{FlintError, FlintErrorCode};
+        let paths = self.execution_paths().ok_or_else(|| FlintError::runtime(FlintErrorCode::ExecutionFailed,
+            "durable linked redirection transaction store unavailable"))?;
+        let _lease = self.workspace_mutation_lease()
+            .map_err(|e| FlintError::runtime(FlintErrorCode::ExecutionFailed, e.to_string()))?;
+        request.execute(|targets, intent| {
+            let paths_touched = targets.iter().map(|t| t.logical_path().to_path_buf()).collect::<Vec<_>>();
+            // Preview every derived alias before consuming any approval.
+            // No alias inherits permission from the initially opened name.
+            for consume in [false, true] {
+                for target in targets.iter() {
+                    self.authorize_bound_path_identity(target.identity(), target.logical_path(), BoundMutationOperation::Write, consume)
+                        .map_err(|e| io_error("write", target.logical_path(), e))?;
+                }
+            }
+            let bytes = intent.materialize(&mut targets[0])?;
+            let mut epoch = self.begin_source_mutation_epoch()
+                .map_err(|e| io_error("linked redirection", &paths_touched[0], std::io::Error::other(e)))?;
+            crate::tool_loop::commit_bound_linked_redirection(
+                &paths.cache.join("tool-loop").join("transactions"), targets, bytes,
+            ).map_err(|error| {
+                let uncertain = error.code == "partial_rollback" ||
+                    error.details.get("transactionRolledBack").and_then(serde_json::Value::as_bool) == Some(false) ||
+                    error.details.get("transactionCommitted").and_then(serde_json::Value::as_bool) == Some(true);
+                let error = io_error("linked redirection", &paths_touched[0], std::io::Error::other(error.to_string()));
+                if uncertain { error.with_partial_mutations(paths_touched.clone()) } else { error }
+            })?;
+            if let Some((paths, root)) = self.workspace() {
+                for target in targets.iter() {
+                    if self.identity_is_within(&root, target.identity()) {
+                        self.record_mutation(&paths, &root, target.logical_path(), "flint_write")
+                            .map_err(|e| io_error("linked redirection evidence", target.logical_path(), e)
+                                .with_partial_mutations(paths_touched.clone()))?;
+                    }
+                }
+            }
+            if let Some(epoch) = epoch.as_mut() {
+                epoch.close().map_err(|e| io_error("linked redirection", &paths_touched[0],
+                    std::io::Error::other(format!("close workspace source mutation epoch: {e:?}")))
+                    .with_partial_mutations(paths_touched.clone()))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn commit_redirected_rename(&self, request: BoundRedirectRenameRequest<'_>) -> Result<(), crate::flint::FlintError> {
+        use crate::flint::{FlintError, FlintErrorCode};
+        let paths = self.execution_paths().ok_or_else(|| FlintError::runtime(FlintErrorCode::ExecutionFailed,
+            "durable redirected rename transaction store unavailable"))?;
+        let _lease = self.workspace_mutation_lease()
+            .map_err(|e| FlintError::runtime(FlintErrorCode::ExecutionFailed, e.to_string()))?;
+        request.execute(|source, destination, truncate| {
+            let source_path = source.logical_path().to_path_buf();
+            let destination_path = destination.logical_path().to_path_buf();
+            let source_identity = source.identity().to_owned();
+            let destination_identity = destination.identity().to_owned();
+            // Preview all three independent effects before consuming any
+            // one-shot approval. The source write is NOT a delete grant, and
+            // a destination write grant never follows a source pathname.
+            let effects = [
+                (source_identity.as_str(), source_path.as_path(), BoundMutationOperation::Write),
+                (source_identity.as_str(), source_path.as_path(), BoundMutationOperation::Delete),
+                (destination_identity.as_str(), destination_path.as_path(), BoundMutationOperation::Write),
+            ];
+            for consume in [false, true] {
+                for (identity, path, effect) in effects {
+                    self.authorize_bound_path_identity(identity, path, effect, consume)
+                        .map_err(|e| io_error(effect.as_str(), path, e))?;
+                }
+            }
+            let mut epoch = self.begin_source_mutation_epoch()
+                .map_err(|e| io_error("redirected rename", &source_path, std::io::Error::other(e)))?;
+            let both = vec![source_path.clone(), destination_path.clone()];
+            crate::tool_loop::commit_bound_redirected_rename(
+                &paths.cache.join("tool-loop").join("transactions"), source, destination, truncate,
+            ).map_err(|error| {
+                let uncertain = error.code == "partial_rollback" ||
+                    error.details.get("transactionRolledBack").and_then(serde_json::Value::as_bool) == Some(false) ||
+                    error.details.get("transactionCommitted").and_then(serde_json::Value::as_bool) == Some(true);
+                let error = io_error("redirected rename", &source_path, std::io::Error::other(error.to_string()));
+                if uncertain { error.with_partial_mutations(both.clone()) } else { error }
+            })?;
+            if let Some((paths, root)) = self.workspace() {
+                for (identity, path, reason) in [
+                    (source_identity.as_str(), source_path.as_path(), "flint_remove"),
+                    (destination_identity.as_str(), destination_path.as_path(), "flint_write"),
+                ] {
+                    if self.identity_is_within(&root, identity) {
+                        self.record_mutation(&paths, &root, path, reason)
+                            .map_err(|e| io_error("redirected rename evidence", path, e)
+                                .with_partial_mutations(both.clone()))?;
+                    }
+                }
+            }
+            if let Some(epoch) = epoch.as_mut() {
+                epoch.close().map_err(|e| io_error("redirected rename", &source_path,
+                    std::io::Error::other(format!("close workspace source mutation epoch: {e:?}")))
+                    .with_partial_mutations(both.clone()))?;
+            }
+            Ok(())
+        })
     }
 
     fn commit_remove_bound(&self, target: &mut FlintBoundFile) -> std::io::Result<()> {
@@ -3458,6 +3710,7 @@ impl FlintHost for CodeDwellerFlintHost {
         stdin: Box<dyn Read + Send>,
         timeout: Option<std::time::Duration>,
         sink: Option<Arc<dyn FlintOutputSink>>,
+        native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
     ) -> Result<HostSpawnOutput, String> {
         let lifecycle = sink.as_ref().map(|observer| {
             let observer = observer.clone();
@@ -3485,7 +3738,14 @@ impl FlintHost for CodeDwellerFlintHost {
             let paths = self
                 .execution_paths()
                 .ok_or_else(|| "Code Dweller paths unavailable for worker execution".to_string())?;
-            spawn_assigned_external_program_with_lifecycle(
+            let pending = native.is_pending();
+            let mut prepare_native = || {
+                #[cfg(windows)]
+                { native.run(|request| self.create_native_redirection_under_lease(request)) }
+                #[cfg(not(windows))]
+                { Ok(()) }
+            };
+            spawn_assigned_program_with_lease_policy(
                 &paths,
                 session_id,
                 authority,
@@ -3499,8 +3759,12 @@ impl FlintHost for CodeDwellerFlintHost {
                 cancel_check,
                 sink,
                 lifecycle,
+                WorkspaceLeasePolicy::Command,
+                pending.then_some(&mut prepare_native as &mut dyn FnMut() -> Result<(), String>),
             )?
         } else {
+            #[cfg(windows)]
+            native.run(|request| self.create_native_redirection(request))?;
             let spawn = || crate::agent_subprocess::spawn_agent_program_blocking_with_sink_identity_and_lifecycle(
                 program,
                 args,
@@ -3905,8 +4169,10 @@ mod f3_tests {
             assert!(output.status.success(), "git {args:?} failed");
         };
         git_run(&["init", "--initial-branch", "main"]);
-        git_run(&["config", "user.email", "t@e.test"]);
-        git_run(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git_run(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "x\n").unwrap();
         git_run(&["add", "-A"]);
         git_run(&["commit", "-m", "initial"]);
@@ -4073,50 +4339,22 @@ mod f3_tests {
         paths: &crate::paths::CodeDwellerPaths,
         run_id: &str,
     ) -> Option<crate::worker_execution::DurableExecutionOwner> {
-        let root = crate::worker_execution::execution_owners_root(paths);
-        let entries = std::fs::read_dir(root).ok()?;
-        for entry in entries.flatten() {
-            if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let bytes = std::fs::read(entry.path()).ok()?;
-            let owner: crate::worker_execution::DurableExecutionOwner =
-                serde_json::from_slice(&bytes).ok()?;
-            if owner.permit.admission.run_session_id == run_id
-                && matches!(
-                    owner.state,
-                    crate::worker_execution::ExecutionOwnershipState::BackgroundOwned { .. }
-                )
-            {
-                return Some(owner);
-            }
-        }
-        None
+        crate::worker_execution::execution_owners_for_run_for_test(paths, run_id)
+            .expect("read synchronized durable background owners")
+            .into_iter()
+            .find(|owner| matches!(owner.state,
+                crate::worker_execution::ExecutionOwnershipState::BackgroundOwned { .. }))
     }
 
     fn foreground_owner_for_run(
         paths: &crate::paths::CodeDwellerPaths,
         run_id: &str,
     ) -> Option<crate::worker_execution::DurableExecutionOwner> {
-        let root = crate::worker_execution::execution_owners_root(paths);
-        let entries = std::fs::read_dir(root).ok()?;
-        for entry in entries.flatten() {
-            if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let bytes = std::fs::read(entry.path()).ok()?;
-            let owner: crate::worker_execution::DurableExecutionOwner =
-                serde_json::from_slice(&bytes).ok()?;
-            if owner.permit.admission.run_session_id == run_id
-                && matches!(
-                    owner.state,
-                    crate::worker_execution::ExecutionOwnershipState::ForegroundOwned { .. }
-                )
-            {
-                return Some(owner);
-            }
-        }
-        None
+        crate::worker_execution::execution_owners_for_run_for_test(paths, run_id)
+            .expect("read synchronized durable foreground owners")
+            .into_iter()
+            .find(|owner| matches!(owner.state,
+                crate::worker_execution::ExecutionOwnershipState::ForegroundOwned { .. }))
     }
 
     struct F3122BlockedLaunch {
@@ -4381,9 +4619,16 @@ mod f3_tests {
         let output = git.arg("-C").arg(repo).args(["init", "--initial-branch", "main"]).output().unwrap();
         assert!(output.status.success(), "F3-122 git init failed: {}", String::from_utf8_lossy(&output.stderr));
         std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        crate::git_test_fixture::configure_fresh_repo(
+            repo, &[("user.email", "f3-122@example.test"), ("user.name", "F3-122")],
+            |key, value| {
+                let mut git = std::process::Command::new("git");
+                crate::windows_spawn::mark_no_window(&mut git);
+                let output = git.arg("-C").arg(repo).args(["config", key, value]).output().unwrap();
+                assert!(output.status.success(), "F3-122 git config {key}: {}", String::from_utf8_lossy(&output.stderr));
+            },
+        );
         for args in [
-            vec!["config", "user.email", "f3-122@example.test"],
-            vec!["config", "user.name", "F3-122"],
             vec!["add", "-A"],
             vec!["commit", "-m", "seed"],
         ] {
@@ -5271,8 +5516,10 @@ mod f3_tests {
             assert!(output.status.success(), "git {args:?} failed");
         };
         git_run(&["init", "--initial-branch", "main"]);
-        git_run(&["config", "user.email", "t@e.test"]);
-        git_run(&["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { git_run(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "x\n").unwrap();
         git_run(&["add", "-A"]);
         git_run(&["commit", "-m", "initial"]);
@@ -5645,8 +5892,10 @@ mod f3_tests {
             );
         };
         git_run(&["init", "--initial-branch", "main"]);
-        git_run(&["config", "user.email", "f3@codedweller.invalid"]);
-        git_run(&["config", "user.name", "Code Dweller F3"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "f3@codedweller.invalid"), ("user.name", "Code Dweller F3")],
+            |key, value| { git_run(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "initial\n").unwrap();
         std::fs::create_dir_all(repo.join("f3-app").join("src")).unwrap();
         std::fs::create_dir_all(repo.join("f3-proc-macro").join("src")).unwrap();
@@ -5773,8 +6022,10 @@ mod tests {
             );
         };
         tracked_git(&["init", "--initial-branch", "main"]);
-        tracked_git(&["config", "user.email", "tracked@e.test"]);
-        tracked_git(&["config", "user.name", "tracked"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &tracked_git_repo, &[("user.email", "tracked@e.test"), ("user.name", "tracked")],
+            |key, value| { tracked_git(&["config", key, value]); },
+        );
         std::fs::write(tracked_git_repo.join("Tracked.txt"), "read-only history\n").unwrap();
         tracked_git(&["add", "Tracked.txt"]);
         tracked_git(&["commit", "-m", "tracked initial"]);
@@ -6214,8 +6465,10 @@ mod tests {
             );
         };
         git_run(&["init", "--initial-branch", "main"]);
-        git_run(&["config", "user.email", "f3-100@codedweller.invalid"]);
-        git_run(&["config", "user.name", "Code Dweller F3-100"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "f3-100@codedweller.invalid"), ("user.name", "Code Dweller F3-100")],
+            |key, value| { git_run(&["config", key, value]); },
+        );
         std::fs::write(repo.join("App.ts"), "initial\n").unwrap();
         git_run(&["add", "App.ts"]);
         git_run(&["commit", "-m", "initial"]);
@@ -7668,8 +7921,10 @@ await child.exited;
             };
             if !repo.join(".git").exists() {
                 git(&["init", "--initial-branch", "main"]);
-                git(&["config", "user.email", "f3-proof@codedweller.invalid"]);
-                git(&["config", "user.name", "Code Dweller F3 Proof"]);
+                crate::git_test_fixture::configure_fresh_repo(
+                    repo, &[("user.email", "f3-proof@codedweller.invalid"), ("user.name", "Code Dweller F3 Proof")],
+                    |key, value| { git(&["config", key, value]); },
+                );
                 std::fs::write(repo.join("anchor.txt"), format!("{label}\n")).unwrap();
                 git(&["add", "anchor.txt"]);
                 git(&["commit", "-m", "f3 bounded proof anchor"]);
@@ -7916,8 +8171,10 @@ await child.exited;
                 );
             };
             git(&["init", "--initial-branch", "main"]);
-            git(&["config", "user.email", "f3-121@codedweller.invalid"]);
-            git(&["config", "user.name", "Code Dweller F3-121"]);
+            crate::git_test_fixture::configure_fresh_repo(
+                repo, &[("user.email", "f3-121@codedweller.invalid"), ("user.name", "Code Dweller F3-121")],
+                |key, value| { git(&["config", key, value]); },
+            );
             std::fs::write(repo.join("anchor.txt"), format!("{label}\n")).unwrap();
             git(&["add", "anchor.txt"]);
             git(&["commit", "-m", "f3-121 anchor"]);
@@ -8491,8 +8748,10 @@ await child.exited;
                 );
             };
             git(&["init", "--initial-branch", "main"]);
-            git(&["config", "user.email", "f3-production-containment@codedweller.invalid"]);
-            git(&["config", "user.name", "Code Dweller F3 Production Containment"]);
+            crate::git_test_fixture::configure_fresh_repo(
+                &production_workspace, &[("user.email", "f3-production-containment@codedweller.invalid"), ("user.name", "Code Dweller F3 Production Containment")],
+                |key, value| { git(&["config", key, value]); },
+            );
             std::fs::write(&production_anchor, "f3-production-containment\n")
                 .expect("write disposable production-containment anchor");
             git(&["add", ".cdw-f3-production-containment-anchor"]);
@@ -9184,8 +9443,10 @@ await child.exited;
             );
         } else {
             git_run(&["init", "--initial-branch", "main"]);
-            git_run(&["config", "user.email", "f3-canary@codedweller.invalid"]);
-            git_run(&["config", "user.name", "Code Dweller F3 Canary"]);
+            crate::git_test_fixture::configure_fresh_repo(
+                &project, &[("user.email", "f3-canary@codedweller.invalid"), ("user.name", "Code Dweller F3 Canary")],
+                |key, value| { git_run(&["config", key, value]); },
+            );
             std::fs::write(&anchor, "f3-canary\n").unwrap();
             git_run(&["add", ".cdw-f3-canary-anchor"]);
             git_run(&["commit", "-m", "f3 canary anchor"]);
@@ -10675,6 +10936,19 @@ mod tests {
             "a denied outside write must not create its target"
         );
 
+        // The destination refusal must precede a different, otherwise permitted
+        // builtin mutation in the selected workspace.
+        let input = fixture.project_b.join("redirect-input.txt");
+        let copied = fixture.project_b.join("redirect-copy.txt");
+        std::fs::write(&input, b"fixture input").unwrap();
+        let command = format!("cp redirect-input.txt redirect-copy.txt > {}", marker.display());
+        let denial = fixture.run(&host, &command)
+            .expect_err("redirection authority must be checked before dispatch")
+            .expect("outside-project refusal remains actionable");
+        assert_actionable_denial(&denial, "write", &marker);
+        assert!(!copied.exists(), "a denied output redirection must prevent builtin mutation");
+        assert!(!marker.exists());
+
         // The recorded denial is what `ask_user` arms, and its identity is
         // recomputed from the same backend-derived facts -- never echoed.
         assert_eq!(
@@ -10690,6 +10964,218 @@ mod tests {
     }
 
     /// A write inside the selected project is unaffected by any of this.
+    #[test]
+    #[cfg(windows)]
+    fn run_command_linked_redirection_preserves_objects_and_checks_every_alias() {
+        use std::io::Read;
+        let fixture = BoundaryFixture::new();
+        let source = fixture.project_b.join("source.txt");
+        let alias = fixture.project_b.join("alias.txt");
+        let outside = fixture.unrelated_a.join("outside.txt");
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        let host = fixture.host("sess-1", &fixture.project_b, &[], Vec::new());
+        let mut old = std::fs::File::open(&source).unwrap();
+        fixture.run(&host, "wc -c alias.txt > source.txt").expect("shared object truncation and publication");
+        assert_eq!(std::fs::read(&source).unwrap(), b"0 alias.txt
+");
+        assert_eq!(std::fs::read(&alias).unwrap(), b"0 alias.txt
+");
+        let mut bytes = Vec::new();
+        old.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"original");
+        drop(old);
+        std::fs::write(&alias, b"linked").unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"linked");
+        fixture.run(&host, "printf x > source.txt 2> alias.txt").expect("one object, distinct output opens");
+        assert_eq!(std::fs::read(&source).unwrap(), b"x");
+        assert_eq!(std::fs::read(&alias).unwrap(), b"x");
+        fixture.run(&host, "printf y >> alias.txt").expect("append through any linked name");
+        assert_eq!(std::fs::read(&source).unwrap(), b"xy");
+        assert_eq!(std::fs::read(&alias).unwrap(), b"xy");
+        assert_eq!(std::fs::read_dir(fixture.paths.cache.join("tool-loop").join("transactions")).unwrap().count(), 0);
+
+        let failed = crate::flint::execute_with_deadline("false > source.txt",
+            &fixture.project_b, &fixture.paths.config, &[], &host, None,
+            Some(Duration::from_secs(30))).unwrap();
+        assert_eq!(failed.shell_exit_code, 1);
+        assert_eq!(std::fs::read(&source).unwrap(), b"");
+        assert_eq!(std::fs::read(&alias).unwrap(), b"");
+        std::fs::write(&source, b"xy").unwrap();
+        assert_eq!(std::fs::read(&alias).unwrap(), b"xy");
+        std::fs::hard_link(&source, &outside).unwrap();
+        let denial = fixture.run(&host, "printf forbidden > source.txt").expect_err("outside alias requires independent write")
+            .expect("actionable alias denial");
+        assert_actionable_denial(&denial, "write", &outside);
+        for name in [&source, &alias, &outside] {
+            assert_eq!(std::fs::read(name).unwrap(), b"xy");
+        }
+        let authorization = armed_authorization(&fixture.project_b, "sess-1", &denial);
+        let approved = fixture.host("sess-1", &fixture.project_b, &[], vec![authorization]);
+        fixture.run(&approved, "printf approved > source.txt").expect("independently approved outside alias");
+        for name in [&source, &alias, &outside] {
+            assert_eq!(std::fs::read(name).unwrap(), b"approved");
+        }
+        fixture.run(&approved, "printf forbidden > source.txt").expect_err("alias approval cannot be reused");
+        std::fs::remove_file(&outside).unwrap();
+
+        // An ACL that differs from the sibling's inherited ACL must not
+        // be silently replaced with that potentially broader ACL.
+        {
+            use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+            use windows_sys::Win32::Foundation::LocalFree;
+            use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+            use windows_sys::Win32::Security::{
+                ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+                Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
+            };
+            let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL | WRITE_DAC).open(&source).unwrap();
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor = std::ptr::null_mut();
+            let status = unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(), std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut descriptor) };
+            assert_eq!(status, 0);
+            assert!(!dacl.is_null());
+            let status = unsafe { SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null_mut()) };
+            unsafe { LocalFree(descriptor); }
+            assert_eq!(status, 0);
+        }
+        let error = crate::flint::execute_with_deadline("printf forbidden > source.txt",
+            &fixture.project_b, &fixture.paths.config, &[], &host, None,
+            Some(Duration::from_secs(30))).unwrap_err();
+        assert!(error.message.contains("linked replacement would change the original security descriptor"), "{}", error.message);
+        assert_eq!(std::fs::read(&source).unwrap(), b"approved");
+        assert_eq!(std::fs::read(&alias).unwrap(), b"approved");
+        assert_eq!(std::fs::read_dir(&fixture.project_b).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(fixture.paths.cache.join("tool-loop").join("transactions")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn run_command_redirected_source_rename_authorizes_all_three_effects() {
+        use std::io::Read;
+        let fixture = BoundaryFixture::new();
+        let source = fixture.project_b.join("source.txt");
+        let destination = fixture.project_b.join("destination.txt");
+        let host = fixture.host("sess-1", &fixture.project_b, &[], Vec::new());
+        for existing in [false, true] {
+            std::fs::write(&source, b"original source").unwrap();
+            if existing { std::fs::write(&destination, b"original destination").unwrap(); }
+            let mut old_source = std::fs::File::open(&source).unwrap();
+            let mut old_destination = if existing { Some(std::fs::File::open(&destination).unwrap()) } else { None };
+            fixture.run(&host, "mv source.txt destination.txt > source.txt")
+                .expect("journaled redirected source rename");
+            assert!(!source.exists());
+            assert_eq!(std::fs::read(&destination).unwrap(), b"");
+            let mut bytes = Vec::new();
+            old_source.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"original source");
+            if let Some(file) = old_destination.as_mut() {
+                bytes.clear();
+                file.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, b"original destination");
+            }
+            drop(old_source);
+            drop(old_destination);
+            std::fs::remove_file(&destination).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(fixture.paths.cache.join("tool-loop").join("transactions")).unwrap().count(), 0);
+
+        let outside = fixture.unrelated_a.join("outside.txt");
+        std::fs::write(&outside, b"outside sentinel").unwrap();
+        std::fs::write(&source, b"original source").unwrap();
+        let denied = format!("mv source.txt '{}' > source.txt", outside.display());
+        let denial = fixture.run(&host, &denied).expect_err("destination requires its own write grant")
+            .expect("actionable denial");
+        assert_actionable_denial(&denial, "write", &outside);
+        assert_eq!(std::fs::read(&source).unwrap(), b"original source");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside sentinel");
+
+        // A write grant on a source cannot authorize its removal.
+        let host = fixture.host("sess-2", &fixture.project_b, &[], Vec::new());
+        let write = format!("printf x > '{}'", outside.display());
+        let denial = fixture.run(&host, &write).expect_err("outside write denied").expect("actionable denial");
+        let authorization = armed_authorization(&fixture.project_b, "sess-2", &denial);
+        let host = fixture.host("sess-2", &fixture.project_b, &[], vec![authorization]);
+        let denied = format!("mv '{}' destination.txt > '{}'", outside.display(), outside.display());
+        let denial = fixture.run(&host, &denied).expect_err("outside source delete needs its own grant")
+            .expect("actionable delete denial");
+        assert_actionable_denial(&denial, "delete", &outside);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside sentinel");
+        assert!(!destination.exists());
+        fixture.run(&host, &write).expect("denied rename did not consume source write approval");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"x");
+    }
+
+    #[test]
+    fn run_command_descriptor_transitions_preserve_one_shot_and_delete_authority() {
+        let fixture = BoundaryFixture::new();
+        let input = fixture.project_b.join("input.txt");
+        let output = fixture.unrelated_a.join("output.txt");
+        std::fs::write(&input, b"copy-source").unwrap();
+        std::fs::write(&output, b"original").unwrap();
+        let command = format!("cp '{}' '{}' > '{}'", input.display(), output.display(), output.display());
+        let denial = fixture.run(&fixture.host("sess-1", &fixture.project_b, &[], Vec::new()), &command)
+            .expect_err("outside write is not admitted").expect("actionable write denial");
+        let authorization = armed_authorization(&fixture.project_b, "sess-1", &denial);
+        let host = fixture.host("sess-1", &fixture.project_b, &[], vec![authorization]);
+        fixture.run(&host, &command).expect("one authorized physical publication");
+        assert_eq!(std::fs::read(&output).unwrap(), b"copy-source");
+        fixture.run(&host, &command).expect_err("one-shot write cannot be used twice");
+        assert_eq!(std::fs::read(&output).unwrap(), b"copy-source");
+
+        let missing = fixture.unrelated_a.join("missing.txt");
+        let create = format!("printf x > '{}'", missing.display());
+        let denial = fixture.run(&fixture.host("sess-2", &fixture.project_b, &[], Vec::new()), &create)
+            .expect_err("outside write denied").expect("actionable write denial");
+        let authorization = armed_authorization(&fixture.project_b, "sess-2", &denial);
+        let host = fixture.host("sess-2", &fixture.project_b, &[], vec![authorization]);
+        let remove = format!("rm '{}' > '{}'", missing.display(), missing.display());
+        let denial = fixture.run(&host, &remove).expect_err("write approval cannot authorize delete")
+            .expect("actionable delete denial");
+        assert_actionable_denial(&denial, "delete", &missing);
+        assert!(!missing.exists());
+        fixture.run(&host, &create).expect("denied logical delete did not consume write");
+        assert_eq!(std::fs::read(&missing).unwrap(), b"x");
+
+        let original = fixture.project_b.join("old.txt");
+        let replacement = fixture.project_b.join("replacement.txt");
+        std::fs::write(&original, b"old").unwrap();
+        std::fs::write(&replacement, b"new").unwrap();
+        let host = fixture.host("sess-3", &fixture.project_b, &[], Vec::new());
+        let rename = format!("mv '{}' '{}' > '{}'", replacement.display(), original.display(), original.display());
+        fixture.run(&host, &rename).expect("authorized rename onto open destination");
+        assert!(!replacement.exists());
+        assert_eq!(std::fs::read(&original).unwrap(), b"new");
+    }
+
+    #[test]
+    fn run_command_concurrent_appends_preserve_both_suffixes() {
+        let fixture = BoundaryFixture::new();
+        let path = fixture.project_b.join("append.txt");
+        std::fs::write(&path, b"base\n").unwrap();
+        let host = fixture.host("sess-1", &fixture.project_b, &[], Vec::new());
+        let setup = FlintIo::new(&host);
+        CapabilityManifest::load(&fixture.paths.config, &setup).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let workers = ["printf 'one\n' >> append.txt", "printf 'two\n' >> append.txt"]
+                .into_iter().map(|command| {
+                    let start = &start;
+                    let fixture = &fixture;
+                    let host = &host;
+                    threads.spawn(move || {
+                        start.wait();
+                        fixture.run(host, command).expect("authorized append");
+                    })
+                }).collect::<Vec<_>>();
+            for worker in workers { worker.join().unwrap(); }
+        });
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes == b"base\none\ntwo\n" || bytes == b"base\ntwo\none\n", "{bytes:?}");
+    }
+
     #[test]
     fn run_command_write_inside_the_selected_project_succeeds() {
         let fixture = BoundaryFixture::new();
@@ -10748,6 +11234,24 @@ mod tests {
 
         // One host, one authorization, two writes to the same target.
         let host = fixture.host("sess-1", &fixture.project_b, &[], vec![authorization]);
+        // The prepared creation is not a read grant. Denial must not create
+        // the missing leaf or consume the one-shot write approval.
+        let read_command = format!("wc -c '{}' > '{}'", marker.display(), marker.display());
+        let error = crate::flint::execute_with_deadline(
+            &read_command, &fixture.project_b, &fixture.paths.config, &[], &host,
+            None, Some(Duration::from_secs(30)),
+        ).expect_err("a prepared write cannot grant read access");
+        assert_eq!(error.code, crate::flint::FlintErrorCode::IoDenied);
+        assert!(!marker.exists());
+        // Also test an existing physical file: a denied projected read must
+        // never be converted into EOF, nor publish an early truncation.
+        std::fs::write(&marker, b"original outside bytes").unwrap();
+        let error = crate::flint::execute_with_deadline(
+            &read_command, &fixture.project_b, &fixture.paths.config, &[], &host,
+            None, Some(Duration::from_secs(30)),
+        ).expect_err("an existing prepared write cannot grant read access");
+        assert_eq!(error.code, crate::flint::FlintErrorCode::IoDenied);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"original outside bytes");
         fixture
             .run(&host, &command)
             .unwrap_or_else(|payload| panic!("the first authorized write succeeds: {payload:?}"));
@@ -11011,6 +11515,33 @@ mod tests {
         ).expect_err("protected workspace must override even a saved +Write folder");
         assert!(error.message.contains("independently protected workspace"), "{error:?}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        let before = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let command = format!("touch -t 202001020304.05 '{}'", target.display());
+        let error = crate::flint::execute_with_deadline(&command, &fixture.project_b,
+            &fixture.paths.config, &[], &host, None, Some(Duration::from_secs(15)))
+            .expect_err("timestamp mutation must obey the protected boundary");
+        assert!(error.message.contains("independently protected workspace"), "{error:?}");
+        assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap(), before);
+        let allowed = fixture.host("sess-1", &fixture.project_b, &[], Vec::new());
+        let inside = fixture.project_b.join("timestamp.txt");
+        let command = format!("touch -t 202001020304.05 '{}'", inside.display());
+        let created = crate::flint::execute_with_deadline(&command, &fixture.project_b,
+            &fixture.paths.config, &[], &allowed, None, Some(Duration::from_secs(15))).unwrap();
+        assert_eq!(created.shell_exit_code, 0);
+        assert_eq!(std::fs::metadata(&inside).unwrap().len(), 0);
+        std::fs::write(&inside, b"preserved").unwrap();
+        let touched = crate::flint::execute_with_deadline(&command, &fixture.project_b,
+            &fixture.paths.config, &[], &allowed, None, Some(Duration::from_secs(15))).unwrap();
+        assert_eq!(touched.shell_exit_code, 0);
+        let modified = std::fs::metadata(&inside).unwrap().modified().unwrap();
+        assert_eq!(chrono::DateTime::<chrono::Local>::from(modified).format("%Y%m%d%H%M.%S").to_string(), "202001020304.05");
+        assert_eq!(std::fs::read(&inside).unwrap(), b"preserved");
+        let alias = fixture.unrelated_a.join("alias.txt");
+        std::fs::hard_link(&inside, &alias).unwrap();
+        let denied = crate::flint::execute_with_deadline(&command, &fixture.project_b,
+            &fixture.paths.config, &[], &allowed, None, Some(Duration::from_secs(15)));
+        assert!(denied.is_err(), "one name cannot authorize changing an outside hard link");
+        assert_eq!(std::fs::metadata(&alias).unwrap().modified().unwrap(), modified);
     }
 
     #[test]

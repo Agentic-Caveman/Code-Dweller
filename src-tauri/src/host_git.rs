@@ -528,8 +528,10 @@ mod tests {
         let root = temp.path().join("repo");
         fs::create_dir_all(&root).unwrap();
         ordinary_git(&root, &["init", "--initial-branch=main"]);
-        ordinary_git(&root, &["config", "user.email", "test@example.com"]);
-        ordinary_git(&root, &["config", "user.name", "Code Dweller Test"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &root, &[("user.email", "test@example.com"), ("user.name", "Code Dweller Test")],
+            |key, value| { ordinary_git(&root, &["config", key, value]); },
+        );
         fs::write(root.join("tracked.txt"), "tracked\n").unwrap();
         ordinary_git(&root, &["add", "-A"]);
         ordinary_git(&root, &["commit", "-m", "initial"]);

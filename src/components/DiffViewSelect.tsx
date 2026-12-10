@@ -18,6 +18,7 @@ export function DiffViewSelect({
           ? "max-w-full appearance-none rounded-control bg-transparent py-0.5 pl-1 pr-5 text-label uppercase tracking-[0.8px] text-[var(--text-muted)] outline-none hover:text-[var(--text-primary)] focus-visible:ring-1 focus-visible:ring-[var(--mode-accent)]"
           : "w-full appearance-none rounded-lg bg-transparent py-2 pl-9 pr-8 text-body text-[var(--text-secondary)] outline-none hover:bg-white/5 focus-visible:ring-1 focus-visible:ring-[var(--mode-accent)]"}
       >
+        {value === "review" && <option value="review">Reviewed Changes</option>}
         {DIFF_VIEWS.map(({ value: option, label }) => (
           <option key={option} value={option}>{label}</option>
         ))}

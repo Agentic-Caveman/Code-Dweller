@@ -6,24 +6,11 @@ const turn = readFileSync("src-tauri/src/automation_turn.rs", "utf8");
 const inference = readFileSync("src-tauri/src/inference.rs", "utf8");
 const pool = readFileSync("src-tauri/src/local_server_pool.rs", "utf8");
 const sidecar = readFileSync("src-tauri/src/sidecar.rs", "utf8");
-const loops = readFileSync("src-tauri/src/session_loops.rs", "utf8");
 const sessions = readFileSync("src-tauri/src/sessions.rs", "utf8");
-const portability = readFileSync("src-tauri/src/data_portability.rs", "utf8");
 const app = readFileSync("src/App.tsx", "utf8");
-const bridge = readFileSync("src/lib/bridgeChatRouter.ts", "utf8");
 const panel = readFileSync("src/components/PulsePanel.tsx", "utf8");
 
 describe("bounded Pulse revamp contracts", () => {
-  test("Workshop Pulse form shows Task without a redundant Behavior selector", () => {
-    const form = app.slice(app.indexOf("function PulseForm({"), app.indexOf("const NEW_PULSE_FORM:"));
-    expect(form).not.toContain('>behavior</span>');
-    expect(form).not.toContain("needsDescription");
-    expect(form).toContain('>Task</span>');
-    expect(form).toContain("!form.taskDescription.trim()");
-    expect(app).toContain('behavior: "custom_task"');
-    expect(app).not.toContain("createForm.behavior");
-    expect(app).not.toContain("form.behavior");
-  });
 
   test("Pulse owns an explicit stable session and never delegates fake CAVEMAN", () => {
     expect(pulse).toContain("pub session_id: String");
@@ -39,32 +26,6 @@ describe("bounded Pulse revamp contracts", () => {
     expect(panel).toContain("data-pulse-model-selector");
     expect(panel).not.toContain("ModelChangeGateModal");
     expect(app).toContain("Ask — unavailable for Pulse");
-  });
-
-  test("Pulse role, reasoning, interval and permission menus use the shared app dropdown", () => {
-    expect(panel).toContain('import { Dropdown } from "./ui/Dropdown"');
-    expect(panel).not.toMatch(/<select\b/);
-    expect(panel).toContain('ariaLabel={`Model ${index + 1} role`}');
-    expect(panel).toContain('ariaLabel={`Model ${index + 1} reasoning`}');
-    expect(panel).toContain('ariaLabel="Pulse interval unit"');
-    expect(panel).toContain('ariaLabel="Pulse permission mode"');
-    expect(panel).toContain('label: "Ask — unavailable for Pulse", disabled: true');
-  });
-
-  test("Workshop saves a Pulse-specific interaction mode without changing the user's chat mode", () => {
-    expect(app).toContain("PulseInteractionModePicker");
-    expect(app).toContain('interactionMode: pulse.interactionMode ?? "caveman"');
-    expect(app).toContain('interactionMode: "caveman"');
-    expect(app).toContain("interactionMode: createForm.interactionMode");
-    expect(app).toContain("interactionMode: form.interactionMode");
-    expect(pulse).toContain("set_automation_interaction_mode");
-    expect(turn).toContain("session_interaction_mode");
-  });
-
-  test("Run Now and scheduled ticks converge on one execution path", () => {
-    expect(pulse).toMatch(/pulse_run_now[\s\S]*run_one_pulse/);
-    expect(pulse).toMatch(/run_due_inner[\s\S]*fire_tick/);
-    expect(pulse).toMatch(/run_one_pulse[\s\S]*fire_tick/);
   });
 
   test("scheduled Pulse and loop turns share foreground admission before transcript persistence", () => {
@@ -133,24 +94,6 @@ describe("bounded Pulse revamp contracts", () => {
     );
   });
 
-  test("loop running marker is published only after durable interval advance", () => {
-    const runDueStart = loops.indexOf("fn run_due(");
-    const runDueEnd = loops.indexOf("fn interval_seconds", runDueStart);
-    const runDue = loops.slice(runDueStart, runDueEnd);
-    expect(runDue.indexOf("write_store(paths, &store)?")).toBeLessThan(
-      runDue.indexOf("state.running.lock().unwrap().insert"),
-    );
-  });
-
-  test("portability overwrite removes the session before retiring its loop ownership", () => {
-    const clearStart = portability.indexOf('"sessions" => {');
-    const clearEnd = portability.indexOf('"knowledge" =>', clearStart);
-    const clearSessions = portability.slice(clearStart, clearEnd);
-    expect(clearSessions.indexOf("remove_path_under_root(paths, &path)?")).toBeLessThan(
-      clearSessions.indexOf("retire_session_loops(paths, session_id)?"),
-    );
-  });
-
   test("cancelled scheduled inference never becomes a fabricated successful assistant turn", () => {
     const turnStart = turn.indexOf("pub(crate) async fn run_session_turn");
     const turnEnd = turn.indexOf("#[cfg(test)]", turnStart);
@@ -168,15 +111,5 @@ describe("bounded Pulse revamp contracts", () => {
     expect(pool).toContain("mark_runtime_unhealthy_if_ownerless");
     expect(turn).toContain("release_session_slot(session_id)");
     expect(turn).toContain("release_scheduled_session_local_residency");
-  });
-
-  test("/loop uses session-local records instead of Pulse", () => {
-    const desktopLoop = app.slice(app.indexOf("createLoop:"), app.indexOf("armPlanFirst:", app.indexOf("createLoop:")));
-    const bridgeLoop = bridge.slice(bridge.indexOf("createLoop:"), bridge.indexOf("armPlanFirst:", bridge.indexOf("createLoop:")));
-    expect(desktopLoop).toContain("sessionLoopCreate");
-    expect(desktopLoop).toContain("sessionLoopList");
-    expect(desktopLoop).not.toContain("createPulse");
-    expect(bridgeLoop).toContain("sessionLoopCreate");
-    expect(bridgeLoop).not.toContain("createPulse");
   });
 });

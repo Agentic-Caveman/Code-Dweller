@@ -14,7 +14,6 @@ import { addModelDirectory, deleteLocalModel, planFitPrint } from "../ipc/modelC
 import type { MeasuredModelPlacement, ModelGpuInfo, ModelLoadFailure } from "../ipc/modelControl";
 import { WhatsappQrCanvas } from "./messaging/WhatsappQrCanvas";
 import type { MessagingBridgeCard as MessagingBridge, MessagingBridgeId } from "../ipc/messaging";
-import { cancelModelLoad } from "../ipc/sidecar";
 import type { ModelProfile } from "../ipc/sidecar";
 import type { TtsProviderCard as TtsProvider, VoiceInstallProgress } from "../ipc/tts";
 import { useFrontierStore } from "../stores/frontierStore";
@@ -47,10 +46,10 @@ import { useTts } from "../hooks/useTts";
 import { useTtsPlaybackStore } from "../stores/ttsPlaybackStore";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
 import { buildVramMeterRows, vramPanelCopy, isComponentizedPlacement } from "./modelVramProjection";
-import { disabledSplitModes, effectiveAdaptiveRamMode, effectiveSplitMode, MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, parseSpecTypes, resolveKvContext, serializeSpecTypes, SPEC_NGRAM_MOD_DEFAULTS, SPEC_TYPE_LABELS, SPEC_TYPE_NGRAM_MOD, SPEC_TYPE_SELECTABLE } from "./modelControlSettings";
+import { disabledSplitModes, effectiveAdaptiveRamMode, isAdaptivePlacement, RAM_OFFLOAD_POLICIES, RAM_OFFLOAD_LABELS, effectiveSplitMode, MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, parseSpecTypes, placementProfileKey, samePlacementProfile, resolveKvContext, serializeSpecTypes, SPEC_NGRAM_MOD_DEFAULTS, SPEC_TYPE_LABELS, SPEC_TYPE_NGRAM_MOD, SPEC_TYPE_SELECTABLE } from "./modelControlSettings";
 import { OptimizationPanel, RuntimePlacementDetails } from "./mcc/OptimizationPanel";
 import { LlamaMonitorButton } from "./mcc/LlamaServerMonitor";
-import { currentPlacementEvidence, placementLoadLabel, PlacementLoadStatus } from "./mcc/PlacementLoadStatus";
+import { placementLoadLabel, PlacementLoadStatus } from "./mcc/PlacementLoadStatus";
 import { residentProfileNeedsReload } from "./mcc/residentProfile";
 import { placementEvidence, requestPlacementRecalibration, type PlacementEvidence } from "../ipc/placementOptimization";
 import { McpServersSection } from "./McpServersPanel";
@@ -60,7 +59,7 @@ import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel, inf
 import type { FrontierPrice } from "../ipc/frontier";
 import { connectTavily, disconnectTavily, getTavilyState, type TavilyIntegrationState } from "../ipc/tavily";
 import { connectBrave, disconnectBrave, getBraveState, type WebSearchIntegrationState } from "../ipc/webSearch";
-import { dependencyAttributions, type DepAttribution } from "../ipc/deps";
+import { dependencyAttributions, runtimeDownloadTerms, type RuntimeDownloadTerms, type DepAttribution } from "../ipc/deps";
 import { useDependencyInstall, formatDepProgress } from "../hooks/useDependencyInstall";
 import { ProviderLogo } from "./model/ProviderLogo";
 import clineLogo from "../assets/cline.svg";
@@ -134,28 +133,7 @@ const formatErrorMessage = (error: unknown, fallback: string) => {
   return typeof error === "string" ? error : fallback;
 };
 
-interface MccLoadOperation {
-  id: string;
-  cancelled: boolean;
-  dispatched: boolean;
-  settled: boolean;
-}
-
-export async function requestMccLoadCancellation(
-  operation: MccLoadOperation | null,
-  current: () => MccLoadOperation | null,
-  cancel = cancelModelLoad,
-): Promise<void> {
-  if (!operation || operation.cancelled || operation.settled) return;
-  operation.cancelled = true;
-  if (!operation.dispatched) return;
-  // An IPC can arrive before its load command has registered. Retry only
-  // while this exact dispatch owns the MCC load button.
-  while (current() === operation && !operation.settled) {
-    if (await cancel(operation.id).catch(() => false)) return;
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-}
+export { requestMccLoadCancellation } from "../stores/modelControlStore";
 
 export function ModelControlCenter({ onOpenSession }: { onOpenSession?: (sessionId: string) => Promise<void> }) {
   const focusedSessionStore = useFocusedSessionStore();
@@ -385,8 +363,8 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
   const updateProfile = useModelControlStore((store) => store.updateProfile);
   const setOffloadLayers = useModelControlStore((store) => store.setOffloadLayers);
   const setTensorSplitText = useModelControlStore((store) => store.setTensorSplitText);
-  const loadSelectedModel = useModelControlStore((store) => store.loadSelectedModel);
-  const reloadSelectedModel = useModelControlStore((store) => store.reloadSelectedModel);
+  const loadMccModel = useModelControlStore((store) => store.loadMccModel);
+  const cancelLoad = useModelControlStore((store) => store.cancelMccLoad);
   const ejectServer = useModelControlStore((store) => store.ejectServer);
   const activeRuns = useModelControlStore((store) => store.activeRuns);
   const ejectBlocked = useModelControlStore((store) => store.ejectBlocked);
@@ -408,14 +386,13 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
   const updateGenerationParams = focusedStore((store) => store.updateGenerationParams);
   const loadGenerationParamsFromDisk = focusedStore((store) => store.loadGenerationParamsFromDisk);
   const [query, setQuery] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [loadElapsedSeconds, setLoadElapsedSeconds] = useState(0);
-  const [loadEvidence, setLoadEvidence] = useState<PlacementEvidence | null>(null);
-  const [placementRecovery, setPlacementRecovery] = useState<{
-    modelId: string; profile: ModelProfile; nearMiss: NonNullable<PlacementEvidence["nearMiss"]>;
-  } | null>(null);
+  const loadOperation = useModelControlStore((store) => store.mccLoadOperation);
+  const loading = loadOperation !== null;
+  const loadElapsedSeconds = useModelControlStore((store) => store.mccLoadElapsedSeconds);
+  const loadEvidence = useModelControlStore((store) => store.mccLoadEvidence);
+  const placementRecovery = useModelControlStore((store) => store.mccPlacementRecovery);
+  const clearPlacementRecovery = useModelControlStore((store) => store.clearMccPlacementRecovery);
   const [residentPlacementEvidence, setResidentPlacementEvidence] = useState<PlacementEvidence | null>(null);
-  const loadOperationRef = useRef<MccLoadOperation | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [reloadDecisionOpen, setReloadDecisionOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
@@ -549,6 +526,8 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
     return () => clearInterval(timer);
   }, [refreshActiveRuns]);
 
+  // This view only polls the heavyweight hardware snapshot while visible.
+  // The operation and its calibration evidence continue independently.
   useEffect(() => {
     if (!loading) return;
     const pollVram = () => void refresh(true).catch(() => undefined);
@@ -587,7 +566,7 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
   // `layerCount + 1` offload slots.
   const offloadMax = layerCount + 1;
   const gpuLayersMode = profile.gpuLayersMode ?? "manual";
-  const adaptivePlacement = gpuLayersMode === "adaptive";
+  const adaptivePlacement = isAdaptivePlacement(gpuLayersMode);
   const fittingPlacement = gpuLayersMode === "auto" || adaptivePlacement;
   const offloadLayers = gpuLayersMode === "manual"
     ? Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), offloadMax))
@@ -756,8 +735,9 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
     return () => { stopped = true; };
   }, [selected?.id, residentPid, loading]);
   const currentLoadEvidence = loadEvidence?.attempt?.modelId === selected?.id ? loadEvidence : null;
-  const selectedLoadEvidence = loading || !selectedModelLoaded
-    ? currentLoadEvidence : currentLoadEvidence?.attempt?.pid === residentPid
+  const selectedLoadEvidence = loading
+    ? (loadOperation?.modelId === selected?.id ? currentLoadEvidence : null)
+    : !selectedModelLoaded ? currentLoadEvidence : currentLoadEvidence?.attempt?.pid === residentPid
       ? currentLoadEvidence : residentPlacementEvidence?.attempt?.pid === residentPid
         && residentPlacementEvidence?.attempt?.modelId === selected?.id ? residentPlacementEvidence : null;
   const actualAdaptiveLayers = selectedModelLoaded && selectedLoadEvidence?.attempt?.ready
@@ -765,7 +745,7 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
     ? selectedLoadEvidence.attempt.selected?.reduce((sum, layers) => sum + layers, 0) : undefined;
   const displayedOffloadLayers = actualAdaptiveLayers ?? offloadLayers;
   const loadButtonLabel = loading
-    ? placementLoadLabel(selectedLoadEvidence)
+    ? (loadOperation?.modelId !== selected?.id ? "Loading another model" : placementLoadLabel(selectedLoadEvidence))
     : selectedModelLoaded
       ? loadedProfileDirty ? "Reload Model" : "Loaded"
       : "Load Model";
@@ -784,10 +764,6 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
     const result = await ejectServer(selectedResidentServer.serverId, true);
     if (result.orphanProcessRunning || !result.poolRetired) return;
   };
-
-  // Cancel this command, even when it has not yet reserved a server. Retry
-  // only until this dispatch settles if the IPC arrives before registration.
-  const cancelLoad = () => requestMccLoadCancellation(loadOperationRef.current, () => loadOperationRef.current);
 
   // Associated mmproj projector file living next to the selected model, parity
   // with the Electron build's isMmprojCandidate matcher.
@@ -825,90 +801,10 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
   };
 
   const loadResident = async (reloadPolicy: "afterCompletion" | "cancelAffectedAndReload" = "afterCompletion") => {
-    if (loadOperationRef.current || !selected) return;
-    const operation = { id: crypto.randomUUID(), cancelled: false, dispatched: false, settled: false };
-    loadOperationRef.current = operation;
-    const modelId = selected.id;
-    const attemptedProfile = useModelControlStore.getState().profile;
-    const adaptive = attemptedProfile.gpuLayersMode === "adaptive";
-    let loadFailed = false;
-    setPlacementRecovery(null);
-    const startedAt = performance.now();
-    let previousAttemptId: string | null | undefined;
-    let stopped = false;
-    let pollTimer: ReturnType<typeof setTimeout> | undefined;
-    const readAttempt = async () => {
-      if (previousAttemptId === undefined) return null;
-      const evidence = await placementEvidence(modelId);
-      const current = currentPlacementEvidence(evidence, modelId, previousAttemptId);
-      if (current) setLoadEvidence(current);
-      return current;
-    };
-    const poll = async () => {
-      try {
-        if (previousAttemptId !== undefined) {
-          const evidence = await placementEvidence(modelId);
-          if (!stopped) {
-            const current = currentPlacementEvidence(evidence, modelId, previousAttemptId);
-            if (current) setLoadEvidence(current);
-          }
-        }
-      } catch { /* Status retrieval must never prevent model loading. */ }
-      finally {
-        if (!stopped) pollTimer = setTimeout(poll, 500);
-      }
-    };
+    if (!selected || loading) return;
     setReloadDecisionOpen(false);
-    setLoading(true);
-    setLoadEvidence(null);
-    setLoadElapsedSeconds(0);
-    const progressTimer = window.setInterval(() => {
-      setLoadElapsedSeconds(Math.floor((performance.now() - startedAt) / 1000));
-    }, 1000);
-    try {
-      if (adaptive) {
-        // Snapshot the old attempt before invoking load/reload. A new attempt
-        // is authoritative only after its unique ID differs from this receipt.
-        try { previousAttemptId = (await placementEvidence(modelId)).attempt?.id ?? null; }
-        catch { /* Unknown prior identity: show generic loading, not stale evidence. */ }
-      }
-      if (operation.cancelled || useModelControlStore.getState().selectedModelId !== modelId) return;
-      operation.dispatched = true;
-      if (previousAttemptId !== undefined) void poll();
-      // MCC manages only resident runtimes. A null owner must not change any
-      // session or process-default model binding; individual session pickers
-      // send their explicit owner to the same backend load API.
-      if (selectedModelLoaded && loadedProfileDirty) {
-        await reloadSelectedModel(null, reloadPolicy, attemptedProfile, operation.id);
-      } else {
-        await loadSelectedModel(null, attemptedProfile, operation.id);
-      }
+    if (await loadMccModel(selected.id, selectedModelLoaded && loadedProfileDirty, reloadPolicy)) {
       invalidateSessionCatalog();
-    } catch (error) {
-      loadFailed = true;
-      const message = formatErrorMessage(error, "Could not load this model.");
-      if (message.includes("Model load cancelled")) {
-        useModelControlStore.setState({ statusMessage: "Model load cancelled", error: null });
-      } else {
-        useModelControlStore.setState({ error: message });
-      }
-    } finally {
-      operation.settled = true;
-      stopped = true;
-      clearTimeout(pollTimer);
-      // Catch fast completions that happen between polling ticks.
-      if (operation.dispatched) {
-        const evidence = await readAttempt().catch(() => null);
-        const live = useModelControlStore.getState();
-        if (loadFailed && !operation.cancelled && evidence?.attempt?.status === "no_feasible_placement"
-          && evidence.nearMiss && live.selectedModelId === modelId
-          && samePlacementProfile(live.profile, attemptedProfile)) {
-          setPlacementRecovery({ modelId, profile: attemptedProfile, nearMiss: evidence.nearMiss });
-        }
-      }
-      window.clearInterval(progressTimer);
-      loadOperationRef.current = null;
-      setLoading(false);
     }
   };
 
@@ -1025,8 +921,10 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
         key={placementRecovery.modelId}
         modelName={selected.displayName || selected.name}
         profile={placementRecovery.profile}
+        failureStatus={placementRecovery.failureStatus}
+        failureDetail={placementRecovery.failureDetail}
         nearMiss={placementRecovery.nearMiss}
-        onClose={() => setPlacementRecovery(null)}
+        onClose={() => clearPlacementRecovery()}
         onApply={async (patch) => {
           const target = placementRecovery;
           const current = useModelControlStore.getState();
@@ -1039,7 +937,7 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
             throw new Error("Model settings changed. Close this dialog and try loading the model again.");
           }
           updateProfile(patch);
-          setPlacementRecovery(null);
+          clearPlacementRecovery();
           void loadResident();
         }}
       />
@@ -1623,9 +1521,15 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
                     <SelectRow
                       label="GPU Layers"
                       value={gpuLayersMode}
-                      options={["manual", "auto", "adaptive", "all"]}
-                      labels={["Manual count", "Auto-fit", "Adaptive GPU Placement", "All layers"]}
-                      onChange={(gpuLayersMode) => updateProfile({ gpuLayersMode: gpuLayersMode as ModelProfile["gpuLayersMode"], ...(gpuLayersMode !== "adaptive" ? { contextMode: "custom" as const } : {}) })}
+                      options={["manual", "auto", "adaptive", "adaptive_ram", "all"]}
+                      labels={["Manual count", "Auto-fit", "Adaptive GPU Placement", "Adaptive GPU + RAM Placement", "All layers"]}
+                      onChange={(value) => {
+                        const mode = value as ModelProfile["gpuLayersMode"];
+                        updateProfile({ gpuLayersMode: mode,
+                          ...(!isAdaptivePlacement(mode) ? { contextMode: "custom" as const } : {}),
+                          ...(mode === "adaptive_ram" ? { adaptiveRamOffload: true, adaptiveRamMode: effectiveAdaptiveRamMode(profile) === "off" ? "light" as const : effectiveAdaptiveRamMode(profile) }
+                            : gpuLayersMode === "adaptive_ram" ? { adaptiveRamOffload: false, adaptiveRamMode: "off" as const } : {}) });
+                      }}
                       dataKey="gpu-layers-mode"
                     />
                   </div>
@@ -1755,7 +1659,10 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
                 </div>
                 {adaptivePlacement && <SelectRow label="Context selection" value={profile.contextMode ?? "custom"} options={["recommended", "custom"]} labels={["Recommended", "Custom"]} onChange={(value) => updateProfile({ contextMode: value as "recommended" | "custom" })} />}
                 {profile.contextMode === "recommended" && adaptivePlacement ? (
-                  <p data-recommended-context className="mono m-0 text-meta text-[var(--text-secondary)]">Selects a verified full-GPU context without lowering your KV precision. {selectedResidentServer?.effectiveContext ? `Loaded context: ${selectedResidentServer.effectiveContext.toLocaleString()} tokens total.` : "Calculated when loading the model."}</p>
+                  <>
+                    <RecommendedMinimumControl value={profile.recommendedMinContext} perSlot={resolvedKv.mode === "reserved"} onChange={(recommendedMinContext) => updateProfile({ recommendedMinContext })} />
+                    <p data-recommended-context className="mono m-0 text-meta text-[var(--text-secondary)]">Selects a verified context at or above your minimum, without lowering your KV precision. {selectedResidentServer?.effectiveContext ? `Loaded context: ${selectedResidentServer.effectiveContext.toLocaleString()} tokens total.` : "Calculated when loading the model."}</p>
+                  </>
                 ) : <ContextWindowControl
                   value={resolvedKv.mode === "reserved" ? Number(resolvedKv.contextPerSlot) : resolvedKv.totalContext}
                   max={resolvedKv.mode === "reserved" ? Math.max(1, Math.floor(selected.contextLength / resolvedKv.parallel)) : selected.contextLength}
@@ -1811,6 +1718,30 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
                   labels={["Auto", "Enabled", "Disabled"]}
                   onChange={(value) => updateProfile({ pipelineParallelism: value === "auto" ? null : value === "enabled" })}
                 />
+                {selected && (state?.lookupTableArchitectures?.includes(selected.architecture ?? "") || (profile.lookupTablePlacement ?? "auto") !== "auto") && (
+                  <div className="flex flex-col gap-1.5" data-lookup-table-placement>
+                    <SelectRow label="Engram / PLE lookup table" dataKey="lookup-table-placement"
+                      value={profile.lookupTablePlacement ?? "auto"}
+                      options={["auto", "ram", "ssd", "hybrid"]}
+                      labels={["Auto (runtime policy)", "RAM (resident allocation)", "SSD (read on demand)", "Hybrid (bounded row caches)"]}
+                      disabledOptions={state?.lookupTableArchitectures?.includes(selected.architecture ?? "") ? (state?.lookupTableHybridArchitectures?.includes(selected.architecture ?? "") ? [] : ["hybrid"]) : ["ram", "ssd", "hybrid"]}
+                      disabled={loading}
+                      onChange={(value) => updateProfile({ lookupTablePlacement: value as ModelProfile["lookupTablePlacement"] })} />
+                    <p className="m-0 text-meta text-[var(--text-muted)]">Independent of model mmap and layer offload. SSD uses file-backed reads and the OS page cache; RAM allocates the full table in host memory.</p>
+                    {profile.lookupTablePlacement === "hybrid" && <>
+                      {(["lookupCacheRamMib", "lookupCacheGpuMib"] as const).map((key) => <label key={key} className="flex items-center justify-between gap-2 text-meta">
+                        {key === "lookupCacheRamMib" ? "RAM cache payload (MiB)" : "GPU cache payload (MiB)"}
+                        <input type="number" min={0} max={2147483647} step={1} value={profile[key] ?? 0} disabled={loading}
+                          className="w-28 rounded border border-[var(--border)] bg-[var(--bg-base)] px-2 py-1"
+                          onChange={(e) => { const n = Number(e.target.value); if (Number.isInteger(n) && n >= 0 && n <= 2147483647) updateProfile({ [key]: n }); }} />
+                      </label>)}
+                      <p className="m-0 text-meta text-[var(--text-muted)]">Zero disables a tier. The full table remains file-backed. GPU cache uses the first selected dedicated GPU; cache payloads and host indices are included in placement accounting.</p>
+                      {!(profile.lookupCacheRamMib || profile.lookupCacheGpuMib) && <p className="m-0 text-meta text-[var(--status-red)]">Set at least one positive cache budget before loading.</p>}
+                      {!state?.lookupTableHybridArchitectures?.includes(selected.architecture ?? "") && <p className="m-0 text-meta text-[var(--status-red)]">Hybrid lookup is not qualified for this architecture in the installed runtime.</p>}
+                    </>}
+                    {!state?.lookupTableArchitectures?.includes(selected.architecture ?? "") && <p className="m-0 text-meta text-[var(--status-red)]">This runtime does not advertise independent lookup placement for this architecture. Select Auto or install a compatible runtime.</p>}
+                  </div>
+                )}
                 {adaptivePlacement ? <p className="mono m-0 text-meta text-[var(--text-muted)]">Adaptive placement benchmarks GPU layer distribution in Layer mode only. Split Mode is not changed automatically. The pipeline control above is the requested setting; the loaded runtime report shows what took effect. Your manual GPU ratio is preserved.</p> : <TensorSplitControls value={tensorSplit} onChange={setTensorSplitText} />}
                 <div className="my-1 h-px bg-[rgba(231,229,224,0.09)]" />
                 <CollapsibleRow label="Advanced Settings" open={advancedOpen} onToggle={() => setAdvancedOpen((open) => !open)} />
@@ -1923,7 +1854,8 @@ function LocalModelPanel({ onOpenSession }: { onOpenSession?: (sessionId: string
                       <ToggleRow label="Embedding Mode" checked={Boolean(profile.embeddingMode)} onChange={(embeddingMode) => updateProfile({ embeddingMode })} />
                       <SectionLabel>Memory</SectionLabel>
                       <ToggleRow label="Fit to VRAM" checked={Boolean(profile.fit ?? true)} onChange={(fit) => updateProfile({ fit })} />
-                      {adaptivePlacement && <SelectRow label="Offload to RAM" value={effectiveAdaptiveRamMode(profile)} options={["off", "light", "balanced", "aggressive"]} labels={["Full GPU", "Light", "Balanced", "Aggressive"]} onChange={(value) => updateProfile({ adaptiveRamOffload: value !== "off", adaptiveRamMode: value as ModelProfile["adaptiveRamMode"] })} />}
+                      {adaptivePlacement && <SelectRow label={gpuLayersMode === "adaptive_ram" ? "RAM offload policy" : "Offload to RAM"} value={effectiveAdaptiveRamMode(profile)} options={gpuLayersMode === "adaptive_ram" ? RAM_OFFLOAD_POLICIES : ["off", ...RAM_OFFLOAD_POLICIES]} labels={gpuLayersMode === "adaptive_ram" ? RAM_OFFLOAD_LABELS : ["Full GPU", ...RAM_OFFLOAD_LABELS]} onChange={(value) => updateProfile({ adaptiveRamOffload: value !== "off", adaptiveRamMode: value as ModelProfile["adaptiveRamMode"] })} />}
+                      {gpuLayersMode === "adaptive_ram" && <p className="mono m-0 text-meta text-[var(--text-muted)]">Start with partial GPU / RAM placement using the selected offload policy. No full-GPU calibration or failure prerequisite. Uses the same policies as placement recovery.</p>}
                       {!adaptivePlacement && <FieldNumber label="Fit Target (MiB)" value={Number(profile.fitTarget ?? 0)} min={0} max={65536} step={128} onChange={(fitTarget) => updateProfile({ fitTarget: normalizeOptionalInteger(fitTarget, 0) })} />}
                       <ToggleRow label="Prompt Cache" checked={Boolean(profile.cachePrompt ?? true)} onChange={(cachePrompt) => updateProfile({ cachePrompt })} />
                       <FieldNumber label="Cache Reuse Min Chunk" value={Number(profile.cacheReuse ?? 0)} min={0} max={8192} step={16} onChange={(cacheReuse) => updateProfile({ cacheReuse: normalizeOptionalInteger(cacheReuse, 0) })} />
@@ -3423,7 +3355,7 @@ function IntegrationsPanel({
                   description="Code Dweller's patched llama.cpp build for local model inference. Fresh installs ship logic only; this downloads the vetted runtime into app data."
                   downloadLabel="~697 MB download"
                   icon={<Cpu size={15} />}
-                  attribution={depAttributions.find((entry) => entry.component === "llama-runtime")}
+                  attributions={depAttributions.filter((entry) => entry.component === "llama-runtime")}
                 />
                 <ExecutionCapacityIntegrationsCard />
               </div>
@@ -4065,7 +3997,7 @@ function DependencyInstallCard({
   description,
   downloadLabel,
   icon,
-  attribution,
+  attributions = [],
   inUse = false,
 }: {
   componentId: string;
@@ -4073,10 +4005,25 @@ function DependencyInstallCard({
   description: string;
   downloadLabel: string;
   icon: ReactNode;
-  attribution?: DepAttribution;
+  attributions?: DepAttribution[];
   inUse?: boolean;
 }) {
   const dep = useDependencyInstall(componentId);
+  const requiresVendorTerms = componentId === "llama-runtime";
+  const [acceptedVendorTerms, setAcceptedVendorTerms] = useState(false);
+  const [reviewedTerms, setReviewedTerms] = useState<RuntimeDownloadTerms | null>(null);
+  const [termsError, setTermsError] = useState("");
+  const [termsLoading, setTermsLoading] = useState(false);
+  const reviewTerms = async () => {
+    setAcceptedVendorTerms(false);
+    setReviewedTerms(null);
+    setTermsError("");
+    setTermsLoading(true);
+    try { setReviewedTerms(await runtimeDownloadTerms()); }
+    catch (error) { setTermsError(String(error)); }
+    finally { setTermsLoading(false); }
+  };
+  const installBlocked = dep.installing || (requiresVendorTerms && (!acceptedVendorTerms || !reviewedTerms || termsLoading));
   const stateKnown = dep.installed !== null && !dep.stateLoading;
   const tone: Tone = dep.installed === true ? "green" : "muted";
   // Ask whether a newer build is published once the card is actually on screen.
@@ -4088,7 +4035,14 @@ function DependencyInstallCard({
     if (depInstalled === true) void checkUpdate();
   }, [depInstalled, checkUpdate]);
   const handleInstall = () => {
-    void dep.install().catch(() => undefined);
+    if (installBlocked) return;
+    if (requiresVendorTerms) {
+      if (!reviewedTerms) return;
+      setAcceptedVendorTerms(false);
+      void dep.install(reviewedTerms.acceptanceSha256).catch(() => undefined);
+    } else {
+      void dep.install().catch(() => undefined);
+    }
   };
   const handleRemove = () => {
     void dep.uninstall().catch(() => undefined);
@@ -4149,18 +4103,45 @@ function DependencyInstallCard({
               {dep.progress.message ?? "Install failed."}
             </div>
           )}
-          {attribution && <AttributionLine attribution={attribution} />}
+          {componentId === "llama-runtime" && (
+            <p className="mt-2 text-meta text-[var(--text-secondary)]" data-runtime-license-notice="true">
+              The selected runtime may include separately licensed vendor libraries. Review the applicable terms below before installing or upgrading. Their terms apply to those libraries, not to Code Dweller's AGPL-licensed application. NVIDIA redistributables are provided for use with this application's runtime, not as a standalone SDK.
+            </p>
+          )}
+          {attributions.map((entry) => <AttributionLine key={entry.name} attribution={entry} />)}
+          {requiresVendorTerms && (
+            <div className="mt-3 text-meta text-[var(--text-secondary)]" data-runtime-download-terms="true">
+              <SmallButton tone="muted" disabled={dep.installing || termsLoading} onClick={() => void reviewTerms()}>
+                {termsLoading ? "Loading terms..." : reviewedTerms ? "Refresh download terms" : "Review download terms"}
+              </SmallButton>
+              {termsError && <p role="alert" className="mt-2 text-[var(--status-red)]">{termsError}</p>}
+              {reviewedTerms && <>
+                <p className="mono mt-2">{reviewedTerms.lane} / {reviewedTerms.version}</p>
+                <p className="mt-2 whitespace-pre-wrap">{reviewedTerms.agreement}</p>
+                <div className="mt-2 flex flex-wrap gap-2 text-[var(--mode-accent)]">
+                  {reviewedTerms.noticeLinks.map((notice) => (
+                    <button key={notice.url} type="button" className="underline" onClick={() => void openUrl(notice.url).catch(() => undefined)}>{notice.name}</button>
+                  ))}
+                </div>
+                <label className="mt-3 flex items-start gap-2">
+                  <input type="checkbox" checked={acceptedVendorTerms} disabled={dep.installing || termsLoading}
+                    data-runtime-vendor-terms-acceptance="true" onChange={(event) => setAcceptedVendorTerms(event.target.checked)} />
+                  <span>I have reviewed and accept this exact runtime download agreement for the separately licensed vendor libraries.</span>
+                </label>
+              </>}
+            </div>
+          )}
         </div>
         <div className="flex max-w-full shrink-0 flex-wrap gap-1">
           {!stateKnown ? null : dep.installed ? (
             <>
               {dep.updateAvailable && (
-                <SmallButton tone="gold" disabled={dep.installing} onClick={handleInstall}>
+                <SmallButton tone="gold" disabled={installBlocked} onClick={handleInstall}>
                   {dep.installing ? "Upgrading…" : dep.update?.status === "lane-changed" ? "Reinstall" : "Upgrade"}
                 </SmallButton>
               )}
               {!dep.updateAvailable && (
-                <SmallButton tone="muted" disabled={dep.installing} onClick={handleInstall}>
+                <SmallButton tone="muted" disabled={installBlocked} onClick={handleInstall}>
                   {dep.installing ? "Reinstalling…" : "Reinstall"}
                 </SmallButton>
               )}
@@ -4171,7 +4152,7 @@ function DependencyInstallCard({
               )}
             </>
           ) : (
-            <SmallButton tone="gold" disabled={dep.installing} onClick={handleInstall}>
+            <SmallButton tone="gold" disabled={installBlocked} onClick={handleInstall}>
               {dep.installing ? "Installing…" : "Install"}
             </SmallButton>
           )}
@@ -5158,16 +5139,20 @@ function formatRecoveryPci([domain, bus, device, fn]: [number, number, number, n
   return `${hex(domain, 4)}:${hex(bus, 2)}:${hex(device, 2)}.${hex(fn, 1)}`;
 }
 
-export function PlacementRecoveryDialog({ modelName, profile, nearMiss, onClose, onApply }: {
+export function PlacementRecoveryDialog({ modelName, profile, failureStatus, failureDetail, nearMiss, onClose, onApply }: {
   modelName: string;
   profile: ModelProfile;
-  nearMiss: NonNullable<PlacementEvidence["nearMiss"]>;
+  failureStatus: "no_feasible_placement" | "calibration_failed";
+  failureDetail?: string | null;
+  nearMiss: PlacementEvidence["nearMiss"];
   onClose: () => void;
   onApply: (patch: Partial<ModelProfile>) => Promise<void>;
 }) {
   const kv = resolveKvContext(profile);
   const originalContext = kv.mode === "reserved" ? kv.contextPerSlot! : kv.totalContext;
   const [context, setContext] = useState(originalContext);
+  const recommended = profile.contextMode === "recommended";
+  const [minimum, setMinimum] = useState<number | null>(profile.recommendedMinContext ?? null);
   const [cacheTypeK, setK] = useState(profile.cacheTypeK ?? "f16");
   const [cacheTypeV, setV] = useState(profile.cacheTypeV ?? "f16");
   type RamMode = NonNullable<ModelProfile["adaptiveRamMode"]>;
@@ -5177,15 +5162,15 @@ export function PlacementRecoveryDialog({ modelName, profile, nearMiss, onClose,
   const [mmap, setMmap] = useState(originalMmap);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const provenBound = nearMiss.weightBound || nearMiss.actualAllocationBound;
-  const constrainedDevices = nearMiss.devices?.filter(device => device.deficitBytes > 0) ?? [];
+  const provenBound = nearMiss?.weightBound || nearMiss?.actualAllocationBound;
+  const constrainedDevices = nearMiss?.devices?.filter(device => device.deficitBytes > 0) ?? [];
   const overlay = useDismissableOverlay<HTMLDivElement>(true, onClose, { disabled: busy });
   const cacheOptions = (current: string) => {
     const order = ["f16", "q8_0", "q5_1", "q4_0"];
     const index = order.indexOf(current);
     return index < 0 ? [current, ...order] : order.slice(index);
   };
-  const changed = context !== originalContext || cacheTypeK !== (profile.cacheTypeK ?? "f16")
+  const changed = (recommended && minimum !== (profile.recommendedMinContext ?? null)) || context !== originalContext || cacheTypeK !== (profile.cacheTypeK ?? "f16")
     || cacheTypeV !== (profile.cacheTypeV ?? "f16") || ram !== originalRam || mmap !== originalMmap;
   const retry = async () => {
     if (busy || !changed) return;
@@ -5196,7 +5181,9 @@ export function PlacementRecoveryDialog({ modelName, profile, nearMiss, onClose,
         cacheTypeK: ram === "aggressive" ? profile.cacheTypeK ?? "f16" : cacheTypeK,
         cacheTypeV: ram === "aggressive" ? profile.cacheTypeV ?? "f16" : cacheTypeV,
         ...(kv.mode === "reserved" ? { contextPerSlot: ram === "aggressive" ? originalContext : context } : { ctxSize: ram === "aggressive" ? originalContext : context }),
-        contextMode: ram === "aggressive" || context === originalContext ? profile.contextMode ?? "custom" : "custom",
+        contextMode: recommended ? "recommended" : ram === "aggressive" || context === originalContext ? profile.contextMode ?? "custom" : "custom",
+        ...(recommended ? { recommendedMinContext: ram === "aggressive" ? profile.recommendedMinContext ?? null : minimum } : {}),
+        ...(profile.gpuLayersMode === "adaptive_ram" && ram === "off" ? { gpuLayersMode: "adaptive" as const } : {}),
         adaptiveRamOffload: ram !== "off",
         adaptiveRamMode: ram,
         mmap,
@@ -5212,10 +5199,17 @@ export function PlacementRecoveryDialog({ modelName, profile, nearMiss, onClose,
         className="w-[520px] max-w-[calc(100vw-32px)] max-h-[calc(100vh-32px)] overflow-y-auto rounded-surface border border-[var(--glass-border-hi)] bg-[var(--bg-base)] p-6 shadow-[0_24px_80px_rgba(0,0,0,0.45)]">
         <h2 id="placement-recovery-title" className="mb-1 text-title font-bold text-[var(--text-primary)]">Adjust model placement</h2>
         <div className="mono mb-3 text-meta text-[var(--text-muted)]">{modelName}</div>
-        <p className="mb-3 text-body text-[var(--text-secondary)]">Full GPU calibration failed. {nearMiss.deficitBytes > 0 ? `The closest placement is ${provenBound ? "at least" : "estimated to be"} ${formatRecoveryBytes(nearMiss.deficitBytes, provenBound ? "down" : "up")} short of available VRAM.` : "Allocation failed."} Adjust one or more settings and recalibrate.</p>
+        <p className="mb-3 text-body text-[var(--text-secondary)]">
+          {failureStatus === "calibration_failed" ? "Calibration failed without establishing full-GPU feasibility." : "No verified full-GPU placement was found."}{" "}
+          {nearMiss && nearMiss.deficitBytes > 0
+            ? `The closest rejected placement is ${provenBound ? "at least" : "estimated to be"} ${formatRecoveryBytes(nearMiss.deficitBytes, provenBound ? "down" : "up")} short of available VRAM.`
+            : "A VRAM shortfall has not been quantified."}{" "}
+          Adjust one or more settings and recalibrate.
+        </p>
+        {failureDetail && <p className="mb-3 break-words text-meta text-[var(--text-secondary)]">{failureDetail}</p>}
         {!!constrainedDevices.length && (
           <div data-placement-recovery-devices className="mb-5 space-y-1 text-meta text-[var(--text-secondary)]">
-            <div className="font-semibold">{nearMiss.weightBound ? "Model weight requirement" : nearMiss.actualAllocationBound ? "Observed allocation lower bound" : "Estimated allocation"} · constrained GPUs</div>
+            <div className="font-semibold">{nearMiss?.weightBound ? "Model weight requirement" : nearMiss?.actualAllocationBound ? "Observed allocation lower bound" : "Estimated allocation"} · constrained GPUs</div>
             {constrainedDevices.map(device => (
               <div key={device.device} data-placement-recovery-device={device.device} className="mono">
                 <span className="font-semibold">CUDA{device.device}{device.pci ? ` (PCI ${formatRecoveryPci(device.pci)})` : ""}</span>
@@ -5237,15 +5231,17 @@ export function PlacementRecoveryDialog({ modelName, profile, nearMiss, onClose,
               </div>
             </div>
             <div className={ram === "aggressive" ? "pointer-events-none opacity-50" : undefined} inert={ram === "aggressive"}>
-              <div className="mb-2 text-body font-semibold text-[var(--text-primary)]">Reduce model context{kv.mode === "reserved" ? " per slot" : ""}</div>
-              <ContextWindowControl value={context} max={originalContext} onChange={setContext} compact />
+              {recommended ? <RecommendedMinimumControl value={minimum} perSlot={kv.mode === "reserved"} onChange={setMinimum} /> : <>
+                <div className="mb-2 text-body font-semibold text-[var(--text-primary)]">Reduce model context{kv.mode === "reserved" ? " per slot" : ""}</div>
+                <ContextWindowControl value={context} max={originalContext} onChange={setContext} compact />
+              </>}
             </div>
             <ToggleRow label="Use mmap for model weights" checked={mmap} onChange={setMmap} />
           </fieldset>
           <fieldset className="m-0 flex min-w-0 flex-col gap-2 border-0 p-0">
             <legend className="mb-2 text-body font-semibold text-[var(--text-primary)]">Partial RAM offload</legend>
             <ToggleRow label="Offload to RAM" checked={ram !== "off"} onChange={enabled => setRam(enabled ? (originalRam === "off" ? "light" : originalRam) : "off")} />
-            {ram !== "off" && <SelectRow label="RAM offload policy" value={ram} options={["light", "balanced", "aggressive"]} labels={["Light", "Balanced", "Aggressive"]} onChange={value => setRam(value as RamMode)} />}
+            {ram !== "off" && <SelectRow label="RAM offload policy" value={ram} options={RAM_OFFLOAD_POLICIES} labels={RAM_OFFLOAD_LABELS} onChange={value => setRam(value as RamMode)} />}
             <p className="mt-0 mb-0 text-meta text-[var(--text-muted)]">{ram === "off" ? "Off by default. Keep model weights on GPU and adjust cache, context, or mmap above." : ram === "light" ? "Use the least RAM offloading that completes inference." : ram === "balanced" ? "Measure balanced partial offload while preserving your selected cache and context." : "Keep the original context and KV cache while exploring deeper RAM offload."}</p>
           </fieldset>
         </fieldset>
@@ -5256,6 +5252,21 @@ export function PlacementRecoveryDialog({ modelName, profile, nearMiss, onClose,
         </div>
       </div>
     </div>
+  );
+}
+
+export function RecommendedMinimumControl({ value, perSlot, onChange }: { value?: number | null; perSlot: boolean; onChange: (value: number | null) => void }) {
+  return (
+    <label className="flex items-center justify-between gap-3 text-body text-[var(--text-secondary)]">
+      <span>Minimum context{perSlot ? " per slot" : ""}<span className="block text-meta text-[var(--text-muted)]">Optional ? tokens</span></span>
+      <input data-recommended-min-context aria-label={perSlot ? "Minimum context per slot" : "Minimum context"} type="number" min={1} max={2147483647} step={1} placeholder="Automatic"
+        value={value ?? ""} onChange={(event) => {
+          const raw = event.currentTarget.value;
+          if (raw === "") onChange(null);
+          else { const n = Number(raw); if (Number.isInteger(n) && n > 0 && n <= 2147483647) onChange(n); }
+        }}
+        className="h-8 w-[130px] rounded-panel border border-[var(--border)] bg-[rgba(28,28,32,0.75)] px-2 text-right text-body text-[var(--text-primary)] outline-none" />
+    </label>
   );
 }
 
@@ -6078,55 +6089,6 @@ function fitPrintPreloadUnsupportedReason(profile: ModelProfile): string | null 
   }
   return null;
 }
-
-function samePlacementProfile(left: ModelProfile, right: ModelProfile) {
-  return JSON.stringify(placementProfileKey(left)) === JSON.stringify(placementProfileKey(right));
-}
-
-function placementProfileKey(profile: ModelProfile) {
-  return {
-    nGpuLayers: Number(profile.nGpuLayers ?? 0),
-    gpuLayersMode: profile.gpuLayersMode ?? "manual",
-    adaptiveRamOffload: effectiveAdaptiveRamMode(profile) !== "off",
-    adaptiveRamMode: effectiveAdaptiveRamMode(profile),
-    contextMode: profile.contextMode ?? "custom",
-    tensorSplit: profile.tensorSplit ?? null,
-    splitMode: effectiveSplitMode(profile),
-    mainGpu: profile.gpuLayersMode === "adaptive" ? 0 : Number(profile.mainGpu ?? 0),
-    ctxSize: Number(profile.ctxSize ?? 4096),
-    cacheTypeK: profile.cacheTypeK ?? "f16",
-    cacheTypeV: profile.cacheTypeV ?? "f16",
-    batchSize: Number(profile.batchSize ?? 2048),
-    ubatchSize: Number(profile.ubatchSize ?? 512),
-    parallel: Number(profile.parallel ?? profile.parallelSlots ?? 1),
-    kvMode: profile.kvMode ?? "unified",
-    contextPerSlot: Number(profile.contextPerSlot ?? 0),
-    flashAttention: Boolean(profile.flashAttention ?? true),
-    fit: Boolean(profile.fit ?? true),
-    fitTarget: profile.gpuLayersMode === "adaptive" ? 0 : Number(profile.fitTarget ?? 0),
-    pipelineParallelism: profile.pipelineParallelism === undefined ? false : profile.pipelineParallelism,
-    mmproj: profile.mmproj ?? null,
-    embeddingModelId: profile.embeddingModelId ?? null,
-    embeddingMode: Boolean(profile.embeddingMode ?? false),
-    specType: profile.specType ?? "disabled",
-    specDraftModel: profile.specDraftModel ?? null,
-    specDraftNMax: Math.min(20, Math.max(1, Number(profile.specDraftNMax ?? 16))),
-    // Null-preserving, like the launcher: an unset knob is a distinct state
-    // from one that happens to equal llama.cpp's default, so re-planning is
-    // triggered by the user setting it, not by the number it lands on.
-    specNgramModNMatch: profile.specNgramModNMatch ?? null,
-    specNgramModNMin: profile.specNgramModNMin ?? null,
-    specNgramModNMax: profile.specNgramModNMax ?? null,
-    moeCacheMib: profile.moeCacheMib ?? null,
-    nCpuMoe: profile.nCpuMoe ?? null,
-    moeCacheProfile: profile.moeCacheProfile ?? null,
-    moeCacheSlots: profile.moeCacheSlots ?? null,
-    moeCacheMultiGpu: profile.moeCacheMultiGpu ?? false,
-    schedAsyncCpu: profile.schedAsyncCpu ?? false,
-  };
-}
-
-
 
 function formatDate(value: string) {
   const date = new Date(value);

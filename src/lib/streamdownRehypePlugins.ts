@@ -13,7 +13,7 @@ function preserveFileCitations() {
   return (tree: CitationNode) => {
     const visit = (node: CitationNode) => {
       const href = node.properties?.href;
-      const reference = node.tagName === "a" && typeof href === "string" ? parseSourceReference(href) : null;
+      const reference = node.tagName === "a" && typeof href === "string" ? parseSourceReference(href, true) : null;
       if (reference?.path) {
         const location = reference.lineStart === undefined ? "" : `#L${reference.lineStart}-L${reference.lineEnd}`;
         node.properties!.href = `${CITATION_BASE_ORIGIN}/${encodeURIComponent(reference.path + location)}`;

@@ -1734,17 +1734,6 @@ pub(crate) fn git_attributed_files_for_sessions(
     Ok(verified)
 }
 
-fn push_diff_line(output: &mut String, truncated: &mut bool, line: String) {
-    if *truncated {
-        return;
-    }
-    if output.len().saturating_add(line.len()) > MAX_TURN_EDIT_DIFF_BODY_BYTES {
-        *truncated = true;
-        return;
-    }
-    output.push_str(&line);
-}
-
 fn make_diff(
     path: &str,
     before: &[u8],
@@ -1764,30 +1753,20 @@ fn make_diff(
     };
     let old = String::from_utf8_lossy(before);
     let new = String::from_utf8_lossy(after);
-    let mut output = String::new();
-    let mut truncated = false;
-    push_diff_line(
-        &mut output,
-        &mut truncated,
-        format!("--- {old_name}\n+++ {new_name}\n@@\n"),
-    );
-    if before_existed {
-        for line in old.lines() {
-            push_diff_line(&mut output, &mut truncated, format!("-{line}\n"));
-            if truncated {
-                break;
-            }
-        }
+    let old_lines = old.lines().collect::<Vec<_>>();
+    let new_lines = new.lines().collect::<Vec<_>>();
+    let body = crate::tool_semantics::unified_line_diff(&old_lines, &new_lines);
+    if body.is_empty() {
+        return (String::new(), false);
     }
-    if after_existed && !truncated {
-        for line in new.lines() {
-            push_diff_line(&mut output, &mut truncated, format!("+{line}\n"));
-            if truncated {
-                break;
-            }
+    let mut output = format!("--- {old_name}\n+++ {new_name}\n");
+    for line in body.split_inclusive('\n') {
+        if output.len().saturating_add(line.len()) > MAX_TURN_EDIT_DIFF_BODY_BYTES {
+            return (output, true);
         }
+        output.push_str(line);
     }
-    (output, truncated)
+    (output, false)
 }
 
 fn summary_target_without_current_authority(
@@ -4018,6 +3997,33 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(fs::read(&file).unwrap(), b"external");
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn historical_calendar_preview_matches_recorded_net_counts() {
+        let (temp, paths) = test_paths("calendar-preview");
+        let root = temp.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("calendar.html");
+        let before: String = (1..=164).map(|i| format!("<div>line {i}</div>\n")).collect();
+        let after = before.replace("<div>line 80</div>\n<div>line 81</div>\n", "<div>updated</div>\n");
+        write_test_file(&file, before.as_bytes());
+        let context = context_for_test("session-a", "assistant-a", &root);
+        let prepared = prepare_test_operation(&paths, &root, &context, "calendar.html", before.as_bytes(), after.as_bytes());
+        write_test_file(&file, after.as_bytes());
+        finalize_operation(&paths, &prepared, after.as_bytes()).unwrap();
+        let page = read_turn_edit_diff_page(&paths, "session-a", &prepared.evidence_id, "calendar.html", None, None).unwrap();
+        assert!(page.complete);
+        assert!(!page.truncated);
+        assert!(page.diff.contains("@@ -78,6 +78,5 @@"));
+        assert_eq!(page.diff.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++ ")).count(), 1);
+        assert_eq!(page.diff.lines().filter(|l| l.starts_with('-') && !l.starts_with("--- ")).count(), 2);
+        assert!(!page.diff.contains("line 164"));
+        assert!(!page.diff.contains("line 1</div>"));
+        let record = read_record(&paths, &prepared.evidence_id).unwrap();
+        let summary = &record.paths["calendar.html"];
+        assert_eq!(snapshot_line_counts(&paths, &summary.first_before, &summary.last_after).unwrap(), (1, 2));
         let _ = fs::remove_dir_all(temp);
     }
 

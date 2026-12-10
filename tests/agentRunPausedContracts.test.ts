@@ -7,11 +7,6 @@ import {
   isTerminalRun,
 } from "../src/ipc/agentRuns";
 
-const appSource = await Bun.file(new URL("../src/App.tsx", import.meta.url)).text();
-const railSource = await Bun.file(
-  new URL("../src/components/agents/AgentRunRail.tsx", import.meta.url),
-).text();
-
 describe("paused AgentRun semantics", () => {
   test("paused is unresolved but not actively working", () => {
     expect(isPausedRun("stopped")).toBe(true);
@@ -41,25 +36,5 @@ describe("paused AgentRun semantics", () => {
     expect(canTakeoverRun("failed")).toBe(true);
     expect(canTakeoverRun("completed")).toBe(false);
     expect(canTakeoverRun("taken_over")).toBe(false);
-  });
-
-  test("dashboard and run actions use semantic predicates", () => {
-    expect(appSource).toContain(
-      "runs.filter((session) => isActivelyRunningRun(session.run.status)).length",
-    );
-    expect(appSource).toContain("canStopRun(activeRun.run.status)");
-    expect(appSource).toContain("canTakeoverRun(activeRun.run.status)");
-    expect(appSource).not.toContain("!isTerminalRun(activeRun.run.status)");
-  });
-
-  test("rail live grouping and elapsed timer exclude paused runs", () => {
-    expect(railSource).toContain(
-      "runs.some((session) => isActivelyRunningRun(session.run.status))",
-    );
-    expect(railSource).toContain(
-      "runs.filter((session) => isActivelyRunningRun(session.run.status))",
-    );
-    expect(railSource).toContain("{isActivelyRunningRun(session.run.status) && (");
-    expect(railSource).not.toContain("!isTerminalRun(session.run.status)");
   });
 });

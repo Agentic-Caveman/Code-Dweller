@@ -8901,8 +8901,10 @@ mod tests {
             // application Git subprocesses and linked worktrees used by these tests.
             // Never depend on or change the developer's global Git configuration.
             if args.first() == Some(&"init") {
-                git(root, &["config", "--local", "user.name", "T"]);
-                git(root, &["config", "--local", "user.email", "t@t"]);
+                crate::git_test_fixture::configure_fresh_repo(
+                    root, &[("user.name", "T"), ("user.email", "t@t")],
+                    |key, value| { git(root, &["config", "--local", key, value]); },
+                );
             }
             String::from_utf8_lossy(&output.stdout).to_string()
         }
@@ -9176,8 +9178,6 @@ mod tests {
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_support::git(&repo, &["init", "--initial-branch", "feature/foo"]);
-        git_support::git(&repo, &["config", "user.email", "t@t"]);
-        git_support::git(&repo, &["config", "user.name", "T"]);
         git_support::git(&repo, &["config", "core.autocrlf", "false"]);
         git_support::write(&repo, "base.txt", "base\n");
         git_support::commit(&repo, "initial");
@@ -9219,13 +9219,11 @@ mod tests {
         label: &str,
         parent: &str,
         ignored_files: usize,
-    ) -> (TempDir, PathBuf, CodeDwellerPaths, String) {
+    ) -> (crate::worker_environment::PreparationFixtureScope, PathBuf, CodeDwellerPaths, String) {
         let temp = TempDir::new().unwrap();
         let repo = temp.path().join(format!("repo-{label}"));
         std::fs::create_dir_all(&repo).unwrap();
         git_support::git(&repo, &["init", "--initial-branch", "main"]);
-        git_support::git(&repo, &["config", "user.email", "t@t"]);
-        git_support::git(&repo, &["config", "user.name", "T"]);
         git_support::git(&repo, &["config", "core.autocrlf", "false"]);
         git_support::write(&repo, "base.txt", "base\n");
         git_support::write(&repo, ".gitignore", "build/\n");
@@ -9262,7 +9260,7 @@ mod tests {
             panic!("git parent must isolate");
         };
         sessions::set_session_workspace_root_raw(&paths, &run_id, Some(routed)).unwrap();
-        (temp, repo, paths, run_id)
+        (crate::worker_environment::PreparationFixtureScope::new(temp), repo, paths, run_id)
     }
 
     fn spawn_environment_preparation(
@@ -9489,8 +9487,6 @@ mod tests {
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_support::git(&repo, &["init", "--initial-branch", "feature/foo"]);
-        git_support::git(&repo, &["config", "user.email", "t@t"]);
-        git_support::git(&repo, &["config", "user.name", "T"]);
         git_support::git(&repo, &["config", "core.autocrlf", "false"]);
         git_support::write(&repo, "packages/foo/lib.ts", "foo lib\n");
         git_support::write(&repo, "packages/bar/lib.ts", "bar lib\n");
@@ -10170,8 +10166,6 @@ mod tests {
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_support::git(&repo, &["init", "--initial-branch", "feature/foo"]);
-        git_support::git(&repo, &["config", "user.email", "t@t"]);
-        git_support::git(&repo, &["config", "user.name", "T"]);
         git_support::git(&repo, &["config", "core.autocrlf", "false"]);
         git_support::write(&repo, "base.txt", "base\n");
         git_support::commit(&repo, "initial");
@@ -11083,8 +11077,6 @@ mod tests {
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_support::git(&repo, &["init", "--initial-branch", "main"]);
-        git_support::git(&repo, &["config", "user.email", "t@t"]);
-        git_support::git(&repo, &["config", "user.name", "T"]);
         git_support::write(&repo, "App.tsx", "committed\n");
         git_support::commit(&repo, "initial");
 
@@ -11159,8 +11151,6 @@ mod tests {
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_support::git(&repo, &["init", "--initial-branch", "feature/foo"]);
-        git_support::git(&repo, &["config", "user.email", "t@t"]);
-        git_support::git(&repo, &["config", "user.name", "T"]);
         git_support::write(&repo, "App.tsx", "committed\n");
         git_support::commit(&repo, "initial");
 
@@ -11238,8 +11228,6 @@ mod tests {
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_support::git(&repo, &["init", "--initial-branch", "feature/foo"]);
-        git_support::git(&repo, &["config", "user.email", "t@t"]);
-        git_support::git(&repo, &["config", "user.name", "T"]);
         git_support::write(&repo, "App.tsx", "committed\n");
         git_support::commit(&repo, "initial");
 
@@ -11311,8 +11299,6 @@ mod tests {
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_support::git(&repo, &["init", "--initial-branch", "feature/foo"]);
-        git_support::git(&repo, &["config", "user.email", "t@t"]);
-        git_support::git(&repo, &["config", "user.name", "T"]);
         git_support::write(&repo, "App.tsx", "committed\n");
         let initial = git_support::commit(&repo, "initial");
 
@@ -17264,8 +17250,6 @@ mod tests {
         let workspace = temp.path().join("repo");
         std::fs::create_dir_all(&workspace).unwrap();
         git_support::git(&workspace, &["init", "--initial-branch", "main"]);
-        git_support::git(&workspace, &["config", "user.email", "t@t"]);
-        git_support::git(&workspace, &["config", "user.name", "T"]);
         git_support::write(&workspace, "base.txt", "base\n");
         git_support::commit(&workspace, "initial");
         let run_id = leased_stopped_run(&paths, &workspace);
@@ -17608,8 +17592,6 @@ mod tests {
         let workspace = temp.path().join("repo");
         std::fs::create_dir_all(&workspace).unwrap();
         git_support::git(&workspace, &["init", "--initial-branch", "main"]);
-        git_support::git(&workspace, &["config", "user.email", "t@t"]);
-        git_support::git(&workspace, &["config", "user.name", "T"]);
         git_support::write(&workspace, "base.txt", "base\n");
         git_support::commit(&workspace, "initial");
         let run_id = leased_stopped_run(&paths, &workspace);
@@ -17708,8 +17690,6 @@ mod tests {
         let workspace = temp.path().join("repo");
         std::fs::create_dir_all(&workspace).unwrap();
         git_support::git(&workspace, &["init", "--initial-branch", "main"]);
-        git_support::git(&workspace, &["config", "user.email", "t@t"]);
-        git_support::git(&workspace, &["config", "user.name", "T"]);
         git_support::write(&workspace, "base.txt", "base\n");
         git_support::commit(&workspace, "initial");
         let run_id = leased_stopped_run(&paths, &workspace);
@@ -17800,8 +17780,6 @@ mod tests {
         let workspace = temp.path().join("repo");
         std::fs::create_dir_all(&workspace).unwrap();
         git_support::git(&workspace, &["init", "--initial-branch", "main"]);
-        git_support::git(&workspace, &["config", "user.email", "t@t"]);
-        git_support::git(&workspace, &["config", "user.name", "T"]);
         git_support::write(&workspace, "base.txt", "base\n");
         git_support::commit(&workspace, "initial");
         let run_id = leased_stopped_run(&paths, &workspace);
@@ -17882,8 +17860,6 @@ mod tests {
         let workspace = temp.path().join("repo");
         std::fs::create_dir_all(&workspace).unwrap();
         git_support::git(&workspace, &["init", "--initial-branch", "main"]);
-        git_support::git(&workspace, &["config", "user.email", "t@t"]);
-        git_support::git(&workspace, &["config", "user.name", "T"]);
         git_support::write(&workspace, "base.txt", "base\n");
         git_support::commit(&workspace, "initial");
         let run_id = leased_stopped_run(&paths, &workspace);
@@ -18240,8 +18216,6 @@ mod tests {
         let workspace = temp.path().join("repo");
         std::fs::create_dir_all(&workspace).unwrap();
         git_support::git(&workspace, &["init", "--initial-branch", "main"]);
-        git_support::git(&workspace, &["config", "user.email", "t@t"]);
-        git_support::git(&workspace, &["config", "user.name", "T"]);
         git_support::write(&workspace, "base.txt", "base\n");
         git_support::commit(&workspace, "initial");
         let run_id = leased_stopped_run(&paths, &workspace);
@@ -21875,8 +21849,10 @@ mod run_detail_p93_tests {
         let repo = temp.path().join("parent-repo");
         std::fs::create_dir_all(&repo).unwrap();
         p93_git(&repo, &["init", "--initial-branch", "main"]);
-        p93_git(&repo, &["config", "user.email", "t@e.test"]);
-        p93_git(&repo, &["config", "user.name", "t"]);
+        crate::git_test_fixture::configure_fresh_repo(
+            &repo, &[("user.email", "t@e.test"), ("user.name", "t")],
+            |key, value| { p93_git(&repo, &["config", key, value]); },
+        );
         std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
         p93_git(&repo, &["add", "-A"]);
         p93_git(&repo, &["commit", "-m", "seed"]);

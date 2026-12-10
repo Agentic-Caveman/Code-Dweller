@@ -41,11 +41,12 @@ import {
 import type { ExecutionEvent } from "../ipc/executionStream";
 import { gitDiffScopeForSelection, parseGitDiffFiles } from "../lib/gitDiffModel";
 import { isSessionDiffView, type DiffView } from "../lib/diffView";
+import type { DiffReviewTarget } from "../lib/diffReview";
 import { performBranchAction } from "../lib/gitBranchModel";
 import { createRefreshQueue } from "../lib/refreshQueue";
 import { parseSourceReference } from "../lib/sourceReference";
 import { sameWorkspacePath } from "../lib/workspacePathIdentity";
-import { findChatHistoryStore } from "./chatHistoryStore";
+import { findChatHistoryStore, type ChatHistoryStoreHook } from "./chatHistoryStore";
 import { planProjectionForSession, usePlanArtifactStore } from "./planArtifactStore";
 import { absoluteArtifactPath, isDocumentDeliverable, pathIdentity } from "../lib/deliverableArtifacts";
 import { listen } from "@tauri-apps/api/event";
@@ -163,6 +164,8 @@ interface CodeModeStore {
   observedReads: Record<string, ObservedFileRead>;
   diffScope: DiffScope;
   diffView: DiffView;
+  reviewTarget: DiffReviewTarget | null;
+  reviewChanges: (target: DiffReviewTarget) => void;
   setDiffView: (view: DiffView) => void;
   gitCommitOid: string | null;
   gitCommits: GitRecentCommit[];
@@ -435,12 +438,38 @@ export async function adoptBlankCodeModeStore(
   store.setState({ sessionId: normalized });
   codeModeStoresBySession.set(normalized, store);
 
-  if (workspaceRoot && owner.getState().workspaceRoot !== workspaceRoot) {
+  if (workspaceRoot && owner.getState().workspaceSelection === "just_chatting") {
+    await store.getState().loadWorkspace(null);
+  } else if (workspaceRoot && owner.getState().workspaceRoot !== workspaceRoot) {
     await store.getState().setWorkspaceRoot(workspaceRoot);
   }
   if (owner.getState().editPolicy !== editPolicy) {
     await store.getState().setEditPolicy(editPolicy);
   }
+}
+
+/** Resolve the durable owner before any explicit workspace selection. */
+export async function ensureWorkspaceSelectionOwner(
+  chat: ChatHistoryStoreHook,
+  surface: CodeModeStoreHook,
+): Promise<{ sessionId: string; store: CodeModeStoreHook }> {
+  const current = chat.getState().sessionId;
+  const codeOwner = surface.getState().sessionId;
+  if (codeOwner && codeOwner !== current) {
+    throw new Error("The active session changed before workspace selection.");
+  }
+  const sessionId = current ?? await chat.getState().ensureSession();
+  if (chat.getState().sessionId !== sessionId || findChatHistoryStore(sessionId) !== chat) {
+    throw new Error("The active session changed before workspace selection.");
+  }
+  // A session can be minted by another composer action before React's
+  // adoption effect runs. Bind independently of whether chat already has an ID.
+  const registered = findCodeModeStore(sessionId);
+  const store = registered ?? surface;
+  if (store.getState().sessionId !== sessionId || !registered) {
+    await adoptBlankCodeModeStore(store, sessionId);
+  }
+  return { sessionId, store };
 }
 
 /** Drop a deleted session's Code Mode state and registration. */
@@ -529,6 +558,7 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
   observedReads: {},
   diffScope: null,
   diffView: "uncommitted",
+  reviewTarget: null,
   gitCommitOid: null,
   gitCommits: [],
   gitCommitError: null,
@@ -557,11 +587,21 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
     set({ diffScope: scope });
     void get().loadGitDiff(scope);
   },
+  reviewChanges: (target) => {
+    bodyRequests.clear();
+    set((state) => ({
+      reviewTarget: target, diffView: "review", diffScope: null,
+      gitDiffRequestSequence: state.gitDiffRequestSequence + 1,
+      gitDiff: null, gitFileBodies: {}, gitDiffError: null, gitDiffLoading: false,
+    }));
+  },
   setDiffView: (view) => {
+    if (view === "review" && !get().reviewTarget) return;
     if (get().diffView === view) return;
     bodyRequests.clear();
     set((state) => ({
       diffView: view,
+      ...(view === "review" ? {} : { reviewTarget: null }),
       gitDiffRequestSequence: state.gitDiffRequestSequence + 1,
       gitDiff: null,
       gitFileBodies: {},
@@ -715,6 +755,10 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
       if (sourceIdentity !== null && responseIdentity !== sourceIdentity) {
         throw new Error("File changed while loading changes. Refresh the diff to try again.");
       }
+      const indexed = scopePage?.fileIndex?.find((file) => file.path === path);
+      if (!cursor && indexed && indexed.addedLines + indexed.removedLines > 0 && !response.diff.trim()) {
+        throw new Error("The indexed file has changes, but Git returned no patch. Refresh the workspace and retry.");
+      }
       patch({
         pages: [...basePages, response.diff],
         loading: false,
@@ -831,19 +875,23 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
 
   loadWorkspace: async (preferredRoot) => {
     const sessionId = get().sessionId;
-    const sessionEditPolicy = findChatHistoryStore(sessionId)?.getState().editPolicy ?? "ledger";
+    const owner = findChatHistoryStore(sessionId);
+    const sessionEditPolicy = owner?.getState().editPolicy ?? "ledger";
+    const durable = Boolean(sessionId && !sessionId.startsWith("incognito-"));
     set({ loading: true, lastError: null });
     try {
-      if (preferredRoot === null) {
-        // Clear the backend copy too, or the picker reads empty while tools,
-        // planning and the coordinator all still answer with the old folder.
-        if (hasTauriRuntime()) {
+      if (preferredRoot === null || (owner?.getState().workspaceSelection === "just_chatting" && !owner.getState().activeTakeoverRunId)) {
+        // Durable selections are owned by the session record. Hydration must
+        // not issue picker mutations, especially Clear after Just Chatting.
+        // Only the ephemeral compatibility picker still needs an explicit clear.
+        if (!durable && hasTauriRuntime()) {
           await codeModeClearWorkspaceRoot(sessionId).catch(() => undefined);
         }
         if (get().sessionId !== sessionId) {
           set({ loading: false });
           return;
         }
+        bodyRequests.clear();
         set({
           workspaceRoot: null,
           tree: null,
@@ -872,7 +920,7 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
         });
         return;
       }
-      if (preferredRoot && hasTauriRuntime()) {
+      if (!durable && preferredRoot && hasTauriRuntime()) {
         await get().setWorkspaceRoot(preferredRoot, { persistSession: false });
         await get().setEditPolicy(sessionEditPolicy, { persistSession: false });
         set({ loading: false, lastError: null });
@@ -886,8 +934,19 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
       const editPolicy = await codeModeSetEditPolicy(sessionEditPolicy, sessionId).catch(() =>
         codeModeGetEditPolicy(sessionId).catch(() => sessionEditPolicy),
       );
+      if (get().sessionId !== sessionId) return;
       const workspaceRoot = rootState.root ?? null;
+      const unchangedRoot = sameWorkspacePath(get().workspaceRoot, workspaceRoot);
+      if (!unchangedRoot) bodyRequests.clear();
       set({
+        ...(unchangedRoot ? {} : {
+          tree: null, pendingDiffs: [], appliedDiffs: [],
+          activeFilePath: null, activeFileContent: "", activeFilePreview: null,
+          activeFileObservation: null, observedReads: {}, diffScope: null,
+          gitCommitOid: null, gitCommits: [], gitCommitError: null,
+          gitDiff: null, gitFileBodies: {}, diffComments: [], gitDiffError: null,
+          gitStatus: null, gitStatusError: null, gitBranches: null, gitBranchError: null,
+        }),
         workspaceRoot,
         editPolicy,
         dialogAvailable: rootState.dialogAvailable });
@@ -939,9 +998,9 @@ export function createCodeModeStore(initialSessionId: string | null = null): Cod
     const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
       options: { directory: true, multiple: false, title: "Select project" } });
     const path = Array.isArray(picked) ? picked[0] ?? null : picked;
-    if (!path) return null;
-    await get().setWorkspaceRoot(path);
-    return get().workspaceRoot;
+    // Selecting a folder is not a workspace mutation. The caller first binds
+    // the durable session owner, then sets the root on that owner's store.
+    return path;
   },
 
   setWorkspaceRoot: async (path, options = {}) => {

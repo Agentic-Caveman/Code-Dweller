@@ -1,5 +1,5 @@
 use super::{
-    error::{FlintError, FlintErrorCode, IoFailure},
+    error::{FlintError, FlintErrorCode, IoFailure, MutationOperand},
     host::{FlintHost, FlintOutputSink},
 };
 use std::{
@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, Weak,
     },
     thread::ThreadId,
     time::{Duration, Instant},
@@ -20,9 +20,79 @@ use std::{
 const REQUEST_PROCESS_COUNT_LIMIT: u32 = 32;
 const REQUEST_OBSERVED_OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
 
-/// Metadata handle returned by the broker, re-exported so builtin modules can
-/// name it without touching the filesystem API surface themselves.
-pub type FileMetadata = fs::Metadata;
+/// Command-visible metadata. Physical facts stay sourced from an authorized
+/// OS handle. Prepared empty files carry explicit projected size/type/time,
+/// never impersonate a real OS metadata object or supply filesystem authority.
+#[derive(Debug)]
+pub struct FileMetadata {
+    physical: Option<fs::Metadata>,
+    prepared_at: Option<std::time::SystemTime>,
+    directory_record: Option<DirectoryRecordMetadata>,
+}
+impl FileMetadata {
+    pub(super) fn physical(metadata: fs::Metadata) -> Self {
+        Self { physical: Some(metadata), prepared_at: None, directory_record: None }
+    }
+    fn prepared(metadata: Option<fs::Metadata>, at: std::time::SystemTime) -> Self {
+        Self { physical: metadata, prepared_at: Some(at), directory_record: None }
+    }
+    pub fn is_dir(&self) -> bool { self.directory_record.as_ref().map_or_else(|| self.physical.as_ref().is_some_and(|m| m.is_dir()), |r| r.is_dir) }
+    pub fn is_file(&self) -> bool { self.prepared_at.is_some() || self.directory_record.as_ref().map_or_else(|| self.physical.as_ref().is_some_and(|m| m.is_file()), |r| !r.is_dir) }
+    pub fn is_symlink(&self) -> bool { self.physical.as_ref().is_some_and(|m| m.file_type().is_symlink()) }
+    pub fn readonly(&self) -> bool { self.directory_record.as_ref().map_or_else(|| self.physical.as_ref().is_some_and(|m| m.permissions().readonly()), |r| r.readonly) }
+    pub fn len(&self) -> u64 {
+        if self.prepared_at.is_some() { 0 } else { self.directory_record.as_ref().map_or_else(|| self.physical.as_ref().map_or(0, |m| m.len()), |r| r.len) }
+    }
+    pub fn modified(&self) -> io::Result<std::time::SystemTime> {
+        if let Some(record) = &self.directory_record {
+            return record.modified.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "directory record modification time unavailable"));
+        }
+        match self.prepared_at {
+            Some(at) => Ok(at),
+            None => self.physical.as_ref().expect("physical metadata").modified(),
+        }
+    }
+}
+
+/// A data-plane read, not a filesystem capability. Retain the admitted
+/// physical handle for live files; a prepared empty file has an EOF stream.
+/// No temporary pathname, replacement handle, or host permission is created.
+#[derive(Debug)]
+pub struct CommandReadFile {
+    file: Option<fs::File>,
+    metadata: FileMetadata,
+    stdout_alias: bool,
+}
+impl CommandReadFile {
+    pub(super) fn is_stdout_alias(&self) -> bool { self.stdout_alias }
+    pub fn metadata(&self) -> &FileMetadata { &self.metadata }
+    pub(super) fn rewind(&self) -> io::Result<()> {
+        if let Some(file) = &self.file { let mut f = file; f.seek(SeekFrom::Start(0))?; }
+        Ok(())
+    }
+}
+impl Read for &CommandReadFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match &self.file {
+            Some(file) => { let mut file = file; file.read(buffer) }
+            None => Ok(0),
+        }
+    }
+}
+impl Read for CommandReadFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut reader = &*self;
+        reader.read(buffer)
+    }
+}
+
+struct CommandReadEntry {
+    requested: PathBuf,
+    bound: PathBuf,
+    identity: String,
+    data: CommandReadFile,
+}
+
 
 static STAGED_REPLACEMENT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -222,6 +292,12 @@ impl FlintBoundReadTree {
     }
 }
 
+fn runtime_read_error(target: &Path, error: io::Error) -> FlintError {
+    let mut denial = FlintError::runtime(FlintErrorCode::IoDenied, format!("Flint read scope denied {}: {error}", target.display()));
+    denial.read_authority_unavailable = error.get_ref().is_some_and(|cause| cause.is::<super::host::ReadAuthorityUnavailable>());
+    denial
+}
+
 fn collect_copy_tree(
     io: &FlintIo<'_>,
     tree: &FlintBoundReadTree,
@@ -254,6 +330,1046 @@ fn collect_copy_tree(
     Ok(())
 }
 
+/// A directory-entry transaction is distinct from a POSIX open descriptor.
+/// Serialize binding, latest-content acquisition, authorization and promotion
+/// on one canonical entry. A live prepared request retains the coordinator,
+/// so unrelated namespace changes cannot masquerade as a broker promotion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WriteObjectWitness {
+    parent: String,
+    file: Option<String>,
+}
+#[derive(Default)]
+struct WriteEntryState {
+    epoch: u64,
+    current: Option<WriteObjectWitness>,
+    // Retain the latest promoted object while prepared requests refer to
+    // this coordinator. A recycled filesystem ID is not a valid witness.
+    current_handle: Option<fs::File>,
+}
+impl WriteEntryState {
+    fn observe(&mut self, observed: WriteObjectWitness) {
+        if self.current.as_ref().is_some_and(|current| *current != observed) {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.current_handle = None;
+        }
+        self.current = Some(observed);
+    }
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.current = None;
+        self.current_handle = None;
+    }
+}
+type WriteEntry = Arc<Mutex<WriteEntryState>>;
+fn write_entry(identity: &str) -> WriteEntry {
+    static ENTRIES: OnceLock<Mutex<HashMap<String, Weak<Mutex<WriteEntryState>>>>> = OnceLock::new();
+    let mut entries = ENTRIES.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries.retain(|_, entry| entry.strong_count() != 0);
+    if let Some(entry) = entries.get(identity).and_then(Weak::upgrade) { return entry; }
+    let entry = Arc::new(Mutex::new(WriteEntryState::default()));
+    entries.insert(identity.to_owned(), Arc::downgrade(&entry));
+    entry
+}
+
+pub(crate) struct BoundWriteIntent {
+    pub(crate) timestamp: Option<std::time::SystemTime>,
+    truncate: bool,
+    emissions: Vec<(usize, bool, Vec<u8>)>,
+}
+impl BoundWriteIntent {
+    // Only host-authorized transaction code calls this, while it owns the
+    // serialization scope and the current verified target, never beforehand.
+    pub(crate) fn materialize(self, target: &mut FlintBoundFile) -> Result<Vec<u8>, FlintError> {
+        if self.timestamp.is_some() {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "metadata-only mutation requires timestamp-aware host"));
+        }
+        let mut content = if !self.truncate && target.existed() {
+            target.read_contents().map_err(|e| io_error("read for append", target.logical_path(), e))?
+        } else { Vec::new() };
+        let mut offsets = std::collections::BTreeMap::<usize, usize>::new();
+        for (descriptor, append, bytes) in self.emissions {
+            let offset = offsets.entry(descriptor).or_default();
+            let start = if append { content.len() } else { *offset };
+            let end = start.checked_add(bytes.len()).ok_or_else(|| FlintError::runtime(
+                FlintErrorCode::ExecutionFailed, "write output size overflow"))?;
+            if end > content.len() { content.resize(end, 0); }
+            content[start..end].copy_from_slice(&bytes);
+            *offset = end;
+        }
+        Ok(content)
+    }
+}
+
+/// Host-owned mutation scope. The host obtains its workspace lease before
+/// invoking this request, which binds and materializes only under the entry
+/// lock. No caller-supplied full-file append snapshot crosses that boundary.
+pub(crate) struct BoundWriteRequest<'a> {
+    #[cfg(windows)]
+    native_created: Option<Arc<EarlyNativeOutput>>,
+    identity: String,
+    entry: WriteEntry,
+    expected_epoch: Option<u64>,
+    require_single_link: bool,
+    bind: Box<dyn FnOnce() -> Result<FlintBoundFile, FlintError> + 'a>,
+    intent: BoundWriteIntent,
+}
+impl BoundWriteRequest<'_> {
+    pub(crate) fn execute(self, commit: impl FnOnce(&mut FlintBoundFile, BoundWriteIntent) -> Result<(), FlintError>) -> Result<(), FlintError> {
+        let mut entry = self.entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut target = (self.bind)()?;
+        if target.identity() != self.identity {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                "bound write destination changed before publication"));
+        }
+        let observed = target.write_object_witness()
+            .map_err(|e| io_error("identify bound write object", target.logical_path(), e))?;
+        if let Some(epoch) = self.expected_epoch {
+            // Permit another serialized Flint commit on this same entry,
+            // but not an independent replacement, deletion or parent swap.
+            if entry.epoch != epoch || entry.current.as_ref() != Some(&observed) {
+                return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                    "prepared redirection object changed before publication"));
+            }
+        } else {
+            entry.observe(observed);
+        }
+        if self.require_single_link && target.existed() &&
+            file_link_count(&target.file).map_err(|e| io_error("recheck redirection links", target.logical_path(), e))? != 1 {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "redirection acquired unprepared hard-link aliases"));
+        }
+        #[cfg(windows)]
+        if let Some(early) = self.native_created.as_ref() {
+            // Release the ordinary read/write binding before acquiring the
+            // no-write/no-delete guard. The exact object and version are
+            // independently verified again on that guard.
+            drop(target);
+            target = early.lock_unchanged().map_err(|e| io_error("verify native output before publication", &early.path, e))?;
+        }
+        let mut result = commit(&mut target, self.intent);
+        match &mut result {
+            Ok(()) => {
+                // Promotion retains the new file handle. Record that exact
+                // object, not a fresh pathname lookup. If bookkeeping cannot
+                // identify it, invalidate outstanding prepared witnesses.
+                match (target.write_object_witness(), target.file.try_clone()) {
+                    (Ok(witness), Ok(handle)) => {
+                        entry.current = Some(witness);
+                        entry.current_handle = Some(handle);
+                    }
+                    _ => entry.invalidate(),
+                }
+            }
+            Err(error) => {
+                // A host may fail after promotion (journal or evidence).
+                // The retained handle changes only through a broker
+                // promotion. Report such a completed mutation, and never
+                // let uncertain state admit another prepared write.
+                let actual = target.write_object_witness().ok();
+                if actual.as_ref() != entry.current.as_ref() {
+                    if actual.is_some() && !error.partial_mutations.iter().any(|p| p == target.logical_path()) {
+                        error.partial_mutations.push(target.logical_path().to_path_buf());
+                    }
+                    entry.invalidate();
+                }
+            }
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DescriptorDisposition { Pending, Materialized, Detached }
+
+#[derive(Clone)]
+struct DescriptorLocation {
+    path: PathBuf,
+    identity: String,
+    entry: WriteEntry,
+    epoch: u64,
+}
+
+struct DescriptorLifecycle {
+    disposition: DescriptorDisposition,
+    witness: Option<FlintBoundFile>,
+    relocated: Option<DescriptorLocation>,
+    #[cfg(windows)]
+    native_created: Option<Arc<EarlyNativeOutput>>,
+}
+type SharedDescriptor = Arc<Mutex<DescriptorLifecycle>>;
+
+/// An approval is minted by the host for this one newly created descriptor.
+/// It is never supplied by a command or exposed through an IPC argument.
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct NativeRedirectionGrant {
+    pub(crate) scope: Option<(String, String)>,
+    pub(crate) outside: bool,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct NativePlaceholderVersion {
+    pub(crate) object: String,
+    version: crate::tool_loop::FilesystemVersionIdentity,
+    change_time: i64,
+    attributes: u32,
+    security: String,
+}
+
+#[cfg(windows)]
+fn native_placeholder_version(file: &fs::File, parent: &fs::File, name: &OsStr) -> io::Result<NativePlaceholderVersion> {
+    use std::{mem::size_of, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx, FILE_BASIC_INFO, FileBasicInfo};
+    let version = bound_file_version_identity(file)?;
+    if !file.metadata()?.is_file() || bound_handle_is_reparse(file)? || file_link_count(file)? != 1 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "native transaction object is no longer a single-link regular file"));
+    }
+    let mut basic = FILE_BASIC_INFO::default();
+    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo,
+        (&mut basic as *mut FILE_BASIC_INFO).cast(), size_of::<FILE_BASIC_INFO>() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Last-access time is intentionally not compared: the very purpose of
+    // this file is to let a native reader open it. ChangeTime is the actual
+    // NTFS metadata change timestamp, unlike the generic creation timestamp.
+    Ok(NativePlaceholderVersion {
+        object: bound_directory_instance_identity(file)?,
+        version,
+        change_time: basic.ChangeTime,
+        attributes: basic.FileAttributes,
+        security: linked_security_fingerprint(file, parent, name)?,
+    })
+}
+
+#[cfg(windows)]
+struct EarlyNativeOutput {
+    // Attribute-only handle pins the object identity without denying ordinary
+    // native reads, writes, or replacements during the command.
+    pin: fs::File,
+    parent: fs::File,
+    name: OsString,
+    path: PathBuf,
+    bound_path: PathBuf,
+    identity: String,
+    version: NativePlaceholderVersion,
+    grant: NativeRedirectionGrant,
+    journal: Arc<crate::tool_loop::NativePlaceholderLease>,
+}
+
+#[cfg(windows)]
+impl EarlyNativeOutput {
+    fn verify_parent(&self) -> io::Result<()> {
+        let actual = bound_path_for_handle(&self.parent)?.join(&self.name);
+        if super::host::normalize_standalone(&actual.to_string_lossy()) !=
+            super::host::normalize_standalone(&self.bound_path.to_string_lossy()) ||
+            bound_handle_is_reparse(&self.parent)? {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "native output parent changed"));
+        }
+        Ok(())
+    }
+
+    // The final guard denies new data writes and deletes and cannot be
+    // acquired while an incompatible writer/deleter is open. A changed
+    // inode, contents, metadata, security descriptor, or link count is a
+    // conflict, not an invitation to truncate or clean up someone else's file.
+    fn lock_unchanged(&self) -> io::Result<FlintBoundFile> {
+        self.verify_parent()?;
+        let file = open_native_placeholder_guard(&self.parent, &self.name, false)?;
+        let actual = bound_path_for_handle(&file)?;
+        let version = native_placeholder_version(&file, &self.parent, &self.name)?;
+        let changed_path = super::host::normalize_standalone(&actual.to_string_lossy()) !=
+            super::host::normalize_standalone(&self.bound_path.to_string_lossy());
+        let changed_object = bound_directory_instance_identity(&self.pin)? != bound_directory_instance_identity(&file)?;
+        if changed_path || changed_object || version != self.version {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
+                "native output placeholder changed; preserving live file (path={changed_path}, object={changed_object}, version={}, changeTime={}, attributes={}, security={})",
+                version.version != self.version.version, version.change_time != self.version.change_time,
+                version.attributes != self.version.attributes, version.security != self.version.security)));
+        }
+        let mut target = FlintBoundFile::new(file, self.path.clone(), self.bound_path.clone(),
+            self.identity.clone(), Some(self.parent.try_clone()?), Some(self.name.clone()), true, false);
+        target.native_placeholder = Some((self.version.clone(), self.grant.clone(), self.journal.clone()));
+        Ok(target)
+    }
+
+    fn cleanup(&self) -> io::Result<bool> {
+        let removed = match self.lock_unchanged() {
+            Ok(mut target) => { target.remove_transaction_entry()?; true }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        // If preparation had already recorded a stage, leave its durable
+        // evidence for recovery unless the publisher retired it explicitly.
+        self.journal.finish_cleanup()?;
+        Ok(removed)
+    }
+}
+
+/// Prepared descriptors cross the verified launch boundary as typed requests.
+/// The host runs them only after its launch authority and workspace ACLs are ready.
+#[derive(Default)]
+pub(crate) struct NativeLaunchPreparation<'a, 'h> {
+    #[cfg(windows)]
+    requests: Vec<BoundNativeCreateRequest<'a, 'h>>,
+    #[cfg(not(windows))]
+    lifetime: std::marker::PhantomData<(&'a (), &'h ())>,
+    error: Option<FlintError>,
+}
+
+impl NativeLaunchPreparation<'_, '_> {
+    pub(crate) fn is_pending(&self) -> bool {
+        #[cfg(windows)]
+        { !self.requests.is_empty() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn run(&mut self, mut create: impl FnMut(BoundNativeCreateRequest<'_, '_>) -> Result<(), FlintError>) -> Result<(), String> {
+        for request in std::mem::take(&mut self.requests) {
+            if let Err(error) = create(request) {
+                let message = error.message.clone();
+                self.error = Some(error);
+                return Err(message);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_error(&mut self) -> Option<FlintError> { self.error.take() }
+}
+
+#[cfg(windows)]
+pub(crate) struct BoundNativeCreateRequest<'a, 'h> {
+    io: &'a FlintIo<'h>,
+    descriptor: PreparedReadTarget,
+}
+
+#[cfg(windows)]
+impl BoundNativeCreateRequest<'_, '_> {
+    pub(crate) fn execute(self, store: &Path, authorize: impl FnOnce(&FlintBoundFile) -> Result<NativeRedirectionGrant, FlintError>) -> Result<Option<PathBuf>, FlintError> {
+        let descriptor = self.descriptor;
+        if !descriptor.needs_native_creation() { return Ok(None); }
+        let location = descriptor.location();
+        let mut entry = location.entry.lock().unwrap_or_else(|p| p.into_inner());
+        let target = self.io.bind_write_file(&location.path)?;
+        let observed = target.write_object_witness()
+            .map_err(|e| io_error("identify native output", &location.path, e))?;
+        if target.existed() || target.identity() != location.identity ||
+            observed.parent != descriptor.parent_instance || entry.epoch != location.epoch ||
+            entry.current.as_ref() != Some(&observed) {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                format!("native output appeared or changed before creation: {}", location.path.display())));
+        }
+        let grant = authorize(&target)?;
+        let parent = target.parent.as_ref().ok_or_else(|| FlintError::runtime(FlintErrorCode::IoDenied, "native output has no bound parent"))?;
+        let name = target.name.as_deref().ok_or_else(|| FlintError::runtime(FlintErrorCode::IoDenied, "native output has no bound name"))?;
+        let parent = parent.try_clone().map_err(|e| io_error("retain native output parent", &location.path, e))?;
+        let name = name.to_os_string();
+        // FILE_CREATE (not FILE_OPEN_IF or overwrite): if another creator
+        // wins the race after authorization, the kernel refuses this open.
+        let file = open_native_placeholder_guard(&parent, &name, true)
+            .map_err(|e| io_error("create absent native output", &location.path, e))?;
+        let mut created = FlintBoundFile::new(file, target.logical_path.clone(), target.bound_path.clone(),
+            location.identity.clone(), Some(parent), Some(name), true, false);
+        let prepared = (|| -> io::Result<EarlyNativeOutput> {
+            let parent = created.parent.as_ref().expect("created parent");
+            let name = created.name.as_deref().expect("created name");
+            let actual = bound_path_for_handle(&created.file)?;
+            if self.io.identity_of(&actual) != location.identity ||
+                bound_directory_instance_identity(parent)? != descriptor.parent_instance {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "native output creation identity changed"));
+            }
+            let version = native_placeholder_version(&created.file, parent, name)?;
+            if version.version.byte_length != 0 {
+                return Err(io::Error::other("new native placeholder not empty"));
+            }
+            let journal = Arc::new(crate::tool_loop::NativePlaceholderLease::begin(store,
+                NativeRecoveryEntry { path: created.bound_path.clone(), parent: descriptor.parent_instance.clone(), version: version.clone() })?);
+            let pin = open_native_placeholder_pin(parent, name)?;
+            if bound_directory_instance_identity(&pin)? != version.object {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "native output pin changed"));
+            }
+            Ok(EarlyNativeOutput { pin, parent: parent.try_clone()?, name: name.to_os_string(),
+                path: location.path.clone(), bound_path: created.bound_path.clone(), identity: location.identity.clone(),
+                version, grant, journal })
+        })();
+        let early = match prepared {
+            Ok(early) => Arc::new(early),
+            Err(error) => {
+                let mut error = io_error("verify new native output", &location.path, error);
+                // The exclusive creation handle still owns the new empty
+                // object, so this is compensation, not an arbitrary delete.
+                if created.remove_transaction_entry().is_err() {
+                    error.partial_mutations.push(location.path.clone());
+                }
+                return Err(error);
+            }
+        };
+        let retained = early.pin.try_clone().map_err(|e| io_error("retain native output identity", &location.path, e));
+        let retained = match retained {
+            Ok(retained) => retained,
+            Err(mut error) => {
+                if created.remove_transaction_entry().is_err() { error.partial_mutations.push(location.path.clone()); }
+                return Err(error);
+            }
+        };
+        // The kernel owns cleanup until the exact object proof is durable.
+        // Keep the no-write/no-delete guard across the transition. Failure
+        // to clear delete-on-close cannot expose an unjournaled object.
+        if let Err(e) = clear_native_delete_on_close(&created.file) {
+            return Err(io_error("release journaled native output", &location.path, e));
+        }
+        if native_placeholder_version(&created.file, &early.parent, &early.name)
+            .map_err(|e| io_error("recheck released native output", &location.path, e))? != early.version {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "native output version changed on release"));
+        }
+        entry.epoch = entry.epoch.wrapping_add(1);
+        entry.current = Some(WriteObjectWitness { parent: observed.parent, file: Some(early.version.object.clone()) });
+        entry.current_handle = Some(retained);
+        let mut lifecycle = descriptor.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+        lifecycle.relocated = Some(DescriptorLocation { path: location.path.clone(), identity: location.identity,
+            entry: location.entry.clone(), epoch: entry.epoch });
+        lifecycle.native_created = Some(early);
+        // Drop the exclusive creation handle before starting a native child.
+        // Only the attribute-only pin remains.
+        drop(created);
+        Ok(Some(location.path))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct BoundNativeCleanupRequest {
+    descriptor: PreparedReadTarget,
+}
+
+#[cfg(windows)]
+impl BoundNativeCleanupRequest {
+    pub(crate) fn execute(self) -> Result<Option<PathBuf>, FlintError> {
+        let location = self.descriptor.location();
+        let mut entry = location.entry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(early) = self.descriptor.native_created() else { return Ok(None); };
+        let result = early.cleanup().map_err(|e| io_error("clean up unchanged native output", &location.path, e)
+            .with_partial_mutations(vec![location.path.clone()]));
+        // Never let another prepared write mistake an aborted creation for a
+        // successful broker promotion. A replacement from a later epoch is
+        // not ours to invalidate.
+        if entry.epoch == location.epoch { entry.invalidate(); }
+        self.descriptor.lifecycle.lock().unwrap_or_else(|p| p.into_inner()).native_created.take();
+        result.map(|removed| removed.then_some(location.path))
+    }
+}
+
+
+#[cfg(windows)]
+fn enumerate_object_names(target: &FlintBoundFile) -> io::Result<Vec<PathBuf>> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, ERROR_HANDLE_EOF};
+    use windows_sys::Win32::Storage::FileSystem::{FindFirstFileNameW, FindNextFileNameW, FindClose, GetVolumePathNameW};
+    let count = file_link_count(&target.file)?;
+    let version = target.version_identity()?;
+    let path = target.bound_path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let mut volume = vec![0u16; 32768];
+    if unsafe { GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let volume = PathBuf::from(OsString::from_wide(&volume[..volume.iter().position(|&x| x == 0).unwrap_or(volume.len())]));
+    if !volume.is_absolute() || path_is_unsafe(&volume) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot establish hard-link volume root"));
+    }
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    let handle = unsafe { FindFirstFileNameW(path.as_ptr(), 0, &mut length, buffer.as_mut_ptr()) };
+    if handle == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+    struct FindGuard(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for FindGuard { fn drop(&mut self) { unsafe { FindClose(self.0); } } }
+    let _guard = FindGuard(handle);
+    let mut result = Vec::new();
+    loop {
+        let end = buffer.iter().position(|&x| x == 0).ok_or_else(|| io::Error::other("unterminated hard-link name"))?;
+        if buffer.first() != Some(&(b'\\' as u16)) || end < 2 {
+            return Err(io::Error::other("invalid volume-relative hard-link name"));
+        }
+        let name = PathBuf::from(OsString::from_wide(&buffer[1..end]));
+        if name.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe hard-link name"));
+        }
+        let full = volume.join(name);
+        if path_is_unsafe(&full) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe hard-link path")); }
+        result.push(full);
+        if result.len() as u64 > count {
+            return Err(io::Error::other("hard-link set changed during enumeration"));
+        }
+        buffer.fill(0);
+        length = buffer.len() as u32;
+        if unsafe { FindNextFileNameW(handle, &mut length, buffer.as_mut_ptr()) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) { break; }
+            return Err(error);
+        }
+    }
+    if result.len() as u64 != count || target.version_identity()? != version || file_link_count(&target.file)? != count {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "hard-link set could not be established"));
+    }
+    Ok(result)
+}
+
+#[cfg(not(windows))]
+fn enumerate_object_names(_target: &FlintBoundFile) -> io::Result<Vec<PathBuf>> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "complete hard-link enumeration is unavailable on this platform"))
+}
+
+// An alias is not an additional general-purpose command effect. This
+// private binding is callable only from the verified link-group path,
+// and the host independently admits the write to every canonical name.
+fn bind_admitted_object_name(host: &dyn FlintHost, path: &Path) -> Result<FlintBoundFile, FlintError> {
+    let invalid = || FlintError::runtime(FlintErrorCode::IoDenied, "hard-link alias did not resolve to its verified entry");
+    if !path.is_absolute() || path_is_unsafe(path) { return Err(invalid()); }
+    super::policy::gate_redirection_target(super::ast::RedirectionKind::Write, path)?;
+    let requested_identity = host.path_identity(path);
+    host.preview_bound_write(&requested_identity, path).map_err(|e| io_error("authorize hard-link alias", path, e))?;
+    let parent_path = path.parent().ok_or_else(invalid)?;
+    let name = path.file_name().ok_or_else(invalid)?.to_os_string();
+    let parent = open_bound_handle(parent_path, cfg!(windows)).map_err(|e| io_error("bind hard-link parent", path, e))?;
+    let actual_parent = bound_path_for_handle(&parent).map_err(|e| io_error("resolve hard-link parent", path, e))?;
+    if !parent.metadata().map_err(|e| io_error("inspect hard-link parent", path, e))?.is_dir() ||
+        bound_handle_is_reparse(&parent).map_err(|e| io_error("inspect hard-link parent", path, e))? ||
+        host.normalize_path(&actual_parent.to_string_lossy()) != host.normalize_path(&parent_path.to_string_lossy()) {
+        return Err(invalid());
+    }
+    let file = open_write_bound_child_handle(&parent, &name).map_err(|e| io_error("bind hard-link alias", path, e))?;
+    let bound = bound_path_for_handle(&file).map_err(|e| io_error("resolve hard-link alias", path, e))?;
+    let identity = host.path_identity(&bound);
+    if path_is_unsafe(&bound) || identity != requested_identity ||
+        host.normalize_path(&bound.to_string_lossy()) != host.normalize_path(&path.to_string_lossy()) ||
+        !file.metadata().map_err(|e| io_error("inspect hard-link alias", path, e))?.is_file() ||
+        bound_handle_is_reparse(&file).map_err(|e| io_error("inspect hard-link alias", path, e))? {
+        return Err(invalid());
+    }
+    super::policy::gate_redirection_target(super::ast::RedirectionKind::Write, &bound)?;
+    host.preview_bound_write(&identity, path).map_err(|e| io_error("authorize hard-link alias", path, e))?;
+    Ok(FlintBoundFile::new(file, path.to_path_buf(), bound, identity, Some(parent), Some(name), true, false))
+}
+
+struct LinkedEntry {
+    identity: String,
+    path: PathBuf,
+    parent: String,
+    coordinator: WriteEntry,
+    epoch: u64,
+    // Keep the original file and parent identities alive until publication.
+    _bound: FlintBoundFile,
+}
+
+struct LinkedRedirection {
+    names: Vec<LinkedEntry>,
+}
+
+impl LinkedRedirection {
+    fn prepare(host: &dyn FlintHost, original: &FlintBoundFile) -> Result<Option<Arc<Self>>, FlintError> {
+        if !original.existed() { return Ok(None); }
+        let count = file_link_count(&original.file).map_err(|e| io_error("count redirection links", original.logical_path(), e))?;
+        if count == 1 { return Ok(None); }
+        let expected = original.write_object_witness().map_err(|e| io_error("identify linked object", original.logical_path(), e))?;
+        let mut paths = enumerate_object_names(original).map_err(|e| io_error("enumerate complete hard-link set", original.logical_path(), e))?;
+        paths.sort_by_key(|path| host.path_identity(path));
+        let mut names: Vec<LinkedEntry> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let identity = host.path_identity(&path);
+            if names.last().is_some_and(|entry| entry.identity == identity) {
+                return Err(FlintError::runtime(FlintErrorCode::IoDenied, "hard-link enumeration returned a duplicate entry"));
+            }
+            let coordinator = write_entry(&identity);
+            let mut state = coordinator.lock().unwrap_or_else(|p| p.into_inner());
+            let bound = bind_admitted_object_name(host, &path)?;
+            let observed = bound.write_object_witness().map_err(|e| io_error("identify hard-link entry", &path, e))?;
+            if bound.identity() != identity || observed.file != expected.file ||
+                file_link_count(&bound.file).map_err(|e| io_error("count hard-link aliases", &path, e))? != count {
+                return Err(FlintError::runtime(FlintErrorCode::IoDenied, "hard-link object changed before preparation"));
+            }
+            state.observe(observed.clone());
+            let epoch = state.epoch;
+            drop(state);
+            names.push(LinkedEntry { identity, path, parent: observed.parent, coordinator, epoch, _bound: bound });
+        }
+        if names.len() as u64 != count || !names.iter().any(|entry| entry.identity == original.identity()) {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "hard-link membership incomplete"));
+        }
+        Ok(Some(Arc::new(Self { names })))
+    }
+
+    fn paths(&self) -> Vec<PathBuf> { self.names.iter().map(|entry| entry.path.clone()).collect() }
+}
+
+pub(crate) struct BoundLinkedWriteRequest<'a> {
+    host: &'a dyn FlintHost,
+    group: Arc<LinkedRedirection>,
+    intent: BoundWriteIntent,
+}
+
+impl BoundLinkedWriteRequest<'_> {
+    pub(crate) fn execute(self, commit: impl FnOnce(&mut [FlintBoundFile], BoundWriteIntent) -> Result<(), FlintError>) -> Result<(), FlintError> {
+        // All alias entry locks are acquired in the same canonical order.
+        // This coordinates against ordinary single-entry commits and other
+        // linked appends, even across different workspace domains.
+        let mut states = self.group.names.iter().map(|entry|
+            entry.coordinator.lock().unwrap_or_else(|p| p.into_inner())).collect::<Vec<_>>();
+        let mut targets = Vec::with_capacity(states.len());
+        let mut instance = None;
+        for (member, state) in self.group.names.iter().zip(states.iter()) {
+            let bound = bind_admitted_object_name(self.host, &member.path)?;
+            let observed = bound.write_object_witness().map_err(|e| io_error("identify linked publication", &member.path, e))?;
+            if state.epoch != member.epoch || state.current.as_ref() != Some(&observed) ||
+                observed.parent != member.parent || observed.file.is_none() ||
+                instance.as_ref().is_some_and(|prior| Some(prior) != observed.file.as_ref()) {
+                return Err(FlintError::runtime(FlintErrorCode::IoDenied, "prepared hard-link object changed before publication"));
+            }
+            instance = observed.file;
+            targets.push(bound);
+        }
+        let mut actual = enumerate_object_names(&targets[0])
+            .map_err(|e| io_error("recheck complete hard-link set", targets[0].logical_path(), e))?
+            .into_iter().map(|path| self.host.path_identity(&path)).collect::<Vec<_>>();
+        actual.sort();
+        if !actual.iter().map(String::as_str).eq(self.group.names.iter().map(|entry| entry.identity.as_str())) {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "hard-link membership changed before publication"));
+        }
+        let mut result = commit(&mut targets, self.intent);
+        if result.is_ok() {
+            let mut promoted = None;
+            for (target, state) in targets.iter().zip(states.iter_mut()) {
+                match (target.write_object_witness(), target.file.try_clone()) {
+                    (Ok(observed), Ok(handle)) if observed.file.is_some() &&
+                        promoted.as_ref().is_none_or(|id| Some(id) == observed.file.as_ref()) => {
+                        promoted = observed.file.clone();
+                        state.current = Some(observed);
+                        state.current_handle = Some(handle);
+                    }
+                    _ => {
+                        result = Err(FlintError::runtime(FlintErrorCode::ExecutionFailed,
+                            "linked publication committed but common object identity could not be retained")
+                            .with_partial_mutations(self.group.paths()));
+                        break;
+                    }
+                }
+            }
+        }
+        if result.is_err() {
+            // Uncertain or rolled-back publication never admits a later
+            // prepared descriptor on the strength of an old generation.
+            for state in &mut states { state.invalidate(); }
+        }
+        result
+    }
+}
+
+/// Input descriptors retain the exact read-authorized object, not only its
+/// spelling. Holding the handle also prevents reuse of the instance ID.
+#[derive(Clone)]
+pub(super) struct RedirectionInputIdentity {
+    identity: String,
+    instance: Option<String>,
+    _handle: Option<Arc<fs::File>>,
+}
+
+impl RedirectionInputIdentity {
+    pub(super) fn missing(identity: String) -> Self {
+        Self { identity, instance: None, _handle: None }
+    }
+}
+
+/// Non-mutating preparation of one redirection target. Publication must
+/// independently bind and authorize the same filesystem identity.
+pub(super) struct PreparedRedirectionWrite {
+    path: PathBuf,
+    identity: String,
+    existed: bool,
+    bound_path: PathBuf,
+    parent_instance: String,
+    file_instance: Option<String>,
+    opened_at: std::time::SystemTime,
+    entry: WriteEntry,
+    epoch: u64,
+    // Retain the original object and parent until publication; object
+    // identities cannot be recycled while these handles remain live.
+    lifecycle: SharedDescriptor,
+    linked: Option<Arc<LinkedRedirection>>,
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedReadTarget {
+    identity: String,
+    bound_path: PathBuf,
+    parent_instance: String,
+    file_instance: Option<String>,
+    opened_at: std::time::SystemTime,
+    path: PathBuf,
+    truncate: bool,
+    entry: WriteEntry,
+    epoch: u64,
+    lifecycle: SharedDescriptor,
+    linked: Option<Arc<LinkedRedirection>>,
+}
+
+impl PreparedReadTarget {
+    #[cfg(windows)]
+    fn native_created(&self) -> Option<Arc<EarlyNativeOutput>> {
+        self.lifecycle.lock().unwrap_or_else(|p| p.into_inner()).native_created.clone()
+    }
+
+    #[cfg(windows)]
+    fn needs_native_creation(&self) -> bool {
+        let state = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+        state.disposition == DescriptorDisposition::Pending && self.file_instance.is_none() &&
+            state.relocated.is_none() && state.native_created.is_none()
+    }
+
+    fn visible_instance(&self) -> Option<String> {
+        #[cfg(windows)]
+        if let Some(early) = self.native_created() { return Some(early.version.object.clone()); }
+        self.file_instance.clone()
+    }
+
+    fn location(&self) -> DescriptorLocation {
+        self.lifecycle.lock().unwrap_or_else(|p| p.into_inner()).relocated.clone()
+            .unwrap_or_else(|| DescriptorLocation { path: self.path.clone(),
+                identity: self.identity.clone(), entry: self.entry.clone(), epoch: self.epoch })
+    }
+    fn disposition(&self) -> DescriptorDisposition {
+        self.lifecycle.lock().unwrap_or_else(|p| p.into_inner()).disposition
+    }
+    fn projects_empty(&self) -> bool {
+        self.disposition() == DescriptorDisposition::Pending &&
+            (self.truncate || self.file_instance.is_none())
+    }
+    fn verify_witness(&self, target: &FlintBoundFile) -> Result<(), FlintError> {
+        let observed = target.write_object_witness()
+            .map_err(|e| io_error("identify descriptor target", target.logical_path(), e))?;
+        let location = self.location();
+        let entry = location.entry.lock().unwrap_or_else(|p| p.into_inner());
+        if target.identity() != location.identity || entry.epoch != location.epoch ||
+            entry.current.as_ref() != Some(&observed) {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "prepared descriptor object changed before mutation"));
+        }
+        Ok(())
+    }
+    fn transition(&self, disposition: DescriptorDisposition) {
+        if disposition == DescriptorDisposition::Detached {
+            let location = self.location();
+            let mut entry = location.entry.lock().unwrap_or_else(|p| p.into_inner());
+            if entry.epoch == location.epoch { entry.invalidate(); }
+        }
+        let mut state = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+        state.disposition = disposition;
+        state.witness.take();
+        #[cfg(windows)]
+        { state.native_created.take(); }
+    }
+}
+
+impl PreparedRedirectionWrite {
+    pub(super) fn identity(&self) -> &str { &self.identity }
+    pub(super) fn existed(&self) -> bool { self.existed }
+    pub(super) fn same_object(&self, other: &Self) -> bool {
+        match (&self.file_instance, &other.file_instance) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.identity == other.identity && self.parent_instance == other.parent_instance,
+            _ => false,
+        }
+    }
+    pub(super) fn same_link_membership(&self, other: &Self) -> bool {
+        match (&self.linked, &other.linked) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.names.iter().map(|e| (&e.identity, &e.parent, e.epoch))
+                .eq(b.names.iter().map(|e| (&e.identity, &e.parent, e.epoch))),
+            _ => false,
+        }
+    }
+
+    pub(super) fn matches_input(&self, input: &RedirectionInputIdentity) -> bool {
+        match (&self.file_instance, &input.instance) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.identity == input.identity,
+            _ => false,
+        }
+    }
+
+    pub(super) fn read_target(&self, truncate: bool) -> PreparedReadTarget {
+        PreparedReadTarget {
+            identity: self.identity.clone(),
+            bound_path: self.bound_path.clone(),
+            parent_instance: self.parent_instance.clone(),
+            file_instance: self.file_instance.clone(),
+            opened_at: self.opened_at,
+            path: self.path.clone(),
+            truncate,
+            entry: self.entry.clone(),
+            epoch: self.epoch,
+            lifecycle: self.lifecycle.clone(),
+            linked: self.linked.clone(),
+        }
+    }
+}
+
+/// A host-owned two-entry operation. The workspace lease precedes both
+/// entry locks, ordered by identity to avoid AB/BA deadlocks with another
+/// rename. All three effects are independently bound before the host
+/// authorizes the mutation and prepares its durable journal.
+pub(crate) struct BoundRedirectRenameRequest<'a> {
+    source_descriptor: PreparedReadTarget,
+    destination_descriptor: Option<PreparedReadTarget>,
+    destination_identity: String,
+    bind: Box<dyn FnOnce() -> Result<(FlintBoundFile, FlintBoundFile, FlintBoundFile), FlintError> + 'a>,
+}
+
+impl BoundRedirectRenameRequest<'_> {
+    pub(crate) fn execute(self, commit: impl FnOnce(&mut FlintBoundFile, &mut FlintBoundFile, bool) -> Result<(), FlintError>) -> Result<(), FlintError> {
+        let location = self.source_descriptor.location();
+        let destination_entry = write_entry(&self.destination_identity);
+        if location.identity == self.destination_identity {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "redirected rename needs two distinct entries"));
+        }
+        let (mut first, mut second) = if location.identity < self.destination_identity {
+            (location.entry.lock().unwrap_or_else(|p| p.into_inner()),
+                destination_entry.lock().unwrap_or_else(|p| p.into_inner()))
+        } else {
+            (destination_entry.lock().unwrap_or_else(|p| p.into_inner()),
+                location.entry.lock().unwrap_or_else(|p| p.into_inner()))
+        };
+        let (source_state, destination_state) = if location.identity < self.destination_identity {
+            (&mut *first, &mut *second)
+        } else { (&mut *second, &mut *first) };
+        let (source_write, mut source, mut destination) = (self.bind)()?;
+        let witness = |target: &FlintBoundFile| target.write_object_witness()
+            .map_err(|e| io_error("identify redirected rename", target.logical_path(), e));
+        let source_observed = witness(&source)?;
+        let destination_observed = witness(&destination)?;
+        if source.identity() != location.identity || source_write.identity() != location.identity ||
+            destination.identity() != self.destination_identity || source.is_directory() || destination.is_directory() ||
+            witness(&source_write)? != source_observed ||
+            source_state.epoch != location.epoch || source_state.current.as_ref() != Some(&source_observed) {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "redirected rename entry changed before commit"));
+        }
+        if let Some(replaced) = &self.destination_descriptor {
+            let old = replaced.location();
+            if old.identity != self.destination_identity || !Arc::ptr_eq(&old.entry, &destination_entry) ||
+                destination_state.epoch != old.epoch || destination_state.current.as_ref() != Some(&destination_observed) {
+                return Err(FlintError::runtime(FlintErrorCode::IoDenied, "redirected rename destination descriptor changed"));
+            }
+        } else {
+            destination_state.observe(destination_observed);
+        }
+        let truncate = self.source_descriptor.projects_empty();
+        drop(source_write);
+        let result = commit(&mut source, &mut destination, truncate);
+        source_state.invalidate();
+        destination_state.invalidate();
+        if result.is_ok() {
+            match (witness(&destination), destination.file.try_clone()) {
+                (Ok(observed), Ok(handle)) => {
+                    destination_state.current = Some(observed);
+                    destination_state.current_handle = Some(handle);
+                }
+                _ => {
+                    // The physical commit already succeeded. Refuse to
+                    // publish future emissions through an unproven object.
+                    return Err(FlintError::runtime(FlintErrorCode::ExecutionFailed,
+                        "redirected rename committed but descriptor witness could not be retained")
+                        .with_partial_mutations(vec![source.logical_path().to_path_buf(), destination.logical_path().to_path_buf()]));
+                }
+            }
+            let epoch = destination_state.epoch;
+            drop(first);
+            drop(second);
+            if let Some(replaced) = self.destination_descriptor {
+                replaced.transition(DescriptorDisposition::Detached);
+            }
+            let mut state = self.source_descriptor.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+            state.relocated = Some(DescriptorLocation { path: destination.logical_path().to_path_buf(),
+                identity: self.destination_identity, entry: destination_entry, epoch });
+            state.disposition = DescriptorDisposition::Materialized;
+            state.witness.take();
+        }
+        result
+    }
+}
+
+/// Durable proof for a redirected rename journal. A move may change the
+/// object's change/creation timestamp; identity, content and permissions must
+/// still match the recorded object. No arbitrary path can stand in for it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct RenameObjectWitness {
+    pub(crate) version: crate::tool_loop::FilesystemVersionIdentity,
+    pub(crate) sha256: String,
+    pub(crate) readonly: bool,
+    pub(crate) unix_mode: Option<u32>,
+}
+
+impl RenameObjectWitness {
+    pub(crate) fn same_moved(&self, other: &Self) -> bool {
+        self.version.file_id == other.version.file_id &&
+            self.version.byte_length == other.version.byte_length &&
+            self.version.modified == other.version.modified &&
+            self.sha256 == other.sha256 && self.readonly == other.readonly &&
+            self.unix_mode == other.unix_mode
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RenameEntryWitness {
+    pub(crate) path: PathBuf,
+    pub(crate) parent: String,
+    pub(crate) object: Option<RenameObjectWitness>,
+}
+
+impl RenameEntryWitness {
+    pub(crate) fn sibling(&self, name: &OsStr) -> io::Result<Self> {
+        if Path::new(name).components().count() != 1 ||
+            !matches!(Path::new(name).components().next(), Some(std::path::Component::Normal(_))) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid transaction sibling name"));
+        }
+        Ok(Self { path: self.path.with_file_name(name), parent: self.parent.clone(), object: None })
+    }
+    fn bind_parent(&self) -> io::Result<(fs::File, OsString, String)> {
+        // Called only by the trusted transaction broker/recovery code. The
+        // recorded directory instance and spelling must still designate the
+        // same parent; never follow a replacement entry or reparse point.
+        if !self.path.is_absolute() || path_is_unsafe(&self.path) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe transaction entry"));
+        }
+        let parent_path = self.path.parent().ok_or_else(|| io::Error::other("transaction entry has no parent"))?;
+        let name = self.path.file_name().ok_or_else(|| io::Error::other("transaction entry has no name"))?.to_os_string();
+        let parent = open_bound_handle(parent_path, cfg!(windows))?;
+        let actual_parent = bound_path_for_handle(&parent)?;
+        if bound_handle_is_reparse(&parent)? ||
+            !parent.metadata()?.is_dir() ||
+            bound_directory_instance_identity(&parent)? != self.parent ||
+            super::host::normalize_standalone(&actual_parent.to_string_lossy()) != super::host::normalize_standalone(&parent_path.to_string_lossy()) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "transaction parent changed"));
+        }
+        let identity = super::host::normalize_standalone(&self.path.to_string_lossy());
+        Ok((parent, name, identity))
+    }
+
+    pub(crate) fn bind(&self) -> io::Result<FlintBoundFile> {
+        let (parent, name, identity) = self.bind_parent()?;
+        match open_delete_bound_child_handle(&parent, &name) {
+            Ok(file) => {
+                let actual = bound_path_for_handle(&file)?;
+                if bound_handle_is_reparse(&file)? || !file.metadata()?.is_file() ||
+                    super::host::normalize_standalone(&actual.to_string_lossy()) != identity {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "transaction entry changed or is not a regular file"));
+                }
+                Ok(FlintBoundFile::new(file, self.path.clone(), self.path.clone(), identity, Some(parent), Some(name), true, false))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let file = parent.try_clone()?;
+                Ok(FlintBoundFile::new_unbound(file, self.path.clone(), self.path.clone(), identity, Some(parent), Some(name), false, false))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NativeRecoveryEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) parent: String,
+    pub(crate) version: NativePlaceholderVersion,
+}
+
+#[cfg(windows)]
+impl NativeRecoveryEntry {
+    pub(crate) fn bind_guard(&self) -> io::Result<Option<FlintBoundFile>> {
+        let entry = RenameEntryWitness { path: self.path.clone(), parent: self.parent.clone(), object: None };
+        let (parent, name, identity) = entry.bind_parent()?;
+        match open_native_placeholder_guard(&parent, &name, false) {
+            Ok(file) => {
+                let actual = bound_path_for_handle(&file)?;
+                if bound_handle_is_reparse(&file)? || !file.metadata()?.is_file() ||
+                    super::host::normalize_standalone(&actual.to_string_lossy()) != identity {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "native recovery object changed"));
+                }
+                Ok(Some(FlintBoundFile::new(file, self.path.clone(), self.path.clone(), identity,
+                    Some(parent), Some(name), true, false)))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn matches(&self, target: &FlintBoundFile) -> io::Result<bool> {
+        let parent = target.parent.as_ref().ok_or_else(|| io::Error::other("native recovery parent missing"))?;
+        let name = target.name.as_deref().ok_or_else(|| io::Error::other("native recovery name missing"))?;
+        Ok(native_placeholder_version(&target.file, parent, name)? == self.version)
+    }
+
+    pub(crate) fn has_object(&self, target: &FlintBoundFile) -> io::Result<bool> {
+        Ok(bound_directory_instance_identity(&target.file)? == self.version.object)
+    }
+}
+
+fn rename_object_snapshot(file: &mut fs::File) -> io::Result<(RenameObjectWitness, Vec<u8>)> {
+    if file_link_count(file)? != 1 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "redirected rename requires a verified single-link regular file"));
+    }
+    let result = linked_object_snapshot(file)?;
+    if file_link_count(file)? != 1 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "redirected rename acquired hard-link aliases"));
+    }
+    Ok(result)
+}
+
+fn linked_object_snapshot(file: &mut fs::File) -> io::Result<(RenameObjectWitness, Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+    let meta = file.metadata()?;
+    let count = file_link_count(file)?;
+    if !meta.is_file() || bound_handle_is_reparse(file)? || count == 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "transaction requires a verified regular file object"));
+    }
+    let version = bound_file_version_identity(file)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if version != bound_file_version_identity(file)? || file_link_count(file)? != count {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "transaction object changed while snapshotting"));
+    }
+    #[cfg(unix)]
+    let unix_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode())
+    };
+    #[cfg(not(unix))]
+    let unix_mode = None;
+    Ok((RenameObjectWitness {
+        version, sha256: format!("{:x}", Sha256::digest(&bytes)),
+        readonly: meta.permissions().readonly(), unix_mode,
+    }, bytes))
+}
+
+#[cfg(windows)]
+fn file_link_count(file: &fs::File) -> io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks as u64)
+}
+#[cfg(unix)]
+fn file_link_count(file: &fs::File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+#[cfg(not(any(unix, windows)))]
+fn file_link_count(_file: &fs::File) -> io::Result<u64> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "link count unavailable"))
+}
+
 /// A live filesystem object plus the logical spelling used for evidence and
 /// diagnostics. The object, not `logical_path`, is the mutation target.
 pub(crate) struct FlintBoundFile {
@@ -266,6 +1382,8 @@ pub(crate) struct FlintBoundFile {
     existed: bool,
     is_directory: bool,
     target_handle: bool,
+    #[cfg(windows)]
+    native_placeholder: Option<(NativePlaceholderVersion, NativeRedirectionGrant, Arc<crate::tool_loop::NativePlaceholderLease>)>,
 }
 
 /// A fully-written replacement object created relative to the already-bound
@@ -308,6 +1426,8 @@ impl FlintBoundFile {
             existed,
             is_directory,
             target_handle: true,
+            #[cfg(windows)]
+            native_placeholder: None,
         }
     }
 
@@ -355,6 +1475,71 @@ impl FlintBoundFile {
         self.is_directory
     }
 
+    pub(crate) fn create_timestamp_target(&mut self, stamp: std::time::SystemTime) -> Result<(), FlintError> {
+        let counter = STAGED_REPLACEMENT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = OsString::from(format!(".codedweller-{}-{counter}.staged", std::process::id()));
+        let mut stage = self.create_staged_sibling(&name)
+            .map_err(|e| io_error("prepare timestamp target", &self.logical_path, e))?;
+        let result = stage.set_times_synced(stamp).and_then(|_| self.promote_staged_no_replace(&mut stage));
+        if let Err(error) = result {
+            let _ = stage.discard();
+            return Err(io_error("create timestamp target", &self.logical_path, error));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_bound_times(&self, stamp: std::time::SystemTime) -> Result<(), FlintError> {
+        if !self.existed || !self.target_handle {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "timestamp target not bound"));
+        }
+        // In-place metadata changes affect every hard link. Refuse aliases
+        // rather than using one path's grant to mutate another name.
+        if !self.is_directory && file_link_count(&self.file)
+            .map_err(|e| io_error("inspect timestamp links", &self.logical_path, e))? != 1 {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "timestamp target has hard-link aliases"));
+        }
+        self.file.set_times(fs::FileTimes::new().set_modified(stamp).set_accessed(stamp))
+            .map_err(|e| io_error("set file times", &self.logical_path, e))
+    }
+
+    pub(crate) fn is_native_placeholder(&self) -> bool {
+        #[cfg(windows)]
+        { self.native_placeholder.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn native_redirection_grant(&self) -> Option<&NativeRedirectionGrant> {
+        self.native_placeholder.as_ref().map(|(_, grant, _)| grant)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn native_placeholder_lease(&self) -> Option<Arc<crate::tool_loop::NativePlaceholderLease>> {
+        self.native_placeholder.as_ref().map(|(_, _, journal)| journal.clone())
+    }
+
+    #[cfg(windows)]
+    fn retire_native_placeholder(&mut self) -> io::Result<()> {
+        let (version, _, _) = self.native_placeholder.as_ref().ok_or_else(|| io::Error::other("native output guard absent"))?;
+        let parent = self.parent.as_ref().ok_or_else(|| io::Error::other("native output parent absent"))?;
+        let name = self.name.as_deref().ok_or_else(|| io::Error::other("native output name absent"))?;
+        if native_placeholder_version(&self.file, parent, name)? != *version {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "native output changed before publication"));
+        }
+        let empty_binding = parent.try_clone()?;
+        self.remove_transaction_entry()?;
+        // The handle-relative POSIX unlink removes only the guarded object.
+        // Drop that handle and publish the fully staged file with a
+        // non-overwriting rename. A racing creator can win the name, but
+        // can never have its contents replaced by this transaction.
+        self.file = empty_binding;
+        self.existed = false;
+        self.target_handle = false;
+        self.native_placeholder.take();
+        Ok(())
+    }
+
     pub(crate) fn has_target_handle(&self) -> bool {
         self.target_handle
     }
@@ -367,6 +1552,120 @@ impl FlintBoundFile {
         &self,
     ) -> io::Result<crate::tool_loop::FilesystemVersionIdentity> {
         bound_file_version_identity(&self.file)
+    }
+
+    fn write_object_witness(&self) -> io::Result<WriteObjectWitness> {
+        let parent = self.parent.as_ref().ok_or_else(|| io::Error::other("bound write has no parent"))?;
+        Ok(WriteObjectWitness {
+            parent: bound_directory_instance_identity(parent)?,
+            file: if self.existed() { Some(bound_directory_instance_identity(&self.file)?) } else { None },
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn linked_security_fingerprint(&self) -> io::Result<String> {
+        let parent = self.parent.as_ref().ok_or_else(|| io::Error::other("linked security parent missing"))?;
+        let name = self.name.as_deref().ok_or_else(|| io::Error::other("linked security name missing"))?;
+        linked_security_fingerprint(&self.file, parent, name)
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn linked_security_fingerprint(&self) -> io::Result<String> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "linked security verification unavailable"))
+    }
+
+    pub(crate) fn hard_link_count(&self) -> io::Result<u64> {
+        if !self.existed || !self.target_handle { return Ok(0); }
+        file_link_count(&self.file)
+    }
+
+    pub(crate) fn linked_names(&self) -> io::Result<Vec<PathBuf>> {
+        enumerate_object_names(self)
+    }
+
+    pub(crate) fn linked_snapshot(&mut self) -> io::Result<RenameEntryWitness> {
+        let parent = self.parent.as_ref().ok_or_else(|| io::Error::other("linked entry has no parent"))?;
+        let object = if self.existed {
+            if !self.target_handle || self.is_directory {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "linked entry has no regular file handle"));
+            }
+            Some(linked_object_snapshot(&mut self.file)?.0)
+        } else { None };
+        Ok(RenameEntryWitness { path: self.bound_path.clone(),
+            parent: bound_directory_instance_identity(parent)?, object })
+    }
+
+    /// Atomically bind this admitted directory entry to the exact retained
+    /// source object. No path-based hard-link creation and no in-place
+    /// overwrite of either file's contents.
+    pub(crate) fn rebind_hard_link(&mut self, source: &FlintBoundFile, replace: bool) -> io::Result<()> {
+        let parent = self.parent.as_ref().ok_or_else(|| io::Error::other("linked entry has no parent"))?;
+        let name = self.name.as_deref().ok_or_else(|| io::Error::other("linked entry has no name"))?;
+        if !source.existed || !source.target_handle || self.existed != replace {
+            return Err(io::Error::other("linked publication entry state changed"));
+        }
+        let source_instance = bound_directory_instance_identity(&source.file)?;
+        link_bound(&source.file, parent, name, replace)?;
+        let file = open_delete_bound_child_handle(parent, name)?;
+        if bound_directory_instance_identity(&file)? != source_instance ||
+            bound_handle_is_reparse(&file)? {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "linked promotion object could not be verified"));
+        }
+        self.file = file;
+        self.existed = true;
+        self.is_directory = false;
+        self.target_handle = true;
+        Ok(())
+    }
+
+    pub(crate) fn rename_snapshot(&mut self) -> io::Result<(RenameEntryWitness, Option<Vec<u8>>)> {
+        let parent = self.parent.as_ref().ok_or_else(|| io::Error::other("transaction entry has no parent"))?;
+        let (object, bytes) = if self.existed {
+            if !self.target_handle || self.is_directory {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "transaction entry has no regular file handle"));
+            }
+            let (object, bytes) = rename_object_snapshot(&mut self.file)?;
+            (Some(object), Some(bytes))
+        } else { (None, None) };
+        Ok((RenameEntryWitness { path: self.bound_path.clone(),
+            parent: bound_directory_instance_identity(parent)?, object }, bytes))
+    }
+
+    pub(crate) fn move_to_sibling_no_replace(&mut self, name: &OsStr) -> io::Result<()> {
+        let parent = self.parent.as_ref().ok_or_else(|| io::Error::other("transaction entry has no parent"))?;
+        let old = self.name.as_deref().ok_or_else(|| io::Error::other("transaction entry has no name"))?;
+        if !self.existed || !self.target_handle { return Err(io::Error::other("transaction source missing")); }
+        rename_no_replace(&self.file, parent, old, parent, name)?;
+        self.name = Some(name.to_os_string());
+        self.bound_path = self.bound_path.with_file_name(name);
+        Ok(())
+    }
+
+    pub(crate) fn remove_transaction_entry(&mut self) -> io::Result<()> {
+        if !self.existed || !self.target_handle { return Err(io::Error::other("transaction entry missing")); }
+        #[cfg(windows)]
+        {
+            use std::{mem::size_of, os::windows::io::AsRawHandle};
+            use windows_sys::Win32::Storage::FileSystem::{SetFileInformationByHandle,
+                FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_FLAG_DELETE,
+                FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FileDispositionInfoEx};
+            let info = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
+            if unsafe { SetFileInformationByHandle(self.file.as_raw_handle(), FileDispositionInfoEx,
+                (&info as *const FILE_DISPOSITION_INFO_EX).cast(), size_of::<FILE_DISPOSITION_INFO_EX>() as u32) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        { self.remove_bound() }
+    }
+
+    pub(crate) fn into_transaction_stage(self) -> io::Result<FlintBoundStagedFile> {
+        if !self.existed || !self.target_handle { return Err(io::Error::other("transaction stage missing")); }
+        Ok(FlintBoundStagedFile { file: Some(self.file),
+            parent: self.parent.ok_or_else(|| io::Error::other("stage has no parent"))?,
+            name: self.name.ok_or_else(|| io::Error::other("stage has no name"))?,
+            bound_path: self.bound_path })
     }
 
     pub(crate) fn read_contents(&mut self) -> io::Result<Vec<u8>> {
@@ -409,10 +1708,37 @@ impl FlintBoundFile {
         })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn create_native_publication_stage(&self, stage_name: &OsStr) -> io::Result<FlintBoundStagedFile> {
+        let parent = self.parent.as_ref().ok_or_else(|| io::Error::other("native publication parent missing"))?;
+        let staged_parent = parent.try_clone()?;
+        let file = open_native_stage_guard(parent, stage_name)?;
+        let bound_path = bound_path_for_handle(&file)?;
+        Ok(FlintBoundStagedFile { file: Some(file), parent: staged_parent,
+            name: stage_name.to_os_string(), bound_path })
+    }
+
     pub(crate) fn promote_staged(
         &mut self,
         staged: &mut FlintBoundStagedFile,
     ) -> io::Result<()> {
+        self.promote_staged_impl(staged, true)
+    }
+
+    pub(crate) fn promote_staged_no_replace(&mut self, staged: &mut FlintBoundStagedFile) -> io::Result<()> {
+        self.promote_staged_impl(staged, false)
+    }
+
+    fn promote_staged_impl(&mut self, staged: &mut FlintBoundStagedFile, replace: bool) -> io::Result<()> {
+        #[cfg(windows)]
+        let replace = if let Some((version, _, _)) = self.native_placeholder.as_ref() {
+            if staged.linked_security_fingerprint()? != version.security {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                    "native output stage would change the authorized placeholder security descriptor"));
+            }
+            self.retire_native_placeholder()?;
+            false
+        } else { replace };
         let target_parent = self.parent.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -425,13 +1751,12 @@ impl FlintBoundFile {
         let replacement = staged.file.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "staged replacement has no live handle")
         })?;
-        if let Err(error) = promote_staged_bound(
-            &replacement,
-            &staged.parent,
-            &staged.name,
-            target_parent,
-            target_name,
-        ) {
+        let promotion = if replace {
+            promote_staged_bound(&replacement, &staged.parent, &staged.name, target_parent, target_name)
+        } else {
+            rename_no_replace(&replacement, &staged.parent, &staged.name, target_parent, target_name)
+        };
+        if let Err(error) = promotion {
             staged.file = Some(replacement);
             return Err(error);
         }
@@ -474,8 +1799,7 @@ impl FlintBoundFile {
         Ok(())
     }
 
-    fn copy_contents_to(&mut self, destination: &mut Self) -> io::Result<u64> {
-        self.file.seek(SeekFrom::Start(0))?;
+    fn copy_contents_from(destination: &mut Self, source: &mut impl Read) -> io::Result<u64> {
         let original_permissions = if destination.existed && destination.target_handle {
             Some(destination.file.metadata()?.permissions())
         } else {
@@ -487,7 +1811,7 @@ impl FlintBoundFile {
             std::process::id()
         ));
         let mut staged = destination.create_staged_sibling(&stage_name)?;
-        let copied = match staged.copy_from_synced(&mut self.file) {
+        let copied = match staged.copy_from_synced(source) {
             Ok(copied) => copied,
             Err(error) => {
                 let _ = staged.discard();
@@ -541,14 +1865,51 @@ impl FlintBoundFile {
 }
 
 impl FlintBoundStagedFile {
+    #[cfg(windows)]
+    pub(crate) fn native_recovery_entry(&self) -> io::Result<NativeRecoveryEntry> {
+        let file = self.file.as_ref().ok_or_else(|| io::Error::other("native stage missing"))?;
+        Ok(NativeRecoveryEntry { path: self.bound_path.clone(),
+            parent: bound_directory_instance_identity(&self.parent)?,
+            version: native_placeholder_version(file, &self.parent, &self.name)? })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn release_native_stage(&self) -> io::Result<()> {
+        clear_native_delete_on_close(self.file.as_ref().ok_or_else(|| io::Error::other("native stage missing"))?)
+    }
+
     pub(crate) fn bound_path(&self) -> &Path {
         &self.bound_path
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn linked_security_fingerprint(&self) -> io::Result<String> {
+        let file = self.file.as_ref().ok_or_else(|| io::Error::other("linked stage handle missing"))?;
+        linked_security_fingerprint(file, &self.parent, &self.name)
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn linked_security_fingerprint(&self) -> io::Result<String> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "linked security verification unavailable"))
+    }
+
+    pub(crate) fn rename_snapshot(&mut self) -> io::Result<RenameEntryWitness> {
+        let parent = bound_directory_instance_identity(&self.parent)?;
+        let path = self.bound_path.clone();
+        let (object, _) = rename_object_snapshot(self.file_mut()?)?;
+        Ok(RenameEntryWitness { path, parent, object: Some(object) })
     }
 
     fn file_mut(&mut self) -> io::Result<&mut fs::File> {
         self.file.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "staged replacement handle was consumed")
         })
+    }
+
+    pub(crate) fn set_times_synced(&mut self, stamp: std::time::SystemTime) -> io::Result<()> {
+        let file = self.file_mut()?;
+        file.set_times(fs::FileTimes::new().set_modified(stamp).set_accessed(stamp))?;
+        file.sync_all()
     }
 
     pub(crate) fn write_all_synced(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -558,7 +1919,7 @@ impl FlintBoundStagedFile {
         file.sync_all()
     }
 
-    fn copy_from_synced(&mut self, source: &mut fs::File) -> io::Result<u64> {
+    fn copy_from_synced(&mut self, source: &mut impl Read) -> io::Result<u64> {
         let file = self.file_mut()?;
         let copied = io::copy(source, file)?;
         file.sync_all()?;
@@ -678,6 +2039,39 @@ pub struct FlintIo<'h> {
     /// siblings cannot widen, clear, or restore each other's scope. The last
     /// entry is the tightest deadline currently in force on that branch.
     command_deadlines: Mutex<HashMap<ThreadId, Vec<Instant>>>,
+    // The read view belongs to a single command branch, never to the request
+    // globally. Nested dispatch (env/timeout/xargs) inherits that branch.
+    prepared_reads: Mutex<HashMap<ThreadId, PreparedReadView>>,
+}
+
+struct PreparedReadView {
+    targets: Vec<PreparedReadTarget>,
+    stdin_identity: Option<RedirectionInputIdentity>,
+    stdout_identity: Option<String>,
+    completed_mutations: Option<Arc<Mutex<Vec<PathBuf>>>>,
+}
+
+pub(super) struct PreparedReadScope<'a, 'h> {
+    io: &'a FlintIo<'h>,
+    thread: ThreadId,
+    previous: Option<PreparedReadView>,
+}
+impl PreparedReadScope<'_, '_> {
+    pub(super) fn completed_mutations(&self) -> Vec<PathBuf> {
+        let scopes = self.io.prepared_reads.lock().unwrap_or_else(|p| p.into_inner());
+        scopes.get(&self.thread).and_then(|view| view.completed_mutations.as_ref())
+            .map(|paths| paths.lock().unwrap_or_else(|p| p.into_inner()).clone()).unwrap_or_default()
+    }
+}
+impl Drop for PreparedReadScope<'_, '_> {
+    fn drop(&mut self) {
+        let mut scopes = self.io.prepared_reads.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(previous) = self.previous.take() {
+            scopes.insert(self.thread, previous);
+        } else {
+            scopes.remove(&self.thread);
+        }
+    }
 }
 
 /// RAII scope for one `timeout N` command deadline on one execution branch.
@@ -709,6 +2103,7 @@ impl<'h> FlintIo<'h> {
             request_observed_bytes: Arc::new(AtomicU64::new(0)),
             outer_deadline: Mutex::new(None),
             command_deadlines: Mutex::new(HashMap::new()),
+            prepared_reads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -727,6 +2122,7 @@ impl<'h> FlintIo<'h> {
             request_observed_bytes: Arc::new(AtomicU64::new(0)),
             outer_deadline: Mutex::new(budget.map(|limit| Instant::now() + limit)),
             command_deadlines: Mutex::new(HashMap::new()),
+            prepared_reads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -997,6 +2393,56 @@ impl<'h> FlintIo<'h> {
         self.check(EffectKind::Cwd, path)
     }
 
+    /// Logical cd cannot erase a missing or non-directory component with '..'.
+    /// Validate only discarded path components, under their independent
+    /// metadata policy, after the final target's effects have been checked.
+    pub(super) fn validate_cd_discarded(&self, target: &Path, components: &[PathBuf]) -> Result<(), FlintError> {
+        if components.is_empty() { return Ok(()); }
+        self.check(EffectKind::Read, target)?;
+        self.check(EffectKind::Cwd, target)?;
+        for component in components {
+            self.assert_within_deadline()?;
+            match self.cd_component_is_dir(component) {
+                Ok(true) => {},
+                Ok(false) => return Err(io_error("resolve cd component", component,
+                    io::Error::new(io::ErrorKind::NotADirectory, "not a directory"))),
+                Err(error) => {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cd_component_is_dir(&self, path: &Path) -> Result<bool, FlintError> {
+        if path_is_unsafe(path) { return Err(unsafe_path_error(EffectKind::Read, path)); }
+        let check = |p: &Path| {
+            let identity = self.host.normalize_path(&p.to_string_lossy());
+            self.host.authorize_runtime_read(&identity, path).map_err(|e| runtime_read_error(path,e))?;
+            self.host.authorize_read_metadata(&identity, path).map_err(|e| runtime_read_error(path,e))
+        };
+        check(path)?;
+        #[cfg(windows)]
+        let file = open_windows_bound_handle(path, windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES, 0);
+        #[cfg(target_os = "linux")]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(path)
+        };
+        #[cfg(target_os = "macos")]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).custom_flags(libc::O_EVTONLY).open(path)
+        };
+        #[cfg(not(any(windows,target_os = "linux",target_os = "macos")))]
+        let file = open_bound_handle(path,false);
+        let file = file.map_err(|e| io_error("open cd component",path,e))?;
+        let bound = bound_path_for_handle(&file).map_err(|e| io_error("resolve cd component",path,e))?;
+        if path_is_unsafe(&bound) { return Err(unsafe_path_error(EffectKind::Read,&bound)); }
+        check(&bound)?;
+        file.metadata().map(|m|m.is_dir()).map_err(|e|io_error("inspect cd component",path,e))
+    }
+
     fn outer_deadline(&self) -> Option<Instant> {
         *self
             .outer_deadline
@@ -1193,17 +2639,349 @@ impl<'h> FlintIo<'h> {
         if self.enforce_runtime_read_scope && matches!(kind, EffectKind::Read | EffectKind::Cwd) {
             self.host
                 .authorize_runtime_read(target_identity, target)
-                .map_err(|error| {
-                    let mut denial = FlintError::runtime(
-                        FlintErrorCode::IoDenied,
-                        format!("Flint read scope denied {}: {error}", target.display()),
-                    );
-                    denial.read_authority_unavailable = error.get_ref().is_some_and(|cause|
-                        cause.is::<super::host::ReadAuthorityUnavailable>());
-                    denial
-                })?;
+                .map_err(|error| runtime_read_error(target, error))?;
         }
         Ok(())
+    }
+
+    pub(super) fn native_launch_preparation(&self) -> NativeLaunchPreparation<'_, 'h> {
+        #[cfg(windows)]
+        {
+            let targets = self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner())
+                .get(&std::thread::current().id()).map(|view| view.targets.clone()).unwrap_or_default();
+            NativeLaunchPreparation {
+                requests: targets.into_iter().filter(|d| d.needs_native_creation())
+                    .map(|descriptor| BoundNativeCreateRequest { io: self, descriptor }).collect(),
+                ..Default::default()
+            }
+        }
+        #[cfg(not(windows))]
+        { NativeLaunchPreparation::default() }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn cleanup_native_redirection(&self, target: &PreparedRedirectionWrite) -> Result<(), FlintError> {
+        let descriptor = target.read_target(false);
+        if descriptor.native_created().is_some() {
+            self.host.cleanup_native_redirection(BoundNativeCleanupRequest { descriptor })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn enter_prepared_reads(&self, targets: Vec<PreparedReadTarget>, stdin_identity: Option<RedirectionInputIdentity>, stdout_identity: Option<String>, track_mutations: bool) -> PreparedReadScope<'_, 'h> {
+        let thread = std::thread::current().id();
+        let view = PreparedReadView { targets, stdin_identity, stdout_identity,
+            completed_mutations: track_mutations.then(|| Arc::new(Mutex::new(Vec::new()))) };
+        let previous = self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner()).insert(thread, view);
+        PreparedReadScope { io: self, thread, previous }
+    }
+
+    pub(super) fn detach_prepared_stdin(&self) -> Option<PreparedReadScope<'_, 'h>> {
+        let thread = std::thread::current().id();
+        let mut scopes = self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner());
+        let current = scopes.get(&thread)?;
+        let view = PreparedReadView {
+            targets: current.targets.clone(),
+            stdin_identity: None,
+            stdout_identity: current.stdout_identity.clone(),
+            completed_mutations: current.completed_mutations.clone(),
+        };
+        let previous = scopes.insert(thread, view);
+        Some(PreparedReadScope { io: self, thread, previous })
+    }
+
+    // Record actual successful broker mutations, never merely declared or
+    // prepared effects. A later publication conflict must not hide a copy,
+    // rename or deletion that has already completed during dispatch.
+    fn record_command_mutation(&self, path: &Path) {
+        let scopes = self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(paths) = scopes.get(&std::thread::current().id()).and_then(|view| view.completed_mutations.as_ref()) {
+            let mut paths = paths.lock().unwrap_or_else(|p| p.into_inner());
+            if !paths.iter().any(|p| p == path) { paths.push(path.to_path_buf()); }
+        }
+    }
+
+    fn active_descriptor(&self, identity: &str) -> Option<PreparedReadTarget> {
+        self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner())
+            .get(&std::thread::current().id())?
+            .targets.iter().find(|target| target.disposition() != DescriptorDisposition::Detached &&
+                target.location().identity == identity).cloned()
+    }
+
+    fn linked_descriptor_contains(&self, identity: &str) -> bool {
+        self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner())
+            .get(&std::thread::current().id()).is_some_and(|view| view.targets.iter().any(|target|
+                target.disposition() != DescriptorDisposition::Detached &&
+                target.linked.as_ref().is_some_and(|group| group.names.iter().any(|entry| entry.identity == identity))))
+    }
+
+    fn prepared_read(&self, identity: &str) -> Option<PreparedReadTarget> {
+        self.active_descriptor(identity).filter(PreparedReadTarget::projects_empty)
+    }
+
+    fn is_stdout_identity(&self, identity: &str) -> bool {
+        self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner())
+            .get(&std::thread::current().id()).is_some_and(|view| {
+                let Some(stdout) = view.stdout_identity.as_deref() else { return false; };
+                view.targets.iter().find(|target| target.identity == stdout).map_or(stdout == identity, |target|
+                    target.disposition() != DescriptorDisposition::Detached && target.location().identity == identity)
+            })
+    }
+
+    /// The prepared descriptor retains regular-file provenance even though
+    /// the executor materializes the bytes supplied to a builtin.
+    pub(super) fn stdin_is_redirected(&self) -> bool {
+        self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner())
+            .get(&std::thread::current().id()).is_some_and(|view| view.stdin_identity.is_some())
+    }
+
+    pub(super) fn stdin_is_stdout_alias(&self) -> bool {
+        self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner())
+            .get(&std::thread::current().id()).is_some_and(|view| {
+                let (Some(input), Some(stdout)) = (view.stdin_identity.as_ref(), view.stdout_identity.as_ref()) else { return false; };
+                view.targets.iter().find(|target| &target.identity == stdout).is_some_and(|target| {
+                    target.disposition() != DescriptorDisposition::Detached &&
+                        match (&input.instance, &target.visible_instance()) {
+                            (Some(a), Some(b)) => a == b,
+                            (None, None) => input.identity == target.identity,
+                            _ => false,
+                        }
+                })
+            })
+    }
+
+    fn prepared_read_targets(&self) -> Vec<PreparedReadTarget> {
+        self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner())
+            .get(&std::thread::current().id()).map(|view| view.targets.iter()
+                .filter(|target| target.projects_empty()).cloned().collect()).unwrap_or_default()
+    }
+
+    // Only a physically authorized file handle can reach this function.
+    // Match its instance as well as pathname so a replacement object cannot
+    // inherit a previous object's prepared contents.
+    fn command_read_from_bound(&self, requested: PathBuf, file: fs::File, bound: PathBuf, identity: String) -> Result<CommandReadEntry, FlintError> {
+        let meta = file.metadata().map_err(|e| io_error("read metadata", &requested, e))?;
+        let mut stdout_alias = self.is_stdout_identity(&identity);
+        // The read effect has already been authorized on this specific
+        // handle. Matching an object here supplies data state, not authority
+        // to open another pathname.
+        let mut projected = self.prepared_read(&identity);
+        if meta.is_file() {
+            let scopes = self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(view) = scopes.get(&std::thread::current().id()).filter(|view| !view.targets.is_empty()) {
+                let instance = bound_directory_instance_identity(&file)
+                    .map_err(|e| io_error("identify command-visible object", &requested, e))?;
+                if projected.is_none() {
+                    projected = view.targets.iter().find(|target| target.projects_empty() &&
+                        (target.visible_instance().as_deref() == Some(instance.as_str()) ||
+                        target.linked.as_ref().is_some_and(|group| group.names.iter().any(|name| name.identity == identity)))).cloned();
+                }
+                stdout_alias |= view.targets.iter().any(|target|
+                    view.stdout_identity.as_deref() == Some(target.identity.as_str()) &&
+                    target.disposition() == DescriptorDisposition::Pending &&
+                    target.visible_instance().as_deref() == Some(instance.as_str()));
+            }
+        }
+        let data = if let Some(target) = projected {
+            let instance = bound_directory_instance_identity(&file)
+                .map_err(|e| io_error("identify prepared read", &requested, e))?;
+            if !meta.is_file() || target.visible_instance().as_deref() != Some(&instance) {
+                return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                    "prepared redirection read target changed before dispatch"));
+            }
+            CommandReadFile { file: None, metadata: FileMetadata::prepared(Some(meta), target.opened_at), stdout_alias }
+        } else {
+            CommandReadFile { file: Some(file), metadata: FileMetadata::physical(meta), stdout_alias }
+        };
+        Ok(CommandReadEntry { requested, bound, identity, data })
+    }
+
+    // Missing files can be projected only from an explicitly prepared
+    // creation, after the original read checks and bound parent verification.
+    // No read denial or different directory instance is converted into EOF.
+    fn prepared_missing_read(&self, requested: PathBuf, parent: &fs::File, bound: PathBuf, identity: String, error: FlintError) -> Result<CommandReadEntry, FlintError> {
+        if error.io_failure != Some(IoFailure::NotFound) { return Err(error); }
+        if path_is_unsafe(&bound) { return Err(unsafe_path_error(EffectKind::Read, &bound)); }
+        self.check_identity(EffectKind::Read, &bound, &identity)?;
+        let Some(target) = self.prepared_read(&identity) else { return Err(error); };
+        if target.visible_instance().is_some() { return Err(error); }
+        let parent_instance = bound_directory_instance_identity(parent)
+            .map_err(|e| io_error("identify prepared read parent", &requested, e))?;
+        if parent_instance != target.parent_instance {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                "prepared redirection read parent changed before dispatch"));
+        }
+        self.host.after_filesystem_authorized();
+        let data = CommandReadFile { file: None, metadata: FileMetadata::prepared(None, target.opened_at), stdout_alias: self.is_stdout_identity(&identity) };
+        Ok(CommandReadEntry { requested, bound, identity, data })
+    }
+
+    fn command_read_after_open(&self, path: &Path, opened: Result<(PathBuf, fs::File, PathBuf, String), FlintError>) -> Result<CommandReadEntry, FlintError> {
+        match opened {
+            Ok((requested, file, bound, identity)) => self.command_read_from_bound(requested, file, bound, identity),
+            Err(error) => {
+                if error.io_failure != Some(IoFailure::NotFound) || self.prepared_read_targets().is_empty() { return Err(error); }
+                let (_, identity) = self.check_resolved(EffectKind::Read, path)?;
+                if !self.prepared_read(&identity).is_some_and(|target| target.visible_instance().is_none()) { return Err(error); }
+                let binding = self.bind_parent_target(EffectKind::Read, path)?;
+                // Recheck absence relative to the newly verified parent.
+                match open_read_bound_child_handle(&binding.parent, &binding.name) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound =>
+                        self.prepared_missing_read(binding.requested, &binding.parent, binding.bound_target, binding.identity, error),
+                    _ => Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                        "prepared redirection read target changed before dispatch")),
+                }
+            }
+        }
+    }
+
+    fn command_read_entry(&self, path: &Path) -> Result<CommandReadEntry, FlintError> {
+        self.command_read_after_open(path, self.open_verified_handle(EffectKind::Read, path, false))
+    }
+
+    fn command_bound_read_entry(&self, path: &Path) -> Result<CommandReadEntry, FlintError> {
+        self.command_read_after_open(path, self.open_bound_read_entry(path))
+    }
+
+    fn command_tree_read_entry(&self, tree: &FlintBoundReadTree, relative: &Path) -> Result<CommandReadEntry, FlintError> {
+        let requested = tree.logical_root.join(relative);
+        self.check(EffectKind::Read, &requested)?;
+        match tree.open_read(relative) {
+            Ok(file) => {
+                let bound = bound_path_for_handle(&file).map_err(|e| io_error("resolve bound read child", &requested, e))?;
+                let identity = self.identity_of(&bound);
+                self.check_identity(EffectKind::Read, &bound, &identity)?;
+                self.command_read_from_bound(requested, file, bound, identity)
+            }
+            Err(error) if error.io_failure == Some(IoFailure::NotFound) && !self.prepared_read_targets().is_empty() => {
+                let Some(parent_path) = relative.parent() else { return Err(error); };
+                let Some(name) = relative.file_name() else { return Err(error); };
+                let parent = tree.open_relative(parent_path)?;
+                let bound_parent = bound_path_for_handle(&parent).map_err(|e| io_error("resolve bound read parent", &requested, e))?;
+                let bound = bound_parent.join(name);
+                let identity = self.identity_of(&bound);
+                match open_read_bound_child_handle(&parent, name) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound =>
+                        self.prepared_missing_read(requested, &parent, bound, identity, error),
+                    _ => Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                        "prepared redirection tree read target changed before dispatch")),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    // Expose prepared creations to an already admitted directory reader.
+    // Directory instance and normal child metadata policy still apply.
+    fn add_prepared_directory_entries(&self, file: &fs::File, requested: &Path, bound: &Path, entry_root: &Path, entries: &mut Vec<FlintDirEntry>) -> Result<(), FlintError> {
+        let targets = self.prepared_read_targets();
+        if targets.is_empty() { return Ok(()); }
+        let parent_identity = bound_directory_instance_identity(file)
+            .map_err(|e| io_error("identify prepared directory", requested, e))?;
+        for target in targets {
+            if target.visible_instance().is_some() || target.parent_instance != parent_identity { continue; }
+            let Some(name) = target.bound_path.file_name() else { continue; };
+            if entries.iter().any(|entry| entry.file_name() == name) { continue; }
+            let child_bound = bound.join(name);
+            let child_identity = self.identity_of(&child_bound);
+            if child_identity != target.identity { continue; }
+            let child = requested.join(name);
+            match self.host.authorize_read_metadata(&child_identity, &child) {
+                Ok(()) => {},
+                Err(error) => return Err(runtime_read_error(&child, error)),
+            }
+            // A projected entry must still be absent from this exact parent.
+            match open_read_bound_child_handle(file, name) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                _ => continue,
+            }
+            entries.push(FlintDirEntry { path: entry_root.join(name), file_name: name.to_os_string(), is_dir: false, is_reparse: false, followable: true });
+        }
+        Ok(())
+    }
+
+    /// Refine a failed path open, never a successful operation or an
+    /// authorization refusal. Windows ERROR_PATH_NOT_FOUND merges ENOENT
+    /// and ENOTDIR. Resolve only the already admitted target's ancestry;
+    /// no path effect is added, no contents or directory entries are read.
+    fn path_open_error(&self, kind: EffectKind, action: &str, requested: &Path, error: io::Error) -> FlintError {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND;
+            if error.raw_os_error() == Some(ERROR_PATH_NOT_FOUND as i32) {
+                match self.classify_missing_component(kind, requested) {
+                    Ok(Some(failure)) => return io_error(action, requested, error).with_io_failure(failure),
+                    Ok(None) => {
+                        // The failing lookup is known, but the reason cannot
+                        // be proven without metadata outside existing authority.
+                        // Do not assert absence or let rm -f swallow ambiguity.
+                        return io_error(action, requested, error).with_io_failure(IoFailure::Other);
+                    }
+                    Err(interruption) => return interruption,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = kind;
+        io_error(action, requested, error)
+    }
+
+    #[cfg(windows)]
+    fn metadata_policy_admits(&self, logical: &Path, identity: &str) -> bool {
+        self.host.authorize_runtime_read(identity, logical).is_ok()
+            && self.host.authorize_read_metadata(identity, logical).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn classify_missing_component(&self, kind: EffectKind, requested: &Path) -> Result<Option<IoFailure>, FlintError> {
+        // The target was checked before the failing open. Check it again
+        // before this diagnostic-only lookup; a change cannot inherit a grant.
+        self.check(kind, requested)?;
+        let lexical_target = self.host.normalize_path(&requested.to_string_lossy());
+        for prefix in requested.ancestors().skip(1) {
+            self.assert_within_deadline()?;
+            if prefix.as_os_str().is_empty() || path_is_unsafe(prefix) {
+                return Ok(None);
+            }
+            let lexical = self.host.normalize_path(&prefix.to_string_lossy());
+            // Do not inspect a prefix outside the original target ancestry,
+            // including a lexical parent of a path containing dot segments.
+            if !self.host.identity_within(&lexical_target, &lexical) {
+                continue;
+            }
+            // This is a metadata-only path-resolution witness, not a new
+            // Read effect. Both runtime and protected-path policy must admit
+            // the component. Neither check asks for or consumes a grant.
+            if !self.metadata_policy_admits(prefix, &lexical) {
+                return Ok(None);
+            }
+            let file = match open_component_attributes(prefix) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return Ok(None),
+            };
+            let Ok(bound) = bound_path_for_handle(&file) else { return Ok(None); };
+            if path_is_unsafe(&bound) { return Ok(None); }
+            let identity = self.host.normalize_path(&bound.to_string_lossy());
+            if !self.metadata_policy_admits(prefix, &identity) {
+                return Ok(None);
+            }
+            // A reparse entry is not proof of the selected ancestor's type.
+            // Bound metadata is consumed only after both identity checks.
+            if bound_handle_is_reparse(&file).unwrap_or(true) {
+                return Ok(None);
+            }
+            let Ok(suffix) = requested.strip_prefix(prefix) else { return Ok(None); };
+            let bound_target = bound.join(suffix);
+            if path_is_unsafe(&bound_target) { return Ok(None); }
+            let target_identity = self.host.normalize_path(&bound_target.to_string_lossy());
+            // Match the original target effect against the object selected by
+            // this lookup; do not confer any authority on the prefix itself.
+            self.check_identity(kind, requested, &target_identity)?;
+            let Ok(metadata) = file.metadata() else { return Ok(None); };
+            return Ok(Some(if metadata.is_dir() { IoFailure::NotFound } else { IoFailure::NotADirectory }));
+        }
+        Ok(None)
     }
 
     /// Open the target first, then authorize the identity reported by that
@@ -1241,7 +3019,7 @@ impl<'h> FlintIo<'h> {
         write: bool,
     ) -> Result<(fs::File, PathBuf), FlintError> {
         let file = open_bound_handle(requested, write)
-            .map_err(|error| io_error("open", requested, error))?;
+            .map_err(|error| self.path_open_error(kind, "open", requested, error))?;
         let bound_path = bound_path_for_handle(&file)
             .map_err(|error| io_error("resolve opened path", requested, error))?;
         if path_is_unsafe(&bound_path) {
@@ -1251,8 +3029,23 @@ impl<'h> FlintIo<'h> {
     }
 
     fn bind_write_file(&self, path: &Path) -> Result<FlintBoundFile, FlintError> {
-        let binding = self.bind_parent_target(EffectKind::Write, path)?;
-        match open_write_bound_child_handle(&binding.parent, &binding.name) {
+        let requested = self.check(EffectKind::Write, path)?;
+        self.bind_write_file_checked(requested)
+    }
+
+    fn bind_write_file_checked(&self, requested: PathBuf) -> Result<FlintBoundFile, FlintError> {
+        self.bind_write_target_checked(requested, false)
+    }
+
+    fn bind_write_target_checked(&self, requested: PathBuf, metadata_only: bool) -> Result<FlintBoundFile, FlintError> {
+        self.assert_within_deadline()?;
+        let binding = self.bind_parent_target_checked(EffectKind::Write, requested)?;
+        let opened = if metadata_only {
+            open_timestamp_bound_child_handle(&binding.parent, &binding.name)
+        } else {
+            open_write_bound_child_handle(&binding.parent, &binding.name)
+        };
+        match opened {
             Ok(file) => {
                 let bound_path = bound_path_for_handle(&file).map_err(|error| {
                     io_error("resolve opened write target", &binding.requested, error)
@@ -1429,6 +3222,10 @@ impl<'h> FlintIo<'h> {
         path: &Path,
     ) -> Result<BoundParent, FlintError> {
         let requested = self.check(kind, path)?;
+        self.bind_parent_target_checked(kind, requested)
+    }
+
+    fn bind_parent_target_checked(&self, kind: EffectKind, requested: PathBuf) -> Result<BoundParent, FlintError> {
         let parent = requested.parent().ok_or_else(|| {
             FlintError::runtime(
                 FlintErrorCode::IoDenied,
@@ -1445,7 +3242,7 @@ impl<'h> FlintIo<'h> {
         })?
             .to_os_string();
         let parent_file = open_bound_handle(parent, cfg!(windows) && kind == EffectKind::Write)
-            .map_err(|error| io_error("open parent", &requested, error))?;
+            .map_err(|error| self.path_open_error(kind, "open parent", &requested, error))?;
         if !parent_file
             .metadata()
             .map_err(|error| io_error("inspect parent", &requested, error))?
@@ -1527,6 +3324,11 @@ impl<'h> FlintIo<'h> {
                 }
                 let bound_identity = self.identity_of(&bound_path);
                 self.check_identity(kind, &bound_path, &bound_identity)?;
+                if !parent_file.metadata().map_err(|error| io_error("inspect bound parent", &requested, error))?.is_dir() {
+                    return Err(io_error("open parent", &requested,
+                        io::Error::new(io::ErrorKind::NotADirectory, "bound parent is not a directory"))
+                        .at_mutation_operand(MutationOperand::BlockingAncestor(ancestor)));
+                }
                 self.host.after_filesystem_authorized();
                 Ok((
                     requested,
@@ -1541,23 +3343,78 @@ impl<'h> FlintIo<'h> {
         }
     }
 
-    pub fn read(&self, path: &Path) -> Result<Vec<u8>, FlintError> {
-        let (path, mut file, _, _) = self.open_verified_handle(EffectKind::Read, path, false)?;
+    /// Inspect the selected destination using its existing write authority.
+    /// This does not grant read access to destination contents.
+    pub(crate) fn copy_destination_is_directory(&self, path: &Path) -> Result<bool, FlintError> {
+        let (requested, handle, bound, exists, _, _) = self.bind_target(EffectKind::Write, path)
+            .map_err(|e| e.at_mutation_operand(MutationOperand::Destination))?;
+        if !exists { return Ok(false); }
+        self.host.authorize_read_metadata(&self.identity_of(&bound), &requested)
+            .map_err(|e| runtime_read_error(&requested, e))?;
+        handle.metadata().map(|m| m.is_dir())
+            .map_err(|error| io_error("inspect copy destination", &requested, error))
+    }
+
+    fn read_entry_with_metadata(&self, mut entry: CommandReadEntry) -> Result<(Vec<u8>, FileMetadata), FlintError> {
+        if !entry.data.metadata().is_file() {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied, "diff requires regular file operands"));
+        }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|error| io_error("read", &path, error))?;
+        entry.data.read_to_end(&mut bytes).map_err(|e| io_error("read", &entry.requested, e))?;
+        Ok((bytes, entry.data.metadata))
+    }
+
+    pub(crate) fn read_with_metadata(&self, path: &Path) -> Result<(Vec<u8>, FileMetadata), FlintError> {
+        self.read_entry_with_metadata(self.command_read_entry(path)?)
+    }
+
+    /// Bound directory traversal shares the broker's identity checks with
+    /// recursive copy; never follow a reparse child or reopen the tree root.
+    pub(crate) fn diff_tree_directory(&self, tree: &FlintBoundReadTree, relative: &Path) -> Result<Vec<FlintDirEntry>, FlintError> {
+        let entries = self.read_copy_tree_directory(tree, relative)?;
+        for entry in &entries {
+            let requested = tree.logical_root.join(relative).join(entry.file_name());
+            let physical = tree.bound_root().join(relative).join(entry.file_name());
+            self.host.authorize_read_metadata(&self.host.normalize_path(&physical.to_string_lossy()), &requested)
+                .map_err(|e| runtime_read_error(&requested, e))?;
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn diff_tree_file(&self, tree: &FlintBoundReadTree, relative: &Path) -> Result<(Vec<u8>, FileMetadata), FlintError> {
+        self.read_entry_with_metadata(self.command_tree_read_entry(tree, relative)?)
+    }
+
+    pub fn read(&self, path: &Path) -> Result<Vec<u8>, FlintError> {
+        let mut entry = self.command_read_entry(path)?;
+        let mut bytes = Vec::new();
+        entry.data.read_to_end(&mut bytes).map_err(|e| io_error("read", &entry.requested, e))?;
         Ok(bytes)
     }
 
-    pub fn read_to_string(&self, path: &Path) -> Result<String, FlintError> {
-        let (path, mut file, _, _) = self.open_verified_handle(EffectKind::Read, path, false)?;
+    pub(super) fn read_redirection_input(&self, path: &Path) -> Result<(Vec<u8>, RedirectionInputIdentity), FlintError> {
+        let (path, mut file, _, identity) = self.open_verified_handle(EffectKind::Read, path, false)?;
+        let instance = bound_directory_instance_identity(&file)
+            .map_err(|error| io_error("identify redirection input", &path, error))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|error| io_error("read", &path, error))?;
+        Ok((bytes, RedirectionInputIdentity { identity, instance: Some(instance), _handle: Some(Arc::new(file)) }))
+    }
+
+    // A previously prepared output can create a missing leaf in the logical
+    // redirection view. Read authorization remains independent of write.
+    pub(super) fn redirection_read_identity(&self, path: &Path) -> Result<String, FlintError> {
+        self.check_resolved(EffectKind::Read, path).map(|(_, identity)| identity)
+    }
+
+    #[cfg(test)]
+    pub fn read_to_string(&self, path: &Path) -> Result<String, FlintError> {
+        let bytes = self.read(path)?;
         String::from_utf8(bytes).map_err(|error| {
             io_error(
                 "read text",
-                &path,
+                path,
                 io::Error::new(io::ErrorKind::InvalidData, error),
             )
         })
@@ -1566,9 +3423,20 @@ impl<'h> FlintIo<'h> {
     /// Authorized handle for streaming reads. Recursive search must not hold a
     /// whole file in memory to look at one line of it, and a file being too
     /// large to slurp is not a reason to leave it unsearched.
-    pub fn open_read(&self, path: &Path) -> Result<fs::File, FlintError> {
+    pub fn open_read(&self, path: &Path) -> Result<CommandReadFile, FlintError> {
+        self.command_read_entry(path).map(|entry| entry.data)
+    }
+
+    pub(crate) fn open_physical_read(&self, path: &Path) -> Result<fs::File, FlintError> {
         let (_, file, _, _) = self.open_verified_handle(EffectKind::Read, path, false)?;
         Ok(file)
+    }
+
+    pub(super) fn read_physical_to_string(&self, path: &Path) -> Result<String, FlintError> {
+        let mut file = self.open_physical_read(path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|error| io_error("read text", path, error))?;
+        Ok(text)
     }
 
     /// Use the enumerated parent rather than reopening the full child path.
@@ -1601,13 +3469,14 @@ impl<'h> FlintIo<'h> {
         Ok((requested, file, bound, identity))
     }
 
-    pub(super) fn open_search_file(&self, path: &Path, parent: Option<(&fs::File, &OsStr)>) -> Result<fs::File, FlintError> {
-        self.open_search_entry(path, parent).map(|(_, file, _, _)| file)
+    pub(super) fn open_search_file(&self, path: &Path, parent: Option<(&fs::File, &OsStr)>) -> Result<CommandReadFile, FlintError> {
+        self.command_read_after_open(path, self.open_search_entry(path, parent)).map(|entry| entry.data)
     }
 
     pub(super) fn open_search_directory(&self, path: &Path, parent: Option<(&fs::File, &OsStr)>) -> Result<(Arc<fs::File>, Vec<FlintDirEntry>), FlintError> {
-        let (requested, file, _, identity) = self.open_search_entry(path, parent)?;
-        let entries = self.enumerate_verified_directory(&file, &requested, &identity)?;
+        let (requested, file, bound, identity) = self.open_search_entry(path, parent)?;
+        let mut entries = self.enumerate_verified_directory(&file, &requested, &identity)?;
+        self.add_prepared_directory_entries(&file, &requested, &bound, &requested, &mut entries)?;
         Ok((Arc::new(file), entries))
     }
 
@@ -1643,7 +3512,7 @@ impl<'h> FlintIo<'h> {
             )
         })?;
         let parent = open_bound_handle(parent_path, false)
-            .map_err(|error| io_error("open parent", &requested, error))?;
+            .map_err(|error| self.path_open_error(EffectKind::Read, "open parent", &requested, error))?;
         if !parent
             .metadata()
             .map_err(|error| io_error("inspect parent", &requested, error))?
@@ -1719,9 +3588,11 @@ impl<'h> FlintIo<'h> {
     /// exposing an escaping candidate. What changes is that the refusal is
     /// scoped to the entry that earned it.
     pub fn read_dir(&self, path: &Path) -> Result<Vec<FlintDirEntry>, FlintError> {
-        let (requested, file, _parent_bound, parent_identity) =
+        let (requested, file, parent_bound, parent_identity) =
             self.open_verified_handle(EffectKind::Read, path, false)?;
-        self.enumerate_verified_directory(&file, &requested, &parent_identity)
+        let mut entries = self.enumerate_verified_directory(&file, &requested, &parent_identity)?;
+        self.add_prepared_directory_entries(&file, &requested, &parent_bound, &requested, &mut entries)?;
+        Ok(entries)
     }
 
     fn enumerate_verified_directory(&self, file: &fs::File, requested: &Path, parent_identity: &str) -> Result<Vec<FlintDirEntry>, FlintError> {
@@ -1754,24 +3625,168 @@ impl<'h> FlintIo<'h> {
         Ok(entries)
     }
 
-    pub fn metadata(&self, path: &Path) -> Result<fs::Metadata, FlintError> {
-        let (path, file, _, _) = self.open_verified_handle(EffectKind::Read, path, false)?;
-        file.metadata()
-            .map_err(|error| io_error("read metadata", &path, error))
+    /// Volume metadata, not a file read or write. Admit the target through
+    /// the same bound-object read check used by metadata/canonicalize.
+    /// The host's volume query remains path based; use the resolved target,
+    /// not the caller's unverified spelling.
+    pub fn disk_space(&self,path:&Path)->Result<(u64,u64),FlintError>{
+        let (_,file,bound,_)=self.open_verified_handle(EffectKind::Read,path,false)?;
+        let metadata=file.metadata().map_err(|e|io_error("read volume target metadata",path,e))?;
+        let directory=if metadata.is_dir(){bound.as_path()}else{bound.parent().unwrap_or(&bound)};
+        self.host.disk_space(directory).map_err(|reason|FlintError::runtime(
+            FlintErrorCode::ExecutionFailed,format!("df: {reason}")))
+    }
+
+    /// Find's explicit starting operand uses no-follow semantics for the
+    /// terminal entry. Keep the existing canonical read authorization and
+    /// additionally check metadata policy for both spellings of the link.
+    /// Never grant authority to a link target or read through a link here.
+    pub(super) fn find_root_is_reparse(&self, path: &Path) -> Result<bool, FlintError> {
+        let requested = self.check(EffectKind::Read, path)?;
+        let raw = requested.to_string_lossy();
+        // A trailing separator or terminal dot component explicitly asks the
+        // OS for directory resolution, not the terminal link object.
+        if requested.file_name().is_none() || raw.ends_with(['/', '\\']) ||
+            raw.ends_with("/.") || raw.ends_with("\\.") ||
+            raw.ends_with("/..") || raw.ends_with("\\..") {
+            return Ok(false);
+        }
+        let logical = self.host.normalize_path(&requested.to_string_lossy());
+        self.host.authorize_read_metadata(&logical, &requested)
+            .map_err(|e| runtime_read_error(&requested,e))?;
+        #[cfg(windows)]
+        {
+            // An explicit file operand does not imply permission to list
+            // its parent. Open only terminal attributes, no-follow; verify
+            // the actual selected identity and protected metadata overlay.
+            let handle = match open_component_attributes(&requested) {
+                Ok(handle) => handle,
+                Err(error) if matches!(error.kind(),io::ErrorKind::NotFound|io::ErrorKind::NotADirectory) => return Ok(false),
+                Err(error) if error.kind()==io::ErrorKind::PermissionDenied => {
+                    // The existing metadata fallback admits only an exact,
+                    // non-reparse directory record. Never fall through to
+                    // a potentially followed link on an ambiguous denial.
+                    if self.stat_bound_entry(&requested)?.is_some() { return Ok(false); }
+                    return Err(io_error("inspect find operand",&requested,error));
+                }
+                Err(error) => return Err(self.path_open_error(EffectKind::Read,"inspect find operand",&requested,error)),
+            };
+            let actual = bound_path_for_handle(&handle)
+                .map_err(|e| io_error("resolve find operand",&requested,e))?;
+            if path_is_unsafe(&actual) { return Err(unsafe_path_error(EffectKind::Read,&actual)); }
+            let identity=self.identity_of(&actual);
+            self.check_identity(EffectKind::Read,&actual,&identity)?;
+            self.host.authorize_read_metadata(&self.host.normalize_path(&actual.to_string_lossy()),&requested)
+                .map_err(|e| runtime_read_error(&requested,e))?;
+            self.host.authorize_read_metadata(&identity,&requested)
+                .map_err(|e| runtime_read_error(&requested,e))?;
+            bound_handle_is_reparse(&handle)
+                .map_err(|e| io_error("inspect find operand",&requested,e))
+        }
+        #[cfg(unix)]
+        {
+            let binding=match self.bind_parent_target_checked(EffectKind::Read,requested) {
+                Ok(binding)=>binding,
+                Err(error) if error.code==FlintErrorCode::ExecutionFailed &&
+                    matches!(error.io_failure,Some(IoFailure::NotFound|IoFailure::NotADirectory))=>return Ok(false),
+                Err(error)=>return Err(error),
+            };
+            let expected=self.host.normalize_path(&binding.bound_target.to_string_lossy());
+            self.host.authorize_read_metadata(&expected,&binding.requested)
+                .map_err(|e| runtime_read_error(&binding.requested,e))?;
+            match bound_child_metadata(&binding.parent,&binding.name) {
+                Ok(metadata)=>Ok(metadata.file_type().is_symlink()),
+                Err(error) if error.kind()==io::ErrorKind::NotFound=>Ok(false),
+                Err(error)=>Err(io_error("inspect find operand",&binding.requested,error)),
+            }
+        }
+        #[cfg(not(any(unix,windows)))]
+        { Ok(false) }
+    }
+
+    pub fn metadata(&self, path: &Path) -> Result<FileMetadata, FlintError> {
+        self.command_read_entry(path).map(|entry| entry.data.metadata)
+    }
+
+    /// Stat consumers do not need a readable data stream. Keep the ordinary
+    /// authorized, projected handle path first. On Windows only, if the OS
+    /// refuses the data handle, a permitted parent may still supply the
+    /// exact named entry's metadata. This never supplies bytes or enumeration.
+    pub(crate) fn metadata_for_stat(&self, path: &Path) -> Result<FileMetadata, FlintError> {
+        match self.metadata(path) {
+            #[cfg(windows)]
+            Err(error) if error.code == FlintErrorCode::ExecutionFailed
+                && error.io_failure == Some(IoFailure::PermissionDenied) => {
+                if let Some(metadata) = self.stat_bound_entry(path)? { Ok(metadata) } else { Err(error) }
+            }
+            result => result,
+        }
+    }
+
+    #[cfg(windows)]
+    fn stat_bound_entry(&self, path: &Path) -> Result<Option<FileMetadata>, FlintError> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let requested = self.check(EffectKind::Read, path)?;
+        // Do not replace the descriptor-local projected metadata contract
+        // with a physical-directory snapshot.
+        if !self.prepared_read_targets().is_empty() { return Ok(None); }
+        let Some(parent) = requested.parent() else { return Ok(None); };
+        let Some(name) = requested.file_name() else { return Ok(None); };
+        if path_is_unsafe(parent) || !self.metadata_policy_admits(parent, &self.host.normalize_path(&parent.to_string_lossy())) {
+            return Ok(None);
+        }
+        let Ok(directory) = open_windows_bound_handle(parent, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT) else {
+            return Ok(None);
+        };
+        let Ok(bound) = bound_path_for_handle(&directory) else { return Ok(None); };
+        if path_is_unsafe(&bound) || !self.metadata_policy_admits(parent, &self.host.normalize_path(&bound.to_string_lossy()))
+            || bound_handle_is_reparse(&directory).unwrap_or(true) {
+            return Ok(None);
+        }
+        let bound_target = bound.join(name);
+        if path_is_unsafe(&bound_target) { return Ok(None); }
+        let expected = self.host.normalize_path(&bound_target.to_string_lossy());
+        self.check_identity(EffectKind::Read, &bound_target, &expected)?;
+        self.host.authorize_read_metadata(&expected, &requested).map_err(|e| runtime_read_error(&requested, e))?;
+        self.host.after_filesystem_authorized();
+        let Ok(Some((actual_name, record))) = query_bound_directory_entry(&directory, name) else { return Ok(None); };
+        let actual_path = bound.join(actual_name);
+        if path_is_unsafe(&actual_path) { return Ok(None); }
+        let actual_identity = self.host.normalize_path(&actual_path.to_string_lossy());
+        // An exact-entry query must not confer access to a differently named
+        // entry, DOS wildcard result or a reparse-selected destination.
+        if actual_identity != expected { return Ok(None); }
+        self.check_identity(EffectKind::Read, &actual_path, &actual_identity)?;
+        self.host.authorize_read_metadata(&actual_identity, &requested).map_err(|e| runtime_read_error(&requested, e))?;
+        if !record.is_dir && requested.to_string_lossy().ends_with(['\\', '/']) {
+            return Err(io_error("stat", &requested, io::Error::new(io::ErrorKind::NotADirectory, "trailing directory separator")));
+        }
+        Ok(Some(FileMetadata { physical: None, prepared_at: None, directory_record: Some(record) }))
     }
 
     /// Set a file's modification and access times. A metadata WRITE on the
     /// operand: authorized exactly like writing its bytes, through the same
     /// check. `touch -t` is the only caller.
     pub fn set_file_times(&self, path: &Path, stamp: std::time::SystemTime) -> Result<(), FlintError> {
-        let (path, file, _, _) = self.open_verified_handle(EffectKind::Write, path, true)?;
-        file.set_times(fs::FileTimes::new().set_modified(stamp).set_accessed(stamp))
-            .map_err(|error| io_error("set file times", &path, error))
+        let (requested, identity) = self.check_resolved(EffectKind::Write, path)?;
+        let entry = write_entry(&identity);
+        let logical_path = requested.clone();
+        self.host.commit_write_bound(BoundWriteRequest {
+            identity, entry, expected_epoch: None, require_single_link: false,
+            #[cfg(windows)]
+            native_created: None,
+            bind: Box::new(|| self.bind_write_target_checked(requested, true)
+                .map_err(|e| e.at_mutation_operand(MutationOperand::Target))),
+            intent: BoundWriteIntent { timestamp: Some(stamp), truncate: false, emissions: Vec::new() },
+        })?;
+        self.record_command_mutation(&logical_path);
+        Ok(())
     }
 
     pub fn canonicalize(&self, path: &Path) -> Result<PathBuf, FlintError> {
-        let (_, _file, bound_path, _) = self.open_verified_handle(EffectKind::Read, path, false)?;
-        Ok(bound_path)
+        self.command_read_entry(path).map(|entry| entry.bound)
     }
 
     pub fn exists(&self, path: &Path) -> Result<bool, FlintError> {
@@ -1809,24 +3824,133 @@ impl<'h> FlintIo<'h> {
         }
     }
 
-    pub fn write(&self, path: &Path, bytes: &[u8], append: bool) -> Result<(), FlintError> {
-        let mut target = self.bind_write_file(path)?;
-        let requested = target.logical_path().to_path_buf();
-        // Resolve the append here so the host receives the file's complete
-        // intended content: the recorded edit path commits whole files, and it
-        // needs the before and after of one write, not a suffix.
-        let content = if append && target.existed {
-            let mut existing = target
-                .read_contents()
-                .map_err(|error| io_error("read for append", &requested, error))?;
-            existing.extend_from_slice(bytes);
-            existing
-        } else {
-            bytes.to_vec()
+    pub(super) fn prepare_redirection_write(&self, path: &Path) -> Result<PreparedRedirectionWrite, FlintError> {
+        let (requested, identity) = self.check_resolved(EffectKind::Write, path)?;
+        let entry = write_entry(&identity);
+        let mut state = entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let target = self.bind_write_file_checked(requested)?;
+        if target.identity() != identity {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                "prepared redirection destination changed before preparation"));
+        }
+        if target.is_directory() {
+            return Err(io_error("open redirection target", path,
+                io::Error::new(io::ErrorKind::IsADirectory, "redirection target is a directory")));
+        }
+        self.host.preview_bound_write(target.identity(), target.logical_path())
+            .map_err(|error| {
+                let mut error = io_error("write", target.logical_path(), error);
+                error.io_failure = None;
+                error
+            })?;
+        let observed = target.write_object_witness()
+            .map_err(|e| io_error("identify redirection target", path, e))?;
+        state.observe(observed.clone());
+        let epoch = state.epoch;
+        drop(state);
+        let linked = LinkedRedirection::prepare(self.host, &target)?;
+        Ok(PreparedRedirectionWrite {
+            path: target.logical_path().to_path_buf(),
+            identity,
+            existed: target.existed(),
+            bound_path: target.bound_path().to_path_buf(),
+            parent_instance: observed.parent,
+            file_instance: observed.file,
+            opened_at: std::time::SystemTime::now(),
+            entry,
+            epoch,
+            lifecycle: Arc::new(Mutex::new(DescriptorLifecycle {
+                disposition: DescriptorDisposition::Pending,
+                witness: Some(target),
+                relocated: None,
+                #[cfg(windows)]
+                native_created: None,
+            })),
+            linked,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish_redirection_write(
+        &self,
+        prepared: PreparedRedirectionWrite,
+        truncate: bool,
+        emissions: Vec<(usize, bool, Vec<u8>)>,
+    ) -> Result<(), FlintError> {
+        self.publish_descriptor(&prepared.read_target(truncate), emissions).map(|_| ())
+    }
+
+    // Preserve descriptor offsets until the current object is bound inside
+    // the serialized host transaction; authorization is consumed only there.
+    pub(super) fn publish_redirection_write_recorded(&self, prepared: &PreparedRedirectionWrite,
+        truncate: bool, emissions: Vec<(usize, bool, Vec<u8>)>) -> Result<Vec<PathBuf>, FlintError> {
+        self.publish_descriptor(&prepared.read_target(truncate), emissions)
+    }
+
+    fn publish_descriptor(&self, descriptor: &PreparedReadTarget,
+        emissions: Vec<(usize, bool, Vec<u8>)>) -> Result<Vec<PathBuf>, FlintError> {
+        let truncate = match descriptor.disposition() {
+            DescriptorDisposition::Detached => return Ok(Vec::new()),
+            DescriptorDisposition::Materialized if emissions.iter().all(|(_, _, bytes)| bytes.is_empty()) => return Ok(Vec::new()),
+            DescriptorDisposition::Materialized => false,
+            DescriptorDisposition::Pending => descriptor.truncate,
         };
-        self.host
-            .commit_write_bound(&mut target, &content)
-            .map_err(|error| io_error("write", &requested, error))
+        self.commit_descriptor_intent(descriptor, BoundWriteIntent { timestamp: None, truncate, emissions })?;
+        Ok(descriptor.linked.as_ref().map_or_else(|| vec![descriptor.location().path], |group| group.paths()))
+    }
+
+    fn commit_descriptor_intent(&self, descriptor: &PreparedReadTarget, intent: BoundWriteIntent) -> Result<(), FlintError> {
+        if let Some(group) = descriptor.linked.as_ref() {
+            self.host.commit_linked_redirection(BoundLinkedWriteRequest {
+                host: self.host, group: group.clone(), intent,
+            })?;
+            descriptor.transition(DescriptorDisposition::Materialized);
+            return Ok(());
+        }
+        let location = descriptor.location();
+        let request = BoundWriteRequest {
+            identity: location.identity.clone(), entry: location.entry.clone(), expected_epoch: Some(location.epoch),
+            require_single_link: true,
+            #[cfg(windows)]
+            native_created: descriptor.native_created(),
+            bind: Box::new(|| {
+                let target = self.bind_write_file(&location.path)?;
+                if target.is_directory() {
+                    return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                        "prepared redirection destination became a directory"));
+                }
+                Ok(target)
+            }),
+            intent,
+        };
+        self.host.commit_write_bound(request)?;
+        descriptor.transition(DescriptorDisposition::Materialized);
+        Ok(())
+    }
+
+    pub fn write(&self, path: &Path, bytes: &[u8], append: bool) -> Result<(), FlintError> {
+        self.write_inner(path, bytes, append, false)
+    }
+
+    pub(super) fn write_transfer(&self, path: &Path, bytes: &[u8]) -> Result<(), FlintError> {
+        self.write_inner(path, bytes, false, true)
+    }
+
+    fn write_inner(&self, path: &Path, bytes: &[u8], append: bool, transfer: bool) -> Result<(), FlintError> {
+        let (requested, identity) = self.check_resolved(EffectKind::Write, path)?;
+        let entry = write_entry(&identity);
+        let logical_path = requested.clone();
+        self.host.commit_write_bound(BoundWriteRequest {
+            identity, entry, expected_epoch: None,
+            require_single_link: false,
+            #[cfg(windows)]
+            native_created: None,
+            bind: Box::new(|| self.bind_write_file_checked(requested).map_err(|error|
+                if transfer { error.at_mutation_operand(MutationOperand::Target) } else { error })),
+            intent: BoundWriteIntent { timestamp: None, truncate: !append, emissions: vec![(0, append, bytes.to_vec())] },
+        })?;
+        self.record_command_mutation(&logical_path);
+        Ok(())
     }
 
     /// Write a Flint-owned runtime file without routing it through the host's
@@ -1843,13 +3967,14 @@ impl<'h> FlintIo<'h> {
 
     pub fn create_dir(&self, path: &Path) -> Result<(), FlintError> {
         let (requested, parent, _bound_path, existed, parent_existed, missing) =
-            self.bind_target(EffectKind::Write, path)?;
+            self.bind_target(EffectKind::Write, path)
+                .map_err(|e| e.at_mutation_operand(MutationOperand::Target))?;
         if existed {
             return Err(io_error(
                 "create directory",
                 &requested,
                 io::Error::new(io::ErrorKind::AlreadyExists, "directory already exists"),
-            ));
+            ).at_mutation_operand(MutationOperand::Target));
         }
         if !parent_existed || missing.len() != 1 {
             return Err(io_error(
@@ -1859,32 +3984,46 @@ impl<'h> FlintIo<'h> {
                     io::ErrorKind::NotFound,
                     "parent directory does not exist",
                 ),
-            ));
+            ).at_mutation_operand(MutationOperand::Target));
         }
         create_directory_child(&parent, &missing[0])
-            .map(|_| ())
-            .map_err(|error| io_error("create directory", &requested, error))
+            .map_err(|error| io_error("create directory", &requested, error))?;
+        self.record_command_mutation(&requested);
+        Ok(())
     }
 
-    pub fn create_dir_all(&self, path: &Path) -> Result<(), FlintError> {
-        self.create_dir_all_inner(path, None)
-    }
-
-    fn create_dir_all_record(
+    fn ensure_copy_directory(
         &self,
         path: &Path,
         created: &mut Vec<PathBuf>,
     ) -> Result<(), FlintError> {
-        self.create_dir_all_inner(path, Some(created))
+        let (requested, parent, bound_path, existed, parent_existed, missing) =
+            self.bind_target(EffectKind::Write, path)
+                .map_err(|e| e.at_mutation_operand(MutationOperand::DirectoryDestination))?;
+        if existed {
+            if parent.metadata().map_err(|e| io_error("inspect copy directory", &requested,e))?.is_dir() {
+                return Ok(());
+            }
+            return Err(io_error("copy directory", &requested,
+                io::Error::new(io::ErrorKind::AlreadyExists,"directory destination is a regular file"))
+                .at_mutation_operand(MutationOperand::DirectoryDestination));
+        }
+        if !parent_existed || missing.len()!=1 {
+            return Err(io_error("copy directory", &requested,
+                io::Error::new(io::ErrorKind::NotFound,"parent directory does not exist"))
+                .at_mutation_operand(MutationOperand::DirectoryDestination));
+        }
+        create_directory_child(&parent,&missing[0])
+            .map_err(|e| io_error("create copy directory",&requested,e))?;
+        self.record_command_mutation(&requested);
+        created.push(bound_path);
+        Ok(())
     }
 
-    fn create_dir_all_inner(
-        &self,
-        path: &Path,
-        mut created: Option<&mut Vec<PathBuf>>,
-    ) -> Result<(), FlintError> {
+    pub fn create_dir_all(&self, path: &Path) -> Result<(), FlintError> {
         let (requested, parent, _bound_path, existed, _parent_existed, missing) =
-            self.bind_target(EffectKind::Write, path)?;
+            self.bind_target(EffectKind::Write, path)
+                .map_err(|e| e.at_mutation_operand(MutationOperand::Target))?;
         if existed {
             if parent
                 .metadata()
@@ -1897,41 +4036,71 @@ impl<'h> FlintIo<'h> {
                 "create directory",
                 &requested,
                 io::Error::new(io::ErrorKind::AlreadyExists, "target is not a directory"),
-            ));
+            ).at_mutation_operand(MutationOperand::Target));
         }
-        let mut current_path = created
-            .as_ref()
-            .map(|_| bound_path_for_handle(&parent))
-            .transpose()
-            .map_err(|error| io_error("resolve directory parent", &requested, error))?;
         let mut current = parent;
+        let mut logical = requested.clone();
+        for _ in &missing { logical.pop(); }
         for name in missing.iter().rev() {
             current = create_directory_child(&current, name)
                 .map_err(|error| io_error("create directory", &requested, error))?;
-            if let Some(path) = current_path.as_mut() {
-                path.push(name);
-                if let Some(created) = created.as_mut() {
-                    (**created).push(path.clone());
-                }
-            }
+            logical.push(name);
+            self.record_command_mutation(&logical);
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn remove(&self, path: &Path, recursive: bool) -> Result<(), FlintError> {
-        if recursive {
-            let mut target = self.bind_delete_file(path)?;
-            let requested = target.logical_path().to_path_buf();
-            return self
-                .host
-                .commit_remove_tree_bound(&mut target)
-                .map_err(|error| io_error("remove", &requested, error));
-        }
-        let mut target = self.bind_delete_file(path)?;
+        self.remove_inner(path,recursive,false)
+    }
+
+    pub(super) fn remove_command(&self,path:&Path,recursive:bool)->Result<(),FlintError>{
+        self.remove_inner(path,recursive,true)
+    }
+
+    fn remove_inner(&self, path: &Path, recursive: bool, shell_rm: bool) -> Result<(), FlintError> {
+        let mut target = self.bind_delete_file(path)
+            .map_err(|e| if shell_rm { e.at_mutation_operand(MutationOperand::Target) } else { e })?;
         let requested = target.logical_path().to_path_buf();
-        self.host
-            .commit_remove_bound(&mut target)
-            .map_err(|error| io_error("remove", &requested, error))
+        if shell_rm && target.existed() {
+            if path.to_string_lossy().ends_with(['/', '\\']) && !target.is_directory() {
+                return Err(io_error("remove",&requested,io::Error::new(io::ErrorKind::NotADirectory,"trailing separator requires a directory"))
+                    .at_mutation_operand(MutationOperand::Target));
+            }
+            if target.is_directory() && !recursive {
+                return Err(io_error("remove",&requested,io::Error::new(io::ErrorKind::IsADirectory,"nonrecursive rm cannot remove a directory"))
+                    .at_mutation_operand(MutationOperand::Target));
+            }
+        }
+        if self.linked_descriptor_contains(target.identity()) {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                "overlapping removal of an open hard-link descriptor requires object namespace transition"));
+        }
+        let descriptor = self.active_descriptor(target.identity());
+        if let Some(descriptor) = &descriptor {
+            descriptor.verify_witness(&target)?;
+            if !target.existed() && descriptor.projects_empty() {
+                self.host.authorize_bound_path(target.identity(), &requested, "delete")
+                    .map_err(|e| io_error("authorize projected deletion", &requested, e))?;
+                descriptor.transition(DescriptorDisposition::Detached);
+                return Ok(());
+            }
+        }
+        let result = if recursive {
+            self.host.commit_remove_tree_bound(&mut target)
+        } else {
+            self.host.commit_remove_bound(&mut target)
+        };
+        result.map_err(|error| {
+            let missing = !target.existed() && error.kind() == io::ErrorKind::NotFound;
+            let error = io_error("remove", &requested, error);
+            if shell_rm && missing { error.at_mutation_operand(MutationOperand::Target) } else { error }
+        })?;
+        drop(target);
+        if let Some(descriptor) = descriptor { descriptor.transition(DescriptorDisposition::Detached); }
+        self.record_command_mutation(&requested);
+        Ok(())
     }
 
     /// Remove one Flint-owned runtime file while retaining Flint's bound-path
@@ -1946,41 +4115,34 @@ impl<'h> FlintIo<'h> {
     }
 
     pub fn copy_recursive(&self, from: &Path, to: &Path) -> Result<(), FlintError> {
-        let (requested, file, bound_path, identity) = self.open_bound_read_entry(from)?;
-        let source_metadata = file
-            .metadata()
-            .map_err(|error| io_error("inspect copy source", &requested, error))?;
-        if !source_metadata.is_dir() {
-            if !source_metadata.is_file() {
+        let source = self.command_bound_read_entry(from)
+            .map_err(|e| e.at_mutation_operand(MutationOperand::Source))?;
+        if !source.data.metadata().is_dir() {
+            if !source.data.metadata().is_file() {
                 return Err(FlintError::runtime(
                     FlintErrorCode::IoDenied,
                     "cp refuses a non-regular source file",
                 ));
             }
-            let source = FlintBoundFile::new(
-                file,
-                requested,
-                bound_path,
-                identity,
-                None,
-                None,
-                true,
-                false,
-            );
             self.copy_bound_file_to_path(source, to)?;
             return Ok(());
         }
 
-        let tree = bound_read_tree_from_parts(requested, file, bound_path)?;
+        let tree = bound_read_tree_from_parts(source.requested, source.data.file.expect("verified physical directory"), source.bound)?;
         let mut entries = Vec::new();
         collect_copy_tree(self, &tree, Path::new(""), &mut entries)?;
 
         let (_, destination_anchor, _, existed, _, _) =
-            self.bind_target(EffectKind::Write, to)?;
+            self.bind_target(EffectKind::Write, to)
+                .map_err(|e| e.at_mutation_operand(MutationOperand::Destination))?;
         let anchor_path = bound_path_for_handle(&destination_anchor)
             .map_err(|error| io_error("resolve copy destination", to, error))?;
         let anchor_identity = self.identity_of(&anchor_path);
         let source_root_identity = self.identity_of(tree.bound_root());
+        if existed && anchor_identity == source_root_identity {
+            return Err(FlintError::runtime(FlintErrorCode::ExecutionFailed,"cp source and destination are the same directory")
+                .with_io_failure(IoFailure::SameFile).at_mutation_operand(MutationOperand::Destination));
+        }
         if self
             .host
             .identity_within(&anchor_identity, &source_root_identity)
@@ -2005,12 +4167,12 @@ impl<'h> FlintIo<'h> {
 
         let mut changed = Vec::new();
         let result = (|| {
-            self.create_dir_all_record(to, &mut changed)?;
+            self.ensure_copy_directory(to, &mut changed)?;
             for entry in &entries {
                 let (relative, is_directory) = entry.parts();
                 let target = to.join(relative);
                 if is_directory {
-                    self.create_dir_all_record(&target, &mut changed)?;
+                    self.ensure_copy_directory(&target, &mut changed)?;
                 } else {
                     self.copy_read_tree_file(&tree, relative, &target)?;
                     changed.push(target);
@@ -2020,88 +4182,6 @@ impl<'h> FlintIo<'h> {
         })();
         if let Err(error) = result {
             return Err(partial_copy_error(error, changed));
-        }
-        Ok(())
-    }
-
-    fn create_parent_dirs_for_target_record(
-        &self,
-        target: &Path,
-        created: &mut Vec<PathBuf>,
-    ) -> Result<(), FlintError> {
-        let requested = self.check(EffectKind::Write, target)?;
-        let parent_path = requested.parent().ok_or_else(|| {
-            FlintError::runtime(
-                FlintErrorCode::IoDenied,
-                format!("FlintIo rejected a path without a parent: {}", requested.display()),
-            )
-        })?;
-        let mut ancestor = parent_path.to_path_buf();
-        let mut missing = Vec::new();
-        let (mut current, mut current_path) = loop {
-            match open_bound_handle(&ancestor, false) {
-                Ok(parent) => {
-                    let bound_path = bound_path_for_handle(&parent)
-                        .map_err(|error| io_error("resolve directory parent", &requested, error))?;
-                    if path_is_unsafe(&bound_path)
-                        || bound_handle_is_reparse(&parent)
-                            .map_err(|error| io_error("inspect directory parent", &requested, error))?
-                    {
-                        return Err(unsafe_path_error(EffectKind::Write, &bound_path));
-                    }
-                    if !parent
-                        .metadata()
-                        .map_err(|error| io_error("inspect directory parent", &requested, error))?
-                        .is_dir()
-                    {
-                        return Err(io_error(
-                            "open parent",
-                            &requested,
-                            io::Error::new(
-                                io::ErrorKind::NotADirectory,
-                                "bound parent is not a directory",
-                            ),
-                        ));
-                    }
-                    break (parent, bound_path);
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let Some(name) = ancestor.file_name() else {
-                        return Err(io_error("open parent", &requested, error));
-                    };
-                    missing.push(name.to_os_string());
-                    if !ancestor.pop() {
-                        return Err(io_error("open parent", &requested, error));
-                    }
-                }
-                Err(error) => return Err(io_error("open parent", &requested, error)),
-            }
-        };
-        if missing.is_empty() {
-            return Ok(());
-        }
-
-        let mut bound_target = current_path.clone();
-        for name in missing.iter().rev() {
-            bound_target.push(name);
-        }
-        bound_target.push(requested.file_name().ok_or_else(|| {
-            FlintError::runtime(
-                FlintErrorCode::IoDenied,
-                format!("FlintIo rejected a path without a filename: {}", requested.display()),
-            )
-        })?);
-        if path_is_unsafe(&bound_target) {
-            return Err(unsafe_path_error(EffectKind::Write, &bound_target));
-        }
-        let identity = self.identity_of(&bound_target);
-        self.check_identity(EffectKind::Write, &bound_target, &identity)?;
-        self.host.after_filesystem_authorized();
-        for name in missing.iter().rev() {
-            current = create_directory_child(&current, name)
-                .map_err(|error| io_error("create directory", &requested, error))?;
-            current_path.push(name);
-            created.push(current_path.clone());
         }
         Ok(())
     }
@@ -2130,6 +4210,7 @@ impl<'h> FlintIo<'h> {
         }
         let mut entries = read_directory_from_handle(&directory, relative)
             .map_err(|error| io_error("read copy directory", &requested, error))?;
+        self.add_prepared_directory_entries(&directory, &requested, &bound_path, relative, &mut entries)?;
         for entry in &mut entries {
             if entry.is_reparse {
                 entry.followable = false;
@@ -2142,16 +4223,8 @@ impl<'h> FlintIo<'h> {
         &self,
         tree: &FlintBoundReadTree,
         relative: &Path,
-    ) -> Result<fs::Metadata, FlintError> {
-        let requested = tree.logical_root.join(relative);
-        self.check(EffectKind::Read, &requested)?;
-        let file = tree.open_read(relative)?;
-        let bound_path = bound_path_for_handle(&file)
-            .map_err(|error| io_error("resolve copy source", &requested, error))?;
-        let identity = self.identity_of(&bound_path);
-        self.check_identity(EffectKind::Read, &bound_path, &identity)?;
-        file.metadata()
-            .map_err(|error| io_error("inspect copy source", &requested, error))
+    ) -> Result<FileMetadata, FlintError> {
+        self.command_tree_read_entry(tree, relative).map(|entry| entry.data.metadata)
     }
 
     fn copy_read_tree_file(
@@ -2160,30 +4233,14 @@ impl<'h> FlintIo<'h> {
         relative: &Path,
         to: &Path,
     ) -> Result<u64, FlintError> {
-        let requested = tree.logical_root.join(relative);
-        self.check(EffectKind::Read, &requested)?;
-        let file = tree.open_read(relative)?;
-        let bound_path = bound_path_for_handle(&file)
-            .map_err(|error| io_error("resolve copy source", &requested, error))?;
-        let identity = self.identity_of(&bound_path);
-        self.check_identity(EffectKind::Read, &bound_path, &identity)?;
-        let source = FlintBoundFile::new(
-            file,
-            requested,
-            bound_path,
-            identity,
-            None,
-            None,
-            true,
-            false,
-        );
+        let source = self.command_tree_read_entry(tree, relative)?;
         let destination = self.bind_write_file(to)?;
         self.copy_bound_files(source, destination)
     }
 
     fn copy_bound_files(
         &self,
-        mut source: FlintBoundFile,
+        mut source: CommandReadEntry,
         mut destination: FlintBoundFile,
     ) -> Result<u64, FlintError> {
         if destination.is_directory() {
@@ -2191,13 +4248,52 @@ impl<'h> FlintIo<'h> {
                 "copy",
                 destination.logical_path(),
                 io::Error::new(io::ErrorKind::IsADirectory, "destination is a directory"),
-            ));
+            ).at_mutation_operand(MutationOperand::Destination));
         }
-        if source.identity() == destination.identity() {
+        let same_object=if destination.existed && destination.target_handle {
+            if let Some(file)=source.data.file.as_ref() {
+                let left=bound_file_version_identity(file).map_err(|e|io_error("identify copy source",&source.requested,e))?;
+                let right=bound_file_version_identity(&destination.file).map_err(|e|io_error("identify copy destination",destination.logical_path(),e))?;
+                left.file_id==right.file_id
+            } else {false}
+        } else {false};
+        if source.identity == destination.identity() || same_object {
             return Err(FlintError::runtime(
                 FlintErrorCode::ExecutionFailed,
                 "FlintIo cannot copy a file onto itself",
-            ));
+            ).with_io_failure(IoFailure::SameFile).at_mutation_operand(MutationOperand::Destination));
+        }
+        let linked_copy = self.prepared_reads.lock().unwrap_or_else(|p| p.into_inner())
+            .get(&std::thread::current().id()).and_then(|view| view.targets.iter().find(|target|
+                target.disposition() != DescriptorDisposition::Detached &&
+                target.linked.as_ref().is_some_and(|group| group.names.iter().any(|entry| entry.identity == destination.identity()))).cloned());
+        if let Some(descriptor) = linked_copy.or_else(|| self.active_descriptor(destination.identity())) {
+            if let Some(group) = descriptor.linked.as_ref() {
+                if group.names.iter().any(|entry| entry.identity == source.identity) {
+                    return Err(FlintError::runtime(FlintErrorCode::ExecutionFailed,
+                        "FlintIo cannot copy a file onto itself through a hard-link alias").with_io_failure(IoFailure::SameFile).at_mutation_operand(MutationOperand::Destination));
+                }
+                let member = group.names.iter().find(|entry| entry.identity == destination.identity())
+                    .ok_or_else(|| FlintError::runtime(FlintErrorCode::IoDenied, "copy destination not in linked descriptor group"))?;
+                let observed = destination.write_object_witness().map_err(|e| io_error("identify copy alias", destination.logical_path(), e))?;
+                let state = member.coordinator.lock().unwrap_or_else(|p| p.into_inner());
+                if state.epoch != member.epoch || state.current.as_ref() != Some(&observed) {
+                    return Err(FlintError::runtime(FlintErrorCode::IoDenied, "copy alias changed before publication"));
+                }
+            } else {
+                descriptor.verify_witness(&destination)?;
+            }
+            let mut bytes = Vec::new();
+            source.data.read_to_end(&mut bytes)
+                .map_err(|e| io_error("copy source", &source.requested, e))?;
+            let count = bytes.len() as u64;
+            self.commit_descriptor_intent(&descriptor, BoundWriteIntent {
+                timestamp: None, truncate: true, emissions: vec![(0, false, bytes)],
+            })?;
+            if let Some(group) = descriptor.linked.as_ref() {
+                for path in group.paths() { self.record_command_mutation(&path); }
+            } else { self.record_command_mutation(destination.logical_path()); }
+            return Ok(count);
         }
         self.host
             .authorize_bound_path(
@@ -2208,22 +4304,21 @@ impl<'h> FlintIo<'h> {
             .map_err(|error| {
                 io_error("authorize copy destination", destination.logical_path(), error)
             })?;
-        source
-            .copy_contents_to(&mut destination)
-            .map_err(|error| io_error("copy", destination.logical_path(), error))
+        let bytes = FlintBoundFile::copy_contents_from(&mut destination, &mut source.data)
+            .map_err(|error| io_error("copy", destination.logical_path(), error))?;
+        self.record_command_mutation(destination.logical_path());
+        Ok(bytes)
     }
 
     pub fn copy(&self, from: &Path, to: &Path) -> Result<u64, FlintError> {
-        let (requested_from, source_handle, bound_from, source_identity) =
-            self.open_bound_read_entry(from)?;
-        let source_metadata = source_handle
-            .metadata()
-            .map_err(|error| io_error("inspect copy source", &requested_from, error))?;
+        let source = self.command_bound_read_entry(from)
+            .map_err(|e| e.at_mutation_operand(MutationOperand::Source))?;
+        let source_metadata = source.data.metadata();
         if source_metadata.is_dir() {
             return Err(FlintError::runtime(
-                FlintErrorCode::IoDenied,
+                FlintErrorCode::ExecutionFailed,
                 "directory copy requires -r",
-            ));
+            ).with_io_failure(IoFailure::IsDirectory).at_mutation_operand(MutationOperand::Source));
         }
         if !source_metadata.is_file() {
             return Err(FlintError::runtime(
@@ -2231,45 +4326,90 @@ impl<'h> FlintIo<'h> {
                 "cp refuses a non-regular source file",
             ));
         }
-        let source = FlintBoundFile::new(
-            source_handle,
-            requested_from,
-            bound_from,
-            source_identity,
-            None,
-            None,
-            true,
-            false,
-        );
         self.copy_bound_file_to_path(source, to)
     }
 
     fn copy_bound_file_to_path(
         &self,
-        source: FlintBoundFile,
+        source: CommandReadEntry,
         to: &Path,
     ) -> Result<u64, FlintError> {
-        let mut changed = Vec::new();
-        let result = (|| {
-            let destination = match self.bind_write_file(to) {
-                Ok(destination) => destination,
-                Err(error) if error.io_failure == Some(IoFailure::NotFound) => {
-                    self.create_parent_dirs_for_target_record(to, &mut changed)?;
-                    self.bind_write_file(to)?
-                }
-                Err(error) => return Err(error),
-            };
-            self.copy_bound_files(source, destination)
-        })();
-        match result {
-            Ok(bytes) => Ok(bytes),
-            Err(error) => Err(partial_copy_error(error, changed)),
+        if to.to_string_lossy().ends_with(['/', '\\']) {
+            self.check(EffectKind::Write,to)?;
+            return Err(io_error("copy",to,io::Error::new(io::ErrorKind::NotADirectory,"file destination has a trailing separator"))
+                .at_mutation_operand(MutationOperand::Destination));
         }
+        let destination = self.bind_write_file(to)
+            .map_err(|e| e.at_mutation_operand(MutationOperand::Destination))?;
+        self.copy_bound_files(source, destination)
+    }
+
+    pub(super) fn check_same_rename_operand(&self,path:&Path)->Result<(),FlintError>{
+        self.check(EffectKind::Write,path)?;
+        let target=self.bind_delete_file(path)?;
+        if !target.existed() {
+            return Err(io_error("inspect rename source",path,io::Error::new(io::ErrorKind::NotFound,"source does not exist"))
+                .at_mutation_operand(MutationOperand::Source));
+        }
+        self.host.preview_bound_write(target.identity(),target.logical_path())
+            .map_err(|e|io_error("authorize rename destination",path,e))?;
+        Ok(())
     }
 
     pub fn rename(&self, from: &Path, to: &Path) -> Result<(), FlintError> {
-        let source = self.bind_parent_target(EffectKind::Delete, from)?;
-        let destination = self.bind_parent_target(EffectKind::Write, to)?;
+        let source = self.bind_parent_target(EffectKind::Delete, from)
+            .map_err(|e| e.at_mutation_operand(MutationOperand::Source))?;
+        let destination = self.bind_parent_target(EffectKind::Write, to)
+            .map_err(|e| e.at_mutation_operand(MutationOperand::Destination))?;
+        if self.linked_descriptor_contains(&source.identity) || self.linked_descriptor_contains(&destination.identity) {
+            return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                "overlapping rename of an open hard-link descriptor requires object namespace transition"));
+        }
+        if source.identity != destination.identity {
+            if let Some(descriptor) = self.active_descriptor(&source.identity) {
+                let source_parent = bound_directory_instance_identity(&source.parent)
+                    .map_err(|e| io_error("identify rename source parent", &source.requested, e))?;
+                let destination_parent = bound_directory_instance_identity(&destination.parent)
+                    .map_err(|e| io_error("identify rename destination parent", &destination.requested, e))?;
+                let request = BoundRedirectRenameRequest {
+                    source_descriptor: descriptor,
+                    destination_descriptor: self.active_descriptor(&destination.identity),
+                    destination_identity: destination.identity.clone(),
+                    bind: Box::new(|| {
+                        let write = self.bind_write_file(&source.requested)?;
+                        let delete = self.bind_delete_file(&source.requested)?;
+                        let target = self.bind_write_file(&destination.requested)?;
+                        let source_witness = write.write_object_witness()
+                            .map_err(|e| io_error("identify rename source", &source.requested, e))?;
+                        let destination_witness = target.write_object_witness()
+                            .map_err(|e| io_error("identify rename destination", &destination.requested, e))?;
+                        if source_witness.parent != source_parent || destination_witness.parent != destination_parent {
+                            return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                                "redirected rename parent changed before commit"));
+                        }
+                        Ok((write, delete, target))
+                    }),
+                };
+                self.host.commit_redirected_rename(request)?;
+                self.record_command_mutation(&source.requested);
+                self.record_command_mutation(&destination.requested);
+                return Ok(());
+            }
+        }
+        let replaced_descriptor = if source.identity != destination.identity {
+            self.active_descriptor(&destination.identity)
+        } else { None };
+        if let Some(descriptor) = &replaced_descriptor {
+            let bound = self.bind_write_file(&destination.requested)?;
+            descriptor.verify_witness(&bound)?;
+            let parent = bound_directory_instance_identity(&destination.parent)
+                .map_err(|e| io_error("identify rename destination parent", &destination.requested, e))?;
+            if bound.write_object_witness()
+                .map_err(|e| io_error("identify rename destination", &destination.requested, e))?.parent != parent {
+                return Err(FlintError::runtime(FlintErrorCode::IoDenied,
+                    "rename destination parent changed before mutation"));
+            }
+        }
         self.host
             .authorize_bound_path(&source.identity, &source.requested, "delete")
             .map_err(|error| io_error("authorize rename source", &source.requested, error))?;
@@ -2282,22 +4422,61 @@ impl<'h> FlintIo<'h> {
             let source_handle = open_delete_bound_child_handle(&source.parent, &source.name)
                 .map_err(|error| {
                 io_error("open rename source", &source.requested, error)
+                    .at_mutation_operand(MutationOperand::Source)
             })?;
             let source_path = bound_path_for_handle(&source_handle).map_err(|error| {
                 io_error("resolve rename source", &source.requested, error)
             })?;
             let source_identity = self.identity_of(&source_path);
             self.check_identity(EffectKind::Delete, &source_path, &source_identity)?;
+            let is_directory=source_handle.metadata()
+                .map_err(|e|io_error("inspect rename source",&source.requested,e))?.is_dir()
+                && !handle_is_reparse(&source_handle).map_err(|e|io_error("inspect rename source",&source.requested,e))?;
+            if source.requested.to_string_lossy().ends_with(['/', '\\']) && !is_directory {
+                return Err(io_error("rename",&source.requested,io::Error::new(io::ErrorKind::NotADirectory,"trailing separator requires a directory"))
+                    .at_mutation_operand(MutationOperand::Source));
+            }
+            if destination.requested.to_string_lossy().ends_with(['/', '\\']) && !is_directory {
+                return Err(io_error("rename",&destination.requested,io::Error::new(io::ErrorKind::NotFound,"trailing separator requires a directory"))
+                    .at_mutation_operand(MutationOperand::Destination));
+            }
+            if is_directory && source_identity != destination.identity &&
+                self.host.identity_within(&destination.identity,&source_identity) {
+                return Err(FlintError::runtime(FlintErrorCode::ExecutionFailed,"mv refuses a destination inside its source tree")
+                    .with_io_failure(IoFailure::InvalidInput).at_mutation_operand(MutationOperand::SelfTree));
+            }
             self.host.after_filesystem_authorized();
-            rename_bound(&source_handle, &destination.parent, &destination.name)
-                .map_err(|error| io_error("rename", &destination.requested, error))
+            if (is_directory && source_identity != destination.identity) || replaced_descriptor.is_some() {
+                // FileRenameInformationEx + POSIX_SEMANTICS performs the
+                // replacement and enforces compatible types and emptiness
+                // atomically in the kernel. Legacy replacement can replace a
+                // regular file with a directory; no-replace rejects even an
+                // empty directory. Do not pre-delete or race a type probe.
+                rename_bound_over_open_destination(&source_handle, &destination.parent, &destination.name)
+            } else {
+                rename_bound(&source_handle, &destination.parent, &destination.name)
+            }.map_err(|error| {
+                let error = io_error("rename", &destination.requested, error);
+                let role = if is_directory && error.io_failure == Some(IoFailure::NotADirectory) {
+                    MutationOperand::DirectoryDestination
+                } else { MutationOperand::Destination };
+                error.at_mutation_operand(role)
+            })?;
+            if let Some(descriptor) = replaced_descriptor { descriptor.transition(DescriptorDisposition::Detached); }
+            self.record_command_mutation(&source.requested);
+            self.record_command_mutation(&destination.requested);
+            Ok(())
         }
 
         #[cfg(unix)]
         {
             self.host.after_filesystem_authorized();
             rename_bound(&source, &destination)
-                .map_err(|error| io_error("rename", &destination.requested, error))
+                .map_err(|error| io_error("rename", &destination.requested, error))?;
+            if let Some(descriptor) = replaced_descriptor { descriptor.transition(DescriptorDisposition::Detached); }
+            self.record_command_mutation(&source.requested);
+            self.record_command_mutation(&destination.requested);
+            Ok(())
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -2310,165 +4489,91 @@ impl<'h> FlintIo<'h> {
         }
     }
 
-    pub fn glob(&self, cwd: &Path, pattern: &str) -> Result<Vec<PathBuf>, FlintError> {
-        let absolute = resolve_path(cwd, pattern);
-        let (base, segments) = glob_base_and_segments(&absolute);
+    /// Expand each component with its own quote mask. The physical path
+    /// remains separate from the spelling supplied to the downstream argv.
+    /// Never use a matched pathname as a new authorization root.
+    fn glob_walk(&self, cwd: &Path, pattern: &str, mask: &[bool]) -> Result<Vec<GlobMatch>, FlintError> {
+        let normalized = if cfg!(windows) { pattern.replace('\\', "/") } else { pattern.to_owned() };
+        let chars = normalized.chars().collect::<Vec<_>>();
+        let segments = glob_pattern_segments(&normalized);
+        let first = segments.iter().position(|&(start, end)| {
+            has_active_glob(&chars[start..end].iter().collect::<String>(), mask.get(start..end).unwrap_or(&[]))
+        });
+        let Some(first) = first else {
+            let path = resolve_path(cwd, pattern);
+            return match self.open_verified_handle(EffectKind::Read, &path, false) {
+                Ok(_) => Ok(vec![GlobMatch { path, spelling: normalized }]),
+                Err(error) if error.code == FlintErrorCode::IoDenied => Err(error),
+                Err(_) => Ok(Vec::new()),
+            };
+        };
+        let prefix = chars[..segments[first].0].iter().collect::<String>();
+        let base = resolve_path(cwd, &prefix);
         self.check(EffectKind::Read, &base)?;
-        let mut current = vec![base];
-        for segment in segments {
+        let mut current = vec![GlobMatch { path: base, spelling: prefix }];
+        for (index, &(start, end)) in segments.iter().enumerate().skip(first) {
+            let segment = chars[start..end].iter().collect::<String>();
+            let segment_mask = mask.get(start..end).unwrap_or(&[]);
+            let active = has_active_glob(&segment, segment_mask);
+            let directory_required = index + 1 < segments.len() || end < chars.len();
             let mut next = Vec::new();
-            for dir in current {
-                if has_glob_meta(&segment) {
-                    // FLINT-GLOB-005. This was `self.read_dir(&dir)?`, so a
-                    // pattern whose directory does not exist ABORTED THE RUN:
-                    //
-                    //   echo nodir/*.rs            bash prints `nodir/*.rs`
-                    //   cat nodir/*.rs || echo ok  bash recovers
-                    //
-                    // Flint killed the script in both. A directory that is not
-                    // there contributes no candidates -- that is a miss, not an
-                    // error, and the pattern then falls through as literal the
-                    // way an unmatched glob already does.
-                    //
-                    // Same rule as every other read on this boundary: a broker
-                    // denial is NOT a miss and still propagates.
-                    let entries = match self.read_dir(&dir) {
+            for branch in current {
+                let candidates = if active {
+                    let entries = match self.read_dir(&branch.path) {
                         Ok(entries) => entries,
-                        Err(error) if error.code == FlintErrorCode::IoDenied => {
-                            return Err(error)
-                        }
+                        Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
                         Err(_) => continue,
                     };
-                    for entry in entries {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if glob_segment_matches(&segment, &name) {
-                            next.push(entry.path());
-                        }
-                    }
+                    entries.into_iter().filter_map(|entry| {
+                        let name = entry.file_name().into_string().ok()?;
+                        // POSIX shell pathname expansion does not match a
+                        // leading period unless the component starts with a
+                        // literal period (not a bracket expression or '?').
+                        // Keep this rule local to pathname expansion; find
+                        // -name and other filename filters use the matcher too.
+                        if name.starts_with('.') && !segment.starts_with('.') { return None; }
+                        if glob_segment_matches_masked(&segment, segment_mask, &name, true) {
+                            Some((entry.path(), name))
+                        } else { None }
+                    }).collect::<Vec<_>>()
                 } else {
-                    next.push(dir.join(&segment));
+                    vec![(branch.path.join(&segment), segment.clone())]
+                };
+                for (path, spelling) in candidates {
+                    // Validate EACH component, including a literal suffix.
+                    // In particular, Windows may normalize file/.. to the
+                    // file's parent: require a real directory before using
+                    // any non-final component or satisfying a trailing '/'.
+                    match self.open_verified_handle(EffectKind::Read, &path, false) {
+                        Ok((_, handle, _, _)) => {
+                            if directory_required && !handle.metadata()
+                                .map_err(|error| io_error("inspect glob directory", &path, error))?.is_dir() {
+                                continue;
+                            }
+                        }
+                        Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
+                        Err(_) => continue,
+                    }
+                    let mut rendered = branch.spelling.clone();
+                    rendered.push_str(&spelling);
+                    if directory_required { rendered.push('/'); }
+                    next.push(GlobMatch { path, spelling: rendered });
                 }
             }
             current = next;
         }
-        let mut existing = Vec::with_capacity(current.len());
-        for path in current {
-            // A final literal segment was previously appended without going
-            // through the broker. That exposed an outside target reached via
-            // a safe-looking lexical parent (for example, `root/*/secret`)
-            // even though the later direct read would be denied. Open the
-            // candidate through the same verified-handle boundary used by
-            // reads; an absent candidate is still an ordinary glob miss.
-            match self.open_verified_handle(EffectKind::Read, &path, false) {
-                Ok(_) => existing.push(path),
-                Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
-                Err(error) if error.io_failure == Some(IoFailure::NotFound) => {}
-                Err(_) => {}
-            }
-        }
-        let mut current = existing;
-        current.sort_by_key(|path| path.to_string_lossy().into_owned());
+        current.sort_by(|a,b| a.spelling.cmp(&b.spelling));
         Ok(current)
     }
 
-    pub fn glob_with_mask(
-        &self,
-        cwd: &Path,
-        pattern: &str,
-        mask: &[bool],
-    ) -> Result<Vec<PathBuf>, FlintError> {
-        if !has_active_glob(pattern, mask) {
-            let literal = resolve_path(cwd, pattern);
-            self.check(EffectKind::Read, &literal)?;
-            return Ok(vec![literal]);
-        }
-        let absolute = resolve_path(cwd, pattern);
-        let parent = absolute
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let name = absolute
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        let name_start = pattern
-            .rfind(['/', '\\'])
-            .map(|index| pattern[..index].chars().count() + 1)
-            .unwrap_or(0);
-        let name_mask = mask.get(name_start..).unwrap_or(&[]);
-        // Wildcard-parent traversal remains the C21 contract. Preserve the
-        // existing traversal path for an entirely active pattern, but fail
-        // closed when a protected parent metacharacter would otherwise be
-        // reinterpreted by the legacy unmasked walker.
-        if has_glob_meta_in_normal_components(parent) {
-            // C04 REGRESSION FIX. This asked whether EVERY character of the
-            // pattern was mask-active. The mask marks unquoted glob syntax per
-            // character, including `-`, `!` and `^` when they can be class
-            // operators; `/`, letters and dots are false even in an unquoted
-            // word. `sub/*/f.rs`
-            // could therefore never satisfy it, delegation never happened, and
-            // the multi-component walker this branch exists to reach became
-            // unreachable. Every wildcard-parent pattern came back literal, and
-            // the missing-directory miss handling inside `glob` (FLINT-GLOB-005)
-            // never ran either.
-            //
-            // The question that actually matters is narrower: `glob` is
-            // UNMASKED, so it will treat every metacharacter in the pattern as
-            // live. Handing it a pattern is only safe when none of them is
-            // quoted or escaped. Asking exactly that restores the pre-C04
-            // traversal while keeping C04's provenance -- and it is strictly
-            // safer than pre-C04, which had no mask to consult at all.
-            //
-            // A protected metacharacter anywhere still falls through to the
-            // literal result below, which is the existing narrow behaviour.
-            // Expanding those correctly needs the mask-aware multi-component
-            // walker, and that is C21's scope, not this correction's.
-            let delegation_cannot_reactivate = !has_protected_glob_syntax(pattern, mask);
-            return if delegation_cannot_reactivate {
-                self.glob(cwd, pattern)
-            } else {
-                Ok(vec![resolve_path(cwd, pattern)])
-            };
-        }
-        let mut matches = Vec::new();
-        // FLINT-GLOB-005, applied to the masked basename path as well.
-        //
-        // `glob` already treats an absent directory as contributing no
-        // candidates -- a miss, not an error -- so `echo nodir/*.rs` prints the
-        // pattern and `cat nodir/*.rs || echo ok` recovers. Before C04 every
-        // pattern went through `glob` and inherited that. C04 routed expansion
-        // here instead, where `read_dir(parent)?` propagated NotFound and killed
-        // the run, so the same three oracle cases regressed even though their
-        // wildcard is in the basename and never reaches the branch above.
-        //
-        // A broker denial is NOT a miss and still propagates: this must stay
-        // fail-closed on IoDenied, exactly as `glob` does.
-        let entries = match self.read_dir(parent) {
-            Ok(entries) => entries,
-            Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
-            Err(_) => Vec::new(),
-        };
-        for entry in entries {
-            let matches_pattern = entry
-                .file_name()
-                .to_str()
-                .map(|value| glob_segment_matches_masked(name, name_mask, value, true))
-                .unwrap_or(false);
-            if matches_pattern {
-                // A matching directory entry may itself be a symlink or
-                // junction. Check the resolved candidate before retaining it;
-                // operation-time checking alone is too late because the
-                // expansion layer exposes the returned path.
-                let candidate = entry.path();
-                match self.open_verified_handle(EffectKind::Read, &candidate, false) {
-                    Ok(_) => matches.push(candidate),
-                    Err(error) if error.code == FlintErrorCode::IoDenied => return Err(error),
-                    Err(_) => {}
-                }
-            }
-        }
-        matches.sort_by_key(|path| path.to_string_lossy().into_owned());
-        Ok(matches)
+    #[cfg(test)]
+    pub fn glob(&self, cwd: &Path, pattern: &str) -> Result<Vec<PathBuf>, FlintError> {
+        let mask = vec![true; pattern.chars().count()];
+        self.glob_walk(cwd, pattern, &mask).map(|matches| matches.into_iter().map(|m| m.path).collect())
+    }
+
+    pub fn glob_with_mask(&self, cwd: &Path, pattern: &str, mask: &[bool]) -> Result<Vec<String>, FlintError> {
+        self.glob_walk(cwd, pattern, mask).map(|matches| matches.into_iter().map(|m| m.spelling).collect())
     }
 }
 
@@ -2592,25 +4697,19 @@ pub fn resolve_path(cwd: &Path, value: &str) -> PathBuf {
 /// wording is neither stable nor the reference's — Windows says "The system
 /// cannot find the file specified", the reference says "No such file or
 /// directory", and neither is something to match on.
-fn io_error(action: &str, path: &Path, error: std::io::Error) -> FlintError {
+pub(crate) fn io_error(action: &str, path: &Path, error: std::io::Error) -> FlintError {
     let failure = IoFailure::from(error.kind());
+    #[cfg(windows)]
+    let failure = if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_DIRECTORY as i32) {
+        IoFailure::NotADirectory
+    } else if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_DIR_NOT_EMPTY as i32) {
+        IoFailure::DirectoryNotEmpty
+    } else { failure };
     FlintError::runtime(
         FlintErrorCode::ExecutionFailed,
         format!("Flint could not {action} {}: {error}", path.display()),
     )
     .with_io_failure(failure)
-}
-
-fn has_glob_meta(value: &str) -> bool {
-    value.contains('*') || value.contains('?') || value.contains('[')
-}
-
-// The Windows extended-path prefix (\\?\) is a structural prefix, not a
-// glob pattern. Only normal pathname components can contain shell wildcards.
-fn has_glob_meta_in_normal_components(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(component, std::path::Component::Normal(name) if has_glob_meta(&name.to_string_lossy()))
-    })
 }
 
 fn has_active_glob(value: &str, mask: &[bool]) -> bool {
@@ -2753,42 +4852,98 @@ fn unsafe_path_error(kind: EffectKind, path: &Path) -> FlintError {
 
 #[cfg(windows)]
 fn open_bound_handle(path: &Path, write: bool) -> io::Result<fs::File> {
-    use std::os::windows::{
-        ffi::OsStrExt,
-        io::FromRawHandle,
-    };
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    open_windows_bound_handle(path, if write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ }, 0)
+}
+
+/// A single exact-name directory record, acquired from a verified parent.
+/// Unlike a file handle, this contains no data-stream authority. Reparse
+/// records are never returned from this fallback.
+#[derive(Debug)]
+struct DirectoryRecordMetadata {
+    is_dir: bool,
+    readonly: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(windows)]
+fn query_bound_directory_entry(parent: &fs::File, name: &OsStr) -> io::Result<Option<(OsString, DirectoryRecordMetadata)>> {
+    use std::{mem::{offset_of,size_of}, os::windows::{ffi::{OsStrExt,OsStringExt},io::AsRawHandle}, ptr::read_unaligned};
     use windows_sys::Win32::{
-        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Foundation::{UNICODE_STRING, RtlNtStatusToDosError, STATUS_SUCCESS, STATUS_NO_SUCH_FILE, STATUS_NO_MORE_FILES},
+        Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT},
+        System::IO::IO_STATUS_BLOCK,
+    };
+    use windows_sys::Wdk::Storage::FileSystem::{NtQueryDirectoryFile, FILE_DIRECTORY_INFORMATION, FileDirectoryInformation};
+    let mut wide = name.encode_wide().collect::<Vec<_>>();
+    // NT directory queries interpret the DOS wildcard characters as well
+    // as '*' and '?'. No wildcard, alternate stream or path traversal may
+    // ever reach this metadata-only exact-entry primitive.
+    if wide.is_empty() || wide.iter().any(|&c| matches!(c, 0|34|42|47|58|60|62|63|92))
+        || name == OsStr::new(".") || name == OsStr::new("..") {
+        return Ok(None);
+    }
+    let length = wide.len().checked_mul(2).filter(|n|*n<=u16::MAX as usize)
+        .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"directory entry name too long"))? as u16;
+    let search = UNICODE_STRING { Length:length, MaximumLength:length, Buffer:wide.as_mut_ptr() };
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut buffer = vec![0u8;64*1024];
+    // The parent is a fresh synchronous handle. ReturnSingleEntry and the
+    // literal filename filter ensure only one requested record is fetched.
+    let rc = unsafe { NtQueryDirectoryFile(parent.as_raw_handle(),std::ptr::null_mut(),None,std::ptr::null(),
+        &mut status,buffer.as_mut_ptr().cast(),buffer.len() as u32,FileDirectoryInformation,true,&search,true) };
+    if matches!(rc,STATUS_NO_SUCH_FILE|STATUS_NO_MORE_FILES) { return Ok(None); }
+    if rc!=STATUS_SUCCESS { return Err(io::Error::from_raw_os_error(unsafe{RtlNtStatusToDosError(rc)} as i32)); }
+    let header=offset_of!(FILE_DIRECTORY_INFORMATION,FileName);
+    if status.Information < size_of::<FILE_DIRECTORY_INFORMATION>() || status.Information > buffer.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid exact directory record length"));
+    }
+    let info=unsafe{read_unaligned(buffer.as_ptr().cast::<FILE_DIRECTORY_INFORMATION>())};
+    let name_len=info.FileNameLength as usize;
+    if info.NextEntryOffset!=0 || name_len==0 || name_len%2!=0 || header.checked_add(name_len).is_none_or(|end|end>status.Information)
+        || info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT !=0 {
+        return Ok(None);
+    }
+    let returned=buffer[header..header+name_len].chunks_exact(2).map(|c|u16::from_le_bytes([c[0],c[1]])).collect::<Vec<_>>();
+    let ticks=info.LastWriteTime as i128-116444736000000000i128;
+    let magnitude=ticks.unsigned_abs();
+    let modified=u64::try_from(magnitude/10_000_000).ok().and_then(|seconds|{
+        let duration=Duration::new(seconds,((magnitude%10_000_000)*100) as u32);
+        if ticks>=0 {std::time::UNIX_EPOCH.checked_add(duration)} else {std::time::UNIX_EPOCH.checked_sub(duration)}
+    });
+    let Some(len)=u64::try_from(info.EndOfFile).ok() else{return Ok(None);};
+    Ok(Some((OsString::from_wide(&returned),DirectoryRecordMetadata{
+        is_dir:info.FileAttributes&FILE_ATTRIBUTE_DIRECTORY!=0,
+        readonly:info.FileAttributes&FILE_ATTRIBUTE_READONLY!=0,len,modified,
+    })))
+}
+
+#[cfg(windows)]
+fn open_component_attributes(path: &Path) -> io::Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT};
+    open_windows_bound_handle(path, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT)
+}
+
+#[cfg(windows)]
+fn open_windows_bound_handle(path: &Path, access: u32, extra_flags: u32) -> io::Result<fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         },
     };
-
-    let wide = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let access = if write {
-        GENERIC_READ | GENERIC_WRITE
-    } else {
-        GENERIC_READ
-    };
+    let wide = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
     let handle = unsafe {
         CreateFileW(
-            wide.as_ptr(),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
+            wide.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | extra_flags,
             std::ptr::null_mut(),
         )
     };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
+    if handle == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
     Ok(unsafe { fs::File::from_raw_handle(handle) })
 }
 
@@ -2829,6 +4984,18 @@ fn open_write_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<
         FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
         0,
     )
+}
+
+#[cfg(windows)]
+fn open_timestamp_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE, FILE_SHARE_READ};
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
+    nt_open_child_with_share(parent, name, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+        FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, 0, FILE_SHARE_READ)
+}
+#[cfg(not(windows))]
+fn open_timestamp_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    open_read_bound_child_handle(parent, name)
 }
 
 #[cfg(windows)]
@@ -3072,6 +5239,52 @@ fn open_delete_bound_child_handle(parent: &fs::File, name: &OsStr) -> io::Result
 }
 
 #[cfg(windows)]
+fn open_native_placeholder_guard(parent: &fs::File, name: &OsStr, create: bool) -> io::Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_DATA, FILE_READ_ATTRIBUTES, SYNCHRONIZE, FILE_SHARE_READ};
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_OPEN, FILE_NON_DIRECTORY_FILE,
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FILE_DELETE_ON_CLOSE};
+    nt_open_child_with_share(parent, name, DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        if create { FILE_CREATE } else { FILE_OPEN },
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT |
+            if create { FILE_DELETE_ON_CLOSE } else { 0 }, 0, FILE_SHARE_READ)
+}
+
+#[cfg(windows)]
+fn open_native_stage_guard(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_DATA, FILE_WRITE_DATA,
+        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE, FILE_SHARE_READ};
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_NON_DIRECTORY_FILE,
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FILE_DELETE_ON_CLOSE};
+    nt_open_child_with_share(parent, name, DELETE | FILE_READ_DATA | FILE_WRITE_DATA |
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT |
+        FILE_DELETE_ON_CLOSE, 0, FILE_SHARE_READ)
+}
+
+#[cfg(windows)]
+fn clear_native_delete_on_close(file: &fs::File) -> io::Result<()> {
+    use std::{mem::size_of, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{SetFileInformationByHandle,
+        FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_FLAG_ON_CLOSE, FileDispositionInfoEx};
+    // ON_CLOSE without DELETE clears the kernel's on-close disposition.
+    // The caller still holds the creation guard and has synced its journal.
+    let info = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_ON_CLOSE };
+    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfoEx,
+        (&info as *const FILE_DISPOSITION_INFO_EX).cast(), size_of::<FILE_DISPOSITION_INFO_EX>() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_native_placeholder_pin(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, SYNCHRONIZE};
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
+    nt_open_child(parent, name, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, 0)
+}
+
+#[cfg(windows)]
 fn nt_open_child(
     parent: &fs::File,
     name: &OsStr,
@@ -3080,12 +5293,27 @@ fn nt_open_child(
     create_options: u32,
     file_attributes: u32,
 ) -> io::Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE};
+    nt_open_child_with_share(parent, name, desired_access, create_disposition, create_options,
+        file_attributes, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+}
+
+#[cfg(windows)]
+fn nt_open_child_with_share(
+    parent: &fs::File,
+    name: &OsStr,
+    desired_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+    file_attributes: u32,
+    share_access: u32,
+) -> io::Result<fs::File> {
     use std::{
         mem::size_of,
         os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle}},
     };
     use windows_sys::Win32::Foundation::{
-        RtlNtStatusToDosError, UNICODE_STRING, OBJ_CASE_INSENSITIVE, STATUS_NOT_A_DIRECTORY,
+        RtlNtStatusToDosError, UNICODE_STRING, OBJ_CASE_INSENSITIVE, STATUS_NOT_A_DIRECTORY, STATUS_FILE_IS_A_DIRECTORY,
         STATUS_SUCCESS,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -3121,9 +5349,7 @@ fn nt_open_child(
             &mut io_status,
             std::ptr::null(),
             file_attributes,
-            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
-                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
-                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+            share_access,
             create_disposition,
             create_options,
             std::ptr::null(),
@@ -3136,6 +5362,11 @@ fn nt_open_child(
                 io::ErrorKind::NotADirectory,
                 "bound parent is not a directory",
             ));
+        }
+        // Preserve the native type before Win32 maps this status to ACCESS_DENIED.
+        // No secondary metadata lookup or new authority is required.
+        if status == STATUS_FILE_IS_A_DIRECTORY {
+            return Err(io::Error::new(io::ErrorKind::IsADirectory, "bound target is a directory"));
         }
         let error = unsafe { RtlNtStatusToDosError(status) };
         return Err(io::Error::from_raw_os_error(error as i32));
@@ -3610,6 +5841,22 @@ fn rename_bound(
     destination_parent: &fs::File,
     destination_name: &OsStr,
 ) -> io::Result<()> {
+    rename_bound_impl(source, destination_parent, destination_name, false, true)
+}
+
+#[cfg(windows)]
+fn rename_bound_over_open_destination(source: &fs::File, parent: &fs::File, name: &OsStr) -> io::Result<()> {
+    rename_bound_impl(source, parent, name, true, true)
+}
+
+#[cfg(windows)]
+fn rename_bound_impl(
+    source: &fs::File,
+    destination_parent: &fs::File,
+    destination_name: &OsStr,
+    replace_open_destination: bool,
+    replace_existing: bool,
+) -> io::Result<()> {
     use std::{
         mem::{offset_of, size_of},
         os::windows::{ffi::OsStrExt, io::AsRawHandle},
@@ -3618,6 +5865,7 @@ fn rename_bound(
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     use windows_sys::Wdk::Storage::FileSystem::{
         NtSetInformationFile, FILE_RENAME_INFORMATION, FileRenameInformation,
+        FileRenameInformationEx, FILE_RENAME_REPLACE_IF_EXISTS, FILE_RENAME_POSIX_SEMANTICS,
     };
     let name = destination_name.encode_wide().collect::<Vec<_>>();
     let name_offset = offset_of!(FILE_RENAME_INFORMATION, FileName);
@@ -3627,7 +5875,11 @@ fn rename_bound(
     let mut buffer = vec![0u8; size.max(size_of::<FILE_RENAME_INFORMATION>())];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     unsafe {
-        (*info).Anonymous.ReplaceIfExists = true;
+        if replace_open_destination {
+            (*info).Anonymous.Flags = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
+        } else {
+            (*info).Anonymous.ReplaceIfExists = replace_existing;
+        }
         (*info).RootDirectory = destination_parent.as_raw_handle();
         (*info).FileNameLength = (name.len() * size_of::<u16>()) as u32;
         std::ptr::copy_nonoverlapping(
@@ -3641,7 +5893,7 @@ fn rename_bound(
             &mut io_status,
             info.cast(),
             buffer.len() as u32,
-            FileRenameInformation,
+            if replace_open_destination { FileRenameInformationEx } else { FileRenameInformation },
         );
         if status != STATUS_SUCCESS {
             Err(io::Error::from_raw_os_error(
@@ -3651,6 +5903,109 @@ fn rename_bound(
             Ok(())
         }
     }
+}
+
+#[cfg(windows)]
+fn linked_security_fingerprint(file: &fs::File, parent: &fs::File, name: &OsStr) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::Security::{
+        GetKernelObjectSecurity, OWNER_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
+        DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, ATTRIBUTE_SECURITY_INFORMATION,
+        SCOPE_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, FILE_READ_ATTRIBUTES, SYNCHRONIZE};
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
+    let admitted = nt_open_child(parent, name, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, 0)?;
+    if bound_directory_instance_identity(file)? != bound_directory_instance_identity(&admitted)? ||
+        bound_handle_is_reparse(&admitted)? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "linked security object changed"));
+    }
+    let flags = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+        LABEL_SECURITY_INFORMATION | ATTRIBUTE_SECURITY_INFORMATION | SCOPE_SECURITY_INFORMATION;
+    let mut needed = 0u32;
+    let ok = unsafe { GetKernelObjectSecurity(admitted.as_raw_handle(), flags,
+        std::ptr::null_mut(), 0, &mut needed) };
+    if ok != 0 || io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Security descriptors are native aligned objects; zero initialized
+    // storage avoids hashing uninitialized padding.
+    let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+    if unsafe { GetKernelObjectSecurity(admitted.as_raw_handle(), flags, buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if needed as usize > buffer.len() * std::mem::size_of::<usize>() {
+        return Err(io::Error::other("linked security descriptor length changed"));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), needed as usize) };
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+#[cfg(windows)]
+fn link_bound(source: &fs::File, parent: &fs::File, name: &OsStr, replace: bool) -> io::Result<()> {
+    use std::{mem::{offset_of, size_of}, os::windows::{ffi::OsStrExt, io::AsRawHandle}};
+    use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, STATUS_SUCCESS};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        NtSetInformationFile, FILE_LINK_INFORMATION, FileLinkInformationEx,
+        FILE_LINK_REPLACE_IF_EXISTS, FILE_LINK_POSIX_SEMANTICS,
+    };
+    let wide = name.encode_wide().collect::<Vec<_>>();
+    let offset = offset_of!(FILE_LINK_INFORMATION, FileName);
+    let size = offset.checked_add(wide.len().saturating_mul(size_of::<u16>()))
+        .ok_or_else(|| io::Error::other("hard-link name too long"))?
+        .max(size_of::<FILE_LINK_INFORMATION>());
+    // A usize buffer ensures native structure alignment.
+    let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_LINK_INFORMATION>();
+    unsafe {
+        (*info).Anonymous.Flags = if replace { FILE_LINK_REPLACE_IF_EXISTS | FILE_LINK_POSIX_SEMANTICS } else { 0 };
+        (*info).RootDirectory = parent.as_raw_handle();
+        (*info).FileNameLength = (wide.len() * size_of::<u16>()) as u32;
+        std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(),
+            info.cast::<u8>().add(offset), wide.len() * size_of::<u16>());
+        let mut status = IO_STATUS_BLOCK::default();
+        let code = NtSetInformationFile(source.as_raw_handle(), &mut status,
+            info.cast(), size as u32, FileLinkInformationEx);
+        if code != STATUS_SUCCESS {
+            Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(code) as i32))
+        } else { Ok(()) }
+    }
+}
+
+#[cfg(not(windows))]
+fn link_bound(_source: &fs::File, _parent: &fs::File, _name: &OsStr, _replace: bool) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "atomic handle-relative hard-link rebinding unavailable"))
+}
+
+#[cfg(windows)]
+fn rename_no_replace(file: &fs::File, _from_parent: &fs::File, _from: &OsStr, to_parent: &fs::File, to: &OsStr) -> io::Result<()> {
+    rename_bound_impl(file, to_parent, to, false, false)
+}
+#[cfg(target_os = "linux")]
+fn rename_no_replace(_file: &fs::File, from_parent: &fs::File, from: &OsStr, to_parent: &fs::File, to: &OsStr) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::{ffi::OsStrExt, io::AsRawFd}};
+    let from = CString::new(from.as_bytes()).map_err(|_| io::Error::other("NUL in transaction source"))?;
+    let to = CString::new(to.as_bytes()).map_err(|_| io::Error::other("NUL in transaction destination"))?;
+    if unsafe { libc::renameat2(from_parent.as_raw_fd(), from.as_ptr(), to_parent.as_raw_fd(), to.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
+        Err(io::Error::last_os_error())
+    } else { Ok(()) }
+}
+#[cfg(target_os = "macos")]
+fn rename_no_replace(_file: &fs::File, from_parent: &fs::File, from: &OsStr, to_parent: &fs::File, to: &OsStr) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::{ffi::OsStrExt, io::AsRawFd}};
+    let from = CString::new(from.as_bytes()).map_err(|_| io::Error::other("NUL in transaction source"))?;
+    let to = CString::new(to.as_bytes()).map_err(|_| io::Error::other("NUL in transaction destination"))?;
+    if unsafe { libc::renameatx_np(from_parent.as_raw_fd(), from.as_ptr(), to_parent.as_raw_fd(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+        Err(io::Error::last_os_error())
+    } else { Ok(()) }
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn rename_no_replace(_file: &fs::File, _from_parent: &fs::File, _from: &OsStr, _to_parent: &fs::File, _to: &OsStr) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "atomic no-replace rename unavailable"))
 }
 
 #[cfg(windows)]
@@ -4126,24 +6481,35 @@ fn read_directory_from_handle(
     ))
 }
 
-fn glob_base_and_segments(path: &Path) -> (PathBuf, Vec<String>) {
-    let mut base = PathBuf::new();
-    let mut segments = Vec::new();
-    let mut found_meta = false;
-    for component in path.components() {
-        let text = component.as_os_str().to_string_lossy().to_string();
-        let component_has_glob = matches!(
-            component,
-            std::path::Component::Normal(name) if has_glob_meta(&name.to_string_lossy())
-        );
-        if !found_meta && !component_has_glob {
-            base.push(component.as_os_str());
-        } else {
-            found_meta = true;
-            segments.push(text);
+struct GlobMatch {
+    path: PathBuf,
+    spelling: String,
+}
+
+/// Character offsets, not Path::components(): the latter erases repeated
+/// separators and interior "." components, and loses the quote mask's offsets.
+/// A Windows structural prefix is not a wildcard-bearing pathname component.
+fn glob_pattern_segments(pattern: &str) -> Vec<(usize, usize)> {
+    #[cfg(windows)]
+    let prefix_len = {
+        let native = pattern.replace('/', "\\");
+        match Path::new(&native).components().next() {
+            Some(std::path::Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().chars().count(),
+            _ => 0,
         }
+    };
+    #[cfg(not(windows))]
+    let prefix_len = 0;
+    let chars = pattern.chars().collect::<Vec<_>>();
+    let mut result = Vec::new();
+    let mut index = prefix_len;
+    while index < chars.len() {
+        if chars[index] == '/' { index += 1; continue; }
+        let start = index;
+        while index < chars.len() && chars[index] != '/' { index += 1; }
+        result.push((start, index));
     }
-    (base, segments)
+    result
 }
 
 #[cfg(all(test, windows))]
@@ -4152,12 +6518,11 @@ mod windows_glob_prefix_tests {
 
     #[test]
     fn extended_path_prefix_is_not_a_glob_component() {
-        let parent = Path::new(r"\\?\E:\flint_LSP\adapters\flint-mcp\src");
-        let pattern = parent.join("*.rs");
-        assert!(!has_glob_meta_in_normal_components(parent));
-        let (base, segments) = glob_base_and_segments(&pattern);
-        assert_eq!(base, parent);
-        assert_eq!(segments, vec!["*.rs"]);
+        let pattern = "//?/E:/flint_LSP/adapters/flint-mcp/src/*.rs";
+        let chars = pattern.chars().collect::<Vec<_>>();
+        let segments = glob_pattern_segments(pattern);
+        let names = segments.into_iter().map(|(start,end)| chars[start..end].iter().collect::<String>()).collect::<Vec<_>>();
+        assert_eq!(names, ["flint_LSP", "adapters", "flint-mcp", "src", "*.rs"]);
     }
 }
 
@@ -4209,11 +6574,21 @@ fn glob_tokens_masked(pattern: &[char], mask: &[bool]) -> Vec<GlobToken> {
                 if pattern.get(scan) == Some(&']') && is_active(scan) {
                     scan += 1;
                 }
-                match pattern[scan..].iter().enumerate().position(|(offset, ch)| {
-                    *ch == ']' && is_active(scan + offset)
-                }) {
-                    Some(offset) => {
-                        let close = scan + offset;
+                let mut close = None;
+                while scan < pattern.len() {
+                    if pattern.get(scan) == Some(&'[') && is_active(scan)
+                        && pattern.get(scan+1) == Some(&':') {
+                        if let Some(end) = (scan+2..pattern.len().saturating_sub(1)).find(|&j|
+                            pattern[j] == ':' && pattern[j+1] == ']' && is_active(j+1)) {
+                            scan = end+2;
+                            continue;
+                        }
+                    }
+                    if pattern[scan] == ']' && is_active(scan) { close = Some(scan); break; }
+                    scan += 1;
+                }
+                match close {
+                    Some(close) => {
                         tokens.push(GlobToken::Set(
                             pattern[index + 1..close].to_vec(),
                             mask.get(index + 1..close).unwrap_or(&[]).to_vec(),
@@ -4233,31 +6608,6 @@ fn glob_tokens_masked(pattern: &[char], mask: &[bool]) -> Vec<GlobToken> {
         }
     }
     tokens
-}
-
-fn has_protected_glob_syntax(pattern: &str, mask: &[bool]) -> bool {
-    let mut in_class = false;
-    for (index, ch) in pattern.chars().enumerate() {
-        let active = mask.get(index).copied().unwrap_or(false);
-        match ch {
-            '[' if !active => return true,
-            '[' => in_class = true,
-            ']' if !active => return true,
-            ']' => in_class = false,
-            '*' | '?' if !active => return true,
-            '-' | '!' | '^' if in_class && !active => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Shell pathname matching for one path segment.
-///
-/// Shell pathname matching is case-sensitive, independent of Windows path
-/// lookup's case-insensitive component resolution.
-fn glob_segment_matches(pattern: &str, value: &str) -> bool {
-    glob_segment_matches_with(pattern, value, true)
 }
 
 /// The same matcher, with the case rule as a parameter.
@@ -4310,6 +6660,46 @@ fn glob_segment_matches_masked(
     }
     table[tokens.len()][value.len()]
 }
+
+/// Match a string pattern at every starting character position. For each
+/// start, retain the shortest and longest exclusive end. A single rolling DP
+/// supports prefix/suffix removal and leftmost-longest substitution without
+/// re-running a quadratic matcher for every candidate substring. No paths,
+/// directory enumeration, or filesystem authorization are involved.
+pub(super) fn string_glob_match_bounds(
+    pattern: &str, mask: &[bool], value: &str, io: &FlintIo<'_>,
+) -> Result<Vec<Option<(usize, usize)>>, FlintError> {
+    let tokens = glob_tokens_masked(&pattern.chars().collect::<Vec<_>>(), mask);
+    let value = value.chars().collect::<Vec<_>>();
+    let n = value.len();
+    let mut next = (0..=n).map(|j| Some((j,j))).collect::<Vec<_>>();
+    let mut row = vec![None; n+1];
+    for token in tokens.iter().rev() {
+        io.assert_within_deadline_public()?;
+        row.fill(None);
+        for j in (0..=n).rev() {
+            row[j] = match token {
+                GlobToken::AnyRun => {
+                    let zero = next[j];
+                    let more = if j < n { row[j+1] } else { None };
+                    match (zero, more) {
+                        (Some((a,b)),Some((c,d))) => Some((a.min(c), b.max(d))),
+                        (a,b) => a.or(b),
+                    }
+                }
+                _ if j == n => None,
+                GlobToken::AnyOne => next[j+1],
+                GlobToken::Set(set, set_mask) => {
+                    if crate::flint::coreutils::char_set_matches_masked(set,set_mask,value[j]) { next[j+1] } else { None }
+                }
+                GlobToken::Literal(c) => if *c == value[j] { next[j+1] } else { None },
+            };
+        }
+        std::mem::swap(&mut row, &mut next);
+    }
+    Ok(next)
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -4379,9 +6769,10 @@ mod tests {
                 stdin: Box<dyn std::io::Read + Send>,
                 timeout: Option<std::time::Duration>,
                 sink: Option<std::sync::Arc<dyn crate::flint::host::FlintOutputSink>>,
+                native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
             ) -> Result<crate::flint::host::HostSpawnOutput, String> {
                 self.inner.spawn_program_streaming_verified(
-                    program, expected_sha256, args, cwd, envs, stdin, timeout, sink,
+                    program, expected_sha256, args, cwd, envs, stdin, timeout, sink, native,
                 )
             }
             fn authorize_egress(&self, url: &str, host: &str) -> Result<(), String> {
@@ -4393,22 +6784,14 @@ mod tests {
             fn disk_space(&self, path: &Path) -> Result<(u64, u64), String> {
                 self.inner.disk_space(path)
             }
-            fn commit_write_bound(
-                &self,
-                target: &mut FlintBoundFile,
-                bytes: &[u8],
-            ) -> std::io::Result<()> {
-                self.writes.lock().unwrap().push((
-                    target.logical_path().to_path_buf(),
-                    bytes.to_vec(),
-                ));
-                crate::tool_loop::commit_bound_file_bytes(
-                    &self.transactions,
-                    target,
-                    bytes.to_vec(),
-                )
-                .map(|_| ())
-                .map_err(|error| std::io::Error::other(error.to_string()))
+            fn commit_write_bound(&self, request: BoundWriteRequest<'_>) -> Result<(), FlintError> {
+                request.execute(|target, intent| {
+                    let bytes = intent.materialize(target)?;
+                    self.writes.lock().unwrap().push((target.logical_path().to_path_buf(), bytes.clone()));
+                    let path = target.logical_path().to_path_buf();
+                    crate::tool_loop::commit_bound_file_bytes(&self.transactions, target, bytes)
+                        .map(|_| ()).map_err(|e| io_error("write", &path, std::io::Error::other(e.to_string())))
+                })
             }
             fn commit_remove_bound(&self, target: &mut FlintBoundFile) -> std::io::Result<()> {
                 self.removes
@@ -4633,6 +7016,33 @@ two
     /// C17: command deadlines are branch-scoped. A scope pushed on another
     /// thread — the shape of a concurrent pipeline sibling — is invisible
     /// here, and this branch's scope is invisible (and unmutated) there.
+    #[test]
+    fn prepared_redirection_reads_are_branch_local_and_do_not_grant_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.txt");
+        fs::write(&path, b"physical bytes").unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        io.authorize_path(EffectKind::Write, &path);
+        let target = io.prepare_redirection_write(&path).unwrap();
+        let scope = io.enter_prepared_reads(vec![target.read_target(true)], None, Some(target.identity().to_owned()), true);
+        assert_eq!(io.read(&path).unwrap_err().code, FlintErrorCode::IoDenied);
+        io.authorize_path(EffectKind::Read, &path);
+        assert_eq!(io.metadata(&path).unwrap().len(), 0);
+        assert!(io.read(&path).unwrap().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"physical bytes");
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                assert_eq!(io.read(&path).unwrap(), b"physical bytes");
+                assert_eq!(io.metadata(&path).unwrap().len(), 14);
+            }).join().unwrap();
+        });
+        drop(scope);
+        assert_eq!(io.read(&path).unwrap(), b"physical bytes");
+        io.publish_redirection_write(target, true, vec![(0, false, b"result".to_vec())]).unwrap();
+        assert_eq!(io.read(&path).unwrap(), b"result");
+    }
+
     #[test]
     fn c17_command_deadlines_are_isolated_between_threads() {
         let host = StandaloneHost::new();
@@ -5051,9 +7461,10 @@ two
             stdin: Box<dyn std::io::Read + Send>,
             timeout: Option<std::time::Duration>,
             sink: Option<std::sync::Arc<dyn crate::flint::host::FlintOutputSink>>,
+            native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
         ) -> Result<crate::flint::host::HostSpawnOutput, String> {
             self.inner.spawn_program_streaming_verified(
-                program, expected_sha256, args, cwd, envs, stdin, timeout, sink,
+                program, expected_sha256, args, cwd, envs, stdin, timeout, sink, native,
             )
         }
 
@@ -5118,18 +7529,13 @@ two
             }
         }
 
-        fn commit_write_bound(
-            &self,
-            target: &mut FlintBoundFile,
-            bytes: &[u8],
-        ) -> std::io::Result<()> {
-            crate::tool_loop::commit_bound_file_bytes(
-                &self.outside.join(".flint-transactions"),
-                target,
-                bytes.to_vec(),
-            )
-            .map(|_| ())
-            .map_err(|error| std::io::Error::other(error.to_string()))
+        fn commit_write_bound(&self, request: BoundWriteRequest<'_>) -> Result<(), FlintError> {
+            request.execute(|target, intent| {
+                let bytes = intent.materialize(target)?;
+                let path = target.logical_path().to_path_buf();
+                crate::tool_loop::commit_bound_file_bytes(&self.outside.join(".flint-transactions"), target, bytes)
+                    .map(|_| ()).map_err(|e| io_error("write", &path, std::io::Error::other(e.to_string())))
+            })
         }
 
         // Delegating test host: forward the VERIFIED contract so the
@@ -5144,9 +7550,10 @@ two
             stdin: Box<dyn std::io::Read + Send>,
             timeout: Option<std::time::Duration>,
             sink: Option<std::sync::Arc<dyn crate::flint::host::FlintOutputSink>>,
+            native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
         ) -> Result<crate::flint::host::HostSpawnOutput, String> {
             self.inner.spawn_program_streaming_verified(
-                program, expected_sha256, args, cwd, envs, stdin, timeout, sink,
+                program, expected_sha256, args, cwd, envs, stdin, timeout, sink, native,
             )
         }
 
@@ -5600,18 +8007,13 @@ two
                 self.inner.identity_within(target, root)
             }
 
-            fn commit_write_bound(
-                &self,
-                target: &mut FlintBoundFile,
-                bytes: &[u8],
-            ) -> std::io::Result<()> {
-                crate::tool_loop::commit_bound_file_bytes(
-                    &self.transaction_store,
-                    target,
-                    bytes.to_vec(),
-                )
-                .map(|_| ())
-                .map_err(|error| std::io::Error::other(error.to_string()))
+            fn commit_write_bound(&self, request: BoundWriteRequest<'_>) -> Result<(), FlintError> {
+                request.execute(|target, intent| {
+                    let bytes = intent.materialize(target)?;
+                    let path = target.logical_path().to_path_buf();
+                    crate::tool_loop::commit_bound_file_bytes(&self.transaction_store, target, bytes)
+                        .map(|_| ()).map_err(|e| io_error("write", &path, std::io::Error::other(e.to_string())))
+                })
             }
 
             // Delegating test host: forward the VERIFIED contract so the
@@ -5626,9 +8028,10 @@ two
                 stdin: Box<dyn std::io::Read + Send>,
                 timeout: Option<std::time::Duration>,
                 sink: Option<std::sync::Arc<dyn crate::flint::host::FlintOutputSink>>,
+                native: &mut crate::flint::io::NativeLaunchPreparation<'_, '_>,
             ) -> Result<crate::flint::host::HostSpawnOutput, String> {
                 self.inner.spawn_program_streaming_verified(
-                    program, expected_sha256, args, cwd, envs, stdin, timeout, sink,
+                    program, expected_sha256, args, cwd, envs, stdin, timeout, sink, native,
                 )
             }
 
@@ -5744,6 +8147,213 @@ two
             0,
             "failed preparation must discard the staged sibling"
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    #[cfg(windows)]
+    fn linked_redirection_recovers_original_topology_after_each_rebind() {
+        for after in [1, 2] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = crate::paths::CodeDwellerPaths::from_roots(
+                temp.path().join("data"), "linked-recovery".to_string(), temp.path().join("source-root"));
+            paths.ensure_directories().unwrap();
+            let root = temp.path().join("workspace");
+            fs::create_dir(&root).unwrap();
+            let a = root.join("a.txt");
+            let b = root.join("b.txt");
+            let outside = temp.path().join("outside.txt");
+            fs::write(&a, b"original").unwrap();
+            fs::hard_link(&a, &b).unwrap();
+            fs::write(&outside, b"outside").unwrap();
+            let host = StandaloneHost::new();
+            let io = FlintIo::new(&host);
+            io.authorize_path(EffectKind::Write, &a);
+            io.authorize_path(EffectKind::Write, &b);
+            let mut targets = [io.bind_write_file(&a).unwrap(), io.bind_write_file(&b).unwrap()];
+            let original_id = targets[0].version_identity().unwrap().file_id;
+            let store = paths.cache.join("tool-loop").join("transactions");
+            let error = crate::tool_loop::interrupt_bound_linked_redirection_for_test(
+                &store, &mut targets, b"replacement".to_vec(), after).unwrap_err();
+            assert_eq!(error.code, "test_interrupted_linked_redirection", "{error}");
+            assert_eq!(fs::read(&a).unwrap(), b"replacement");
+            assert_eq!(fs::read(&b).unwrap(), if after == 1 { b"original".as_slice() } else { b"replacement".as_slice() });
+            drop(targets);
+            crate::tool_loop::recover_incomplete_transactions(&paths).unwrap();
+            for name in [&a, &b] {
+                assert_eq!(fs::read(name).unwrap(), b"original");
+                let bound = io.bind_write_file(name).unwrap();
+                assert_eq!(bound.version_identity().unwrap().file_id, original_id);
+                assert_eq!(bound.hard_link_count().unwrap(), 2);
+            }
+            assert_eq!(fs::read(&outside).unwrap(), b"outside");
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+            assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+            crate::tool_loop::recover_incomplete_transactions(&paths).unwrap();
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            temp.path().join("data"), "linked-conflict".to_string(), temp.path().join("source-root"));
+        paths.ensure_directories().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let external = temp.path().join("external-alias.txt");
+        fs::write(&a, b"original").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let host = StandaloneHost::new();
+        let io = FlintIo::new(&host);
+        io.authorize_path(EffectKind::Write, &a);
+        io.authorize_path(EffectKind::Write, &b);
+        let mut targets = [io.bind_write_file(&a).unwrap(), io.bind_write_file(&b).unwrap()];
+        let store = paths.cache.join("tool-loop").join("transactions");
+        let error = crate::tool_loop::interrupt_bound_linked_redirection_for_test(
+            &store, &mut targets, b"replacement".to_vec(), 1).unwrap_err();
+        assert_eq!(error.code, "test_interrupted_linked_redirection", "{error}");
+        drop(targets);
+        fs::hard_link(&b, &external).unwrap();
+        crate::tool_loop::recover_incomplete_transactions(&paths).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"replacement");
+        assert_eq!(fs::read(&b).unwrap(), b"original");
+        assert_eq!(fs::read(&external).unwrap(), b"original");
+        let records = fs::read_dir(&store).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].join("incident.json").is_file());
+        fs::remove_file(&external).unwrap();
+        crate::tool_loop::recover_incomplete_transactions(&paths).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"original");
+        assert_eq!(fs::read(&b).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linked_redirection_concurrent_append_and_membership_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a.txt");
+        let b = temp.path().join("b.txt");
+        let c = temp.path().join("c.txt");
+        let store = temp.path().join("transactions");
+        fs::write(&a, b"base").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let host = StandaloneHost::with_rename_store(store.clone());
+        let io = FlintIo::new(&host);
+        io.authorize_path(EffectKind::Write, &a);
+        io.authorize_path(EffectKind::Write, &b);
+        let first = io.prepare_redirection_write(&a).unwrap();
+        let second = io.prepare_redirection_write(&b).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                barrier.wait();
+                io.publish_redirection_write(first, false, vec![(0, true, b"one".to_vec())])
+            });
+            let two = scope.spawn(|| {
+                barrier.wait();
+                io.publish_redirection_write(second, false, vec![(0, true, b"two".to_vec())])
+            });
+            one.join().unwrap().unwrap();
+            two.join().unwrap().unwrap();
+        });
+        let bytes = fs::read(&a).unwrap();
+        assert!(bytes == b"baseonetwo" || bytes == b"basetwoone");
+        assert_eq!(fs::read(&b).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+
+        let prepared = io.prepare_redirection_write(&a).unwrap();
+        fs::hard_link(&a, &c).unwrap();
+        let error = io.publish_redirection_write(prepared, true, vec![(0, false, b"forbidden".to_vec())]).unwrap_err();
+        assert_eq!(error.code, FlintErrorCode::IoDenied);
+        for name in [&a, &b, &c] { assert_eq!(fs::read(name).unwrap(), bytes); }
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn redirected_rename_recovers_both_entries_at_each_interruption_boundary() {
+        for existing_destination in [false, true] {
+            for after in ["source", "destination"] {
+                let temp = tempfile::tempdir().unwrap();
+                let paths = crate::paths::CodeDwellerPaths::from_roots(
+                    temp.path().join("data"), "rename-recovery".to_string(), temp.path().join("source-root"));
+                paths.ensure_directories().unwrap();
+                let root = temp.path().join("workspace");
+                fs::create_dir(&root).unwrap();
+                let source = root.join("in.txt");
+                let destination = root.join("marker.txt");
+                let outside = temp.path().join("outside.txt");
+                fs::write(&source, b"original source").unwrap();
+                fs::write(&outside, b"outside sentinel").unwrap();
+                if existing_destination { fs::write(&destination, b"original destination").unwrap(); }
+                let host = StandaloneHost::new();
+                let io = FlintIo::new(&host);
+                io.authorize_path(EffectKind::Delete, &source);
+                io.authorize_path(EffectKind::Write, &destination);
+                let mut source_bound = io.bind_delete_file(&source).unwrap();
+                let mut dest_bound = io.bind_write_file(&destination).unwrap();
+                let original_id = source_bound.version_identity().unwrap().file_id;
+                let store = paths.cache.join("tool-loop").join("transactions");
+                let error = crate::tool_loop::interrupt_bound_redirected_rename_for_test(
+                    &store, &mut source_bound, &mut dest_bound, after).unwrap_err();
+                assert_eq!(error.code, "test_interrupted_redirected_rename", "{error}");
+                assert!(!source.exists(), "{after}: source name should have been moved");
+                if after == "destination" { assert_eq!(fs::read(&destination).unwrap(), b""); }
+                else if existing_destination { assert_eq!(fs::read(&destination).unwrap(), b"original destination"); }
+                else { assert!(!destination.exists()); }
+                assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+                drop(source_bound);
+                drop(dest_bound);
+                crate::tool_loop::recover_incomplete_transactions(&paths).unwrap();
+                assert_eq!(fs::read(&source).unwrap(), b"original source", "{after}");
+                assert_eq!(io.bind_delete_file(&source).unwrap().version_identity().unwrap().file_id, original_id);
+                if existing_destination { assert_eq!(fs::read(&destination).unwrap(), b"original destination", "{after}"); }
+                else { assert!(!destination.exists(), "{after}"); }
+                assert_eq!(fs::read(&outside).unwrap(), b"outside sentinel");
+                let remaining = fs::read_dir(&store).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+                assert!(remaining.is_empty(), "recovery left journal: after={after}, existing_destination={existing_destination}, incidents={:?}",
+                    remaining.iter().map(|dir| (fs::read_to_string(dir.join("incident.json")).ok(),
+                        fs::read_to_string(dir.join("redirected-rename.json")).ok())).collect::<Vec<_>>());
+                assert_eq!(fs::read_dir(&root).unwrap().count(), if existing_destination { 2 } else { 1 });
+                crate::tool_loop::recover_incomplete_transactions(&paths).unwrap();
+            }
+        }
+        for conflict_at_source in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = crate::paths::CodeDwellerPaths::from_roots(
+                temp.path().join("data"), "rename-conflict".to_string(), temp.path().join("source-root"));
+            paths.ensure_directories().unwrap();
+            let root = temp.path().join("workspace");
+            fs::create_dir(&root).unwrap();
+            let source = root.join("in.txt");
+            let destination = root.join("marker.txt");
+            fs::write(&source, b"original source").unwrap();
+            fs::write(&destination, b"original destination").unwrap();
+            let host = StandaloneHost::new();
+            let io = FlintIo::new(&host);
+            io.authorize_path(EffectKind::Delete, &source);
+            io.authorize_path(EffectKind::Write, &destination);
+            let mut source_bound = io.bind_delete_file(&source).unwrap();
+            let mut dest_bound = io.bind_write_file(&destination).unwrap();
+            let store = paths.cache.join("tool-loop").join("transactions");
+            let error = crate::tool_loop::interrupt_bound_redirected_rename_for_test(
+                &store, &mut source_bound, &mut dest_bound, "source").unwrap_err();
+            assert_eq!(error.code, "test_interrupted_redirected_rename");
+            drop(source_bound);
+            drop(dest_bound);
+            let conflict = if conflict_at_source { &source } else { &destination };
+            fs::write(conflict, b"external replacement").unwrap();
+            crate::tool_loop::recover_incomplete_transactions(&paths).unwrap();
+            assert_eq!(fs::read(conflict).unwrap(), b"external replacement");
+            if conflict_at_source { assert_eq!(fs::read(&destination).unwrap(), b"original destination"); }
+            else { assert!(!source.exists()); }
+            let records = fs::read_dir(&store).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].join("incident.json").is_file());
+            let tomb = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path())
+                .find(|path| path.file_name().unwrap().to_string_lossy().ends_with(".rename-source")).unwrap();
+            assert_eq!(fs::read(tomb).unwrap(), b"original source");
+        }
     }
 
     #[cfg(any(unix, windows))]

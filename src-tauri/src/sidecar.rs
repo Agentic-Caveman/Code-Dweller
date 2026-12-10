@@ -81,8 +81,20 @@ impl Default for KvCacheMode {
 }
 
 impl ModelProfile {
+    pub(crate) fn is_adaptive(&self) -> bool {
+        matches!(self.gpu_layers_mode.as_deref(), Some("adaptive" | "adaptive_ram"))
+    }
+
     pub(crate) fn effective_adaptive_ram_mode(&self) -> &str {
-        if self.gpu_layers_mode.as_deref() != Some("adaptive") || self.adaptive_ram_offload != Some(true) {
+        if self.gpu_layers_mode.as_deref() == Some("adaptive_ram") {
+            // Selecting the explicit GPU + RAM entry is the user's consent.
+            // A missing/legacy OFF policy uses the same Light default as recovery.
+            return match self.adaptive_ram_mode.as_deref() {
+                Some(mode @ ("light" | "balanced" | "aggressive")) => mode,
+                _ => "light",
+            };
+        }
+        if !self.is_adaptive() || self.adaptive_ram_offload != Some(true) {
             return "off";
         }
         match self.adaptive_ram_mode.as_deref() {
@@ -92,7 +104,7 @@ impl ModelProfile {
     }
 
     pub(crate) fn effective_fit_target(&self) -> u32 {
-        if self.gpu_layers_mode.as_deref() == Some("adaptive") {
+        if self.is_adaptive() {
             0
         } else {
             self.fit_target.unwrap_or(0)
@@ -841,7 +853,7 @@ async fn local_server_config_for_unloaded(
 ) -> CommandResult<(LocalServerConfig, bool)> {
     let gate = crate::placement_management::LAUNCH_GATE.lock().await;
     let resolved = resolve_launch(app, paths, model_id, profile, &gate)?;
-    let adaptive = profile.gpu_layers_mode.as_deref() == Some("adaptive")
+    let adaptive = profile.is_adaptive()
         && profile.repair_load != Some(true);
     let weights_mib = fs::metadata(&resolved.display_model_path)
         .map(|metadata| metadata.len() as f64 / 1_048_576.0)
@@ -940,10 +952,10 @@ pub(crate) async fn claim_local_server_for_request(
                     )
                 })?
             };
-            let adaptive = profile.gpu_layers_mode.as_deref() == Some("adaptive") && profile.repair_load != Some(true);
+            let adaptive = profile.is_adaptive() && profile.repair_load != Some(true);
             (config, profile, adaptive)
         } else {
-            let profile = crate::model_profiles::profile_for_launch(app, paths, model_id)?;
+            let profile = crate::model_profiles::profile_for_launch(app, paths, model_id).await?;
             let (config, adaptive) = local_server_config_for_unloaded(app, paths, model_id, &profile).await?;
             (config, profile, adaptive)
         };
@@ -1230,6 +1242,9 @@ pub struct ModelProfile {
     /// Absent on legacy profiles: preserve their explicit Custom context.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "context_mode")]
     pub context_mode: Option<String>,
+    /// Optional Recommended floor in the UI context units (per slot for reserved KV).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "recommended_min_context")]
+    pub recommended_min_context: Option<u32>,
     pub threads: Option<u32>,
     pub mmproj: Option<String>,
     /// Explicit vision capability of the model itself (native multimodal
@@ -1253,6 +1268,13 @@ pub struct ModelProfile {
     #[serde(alias = "ubatch_size")]
     pub ubatch_size: Option<u32>,
     pub seed: Option<i64>,
+    /// Independent storage of architecture-declared lookup tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_table_placement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_cache_ram_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_cache_gpu_mib: Option<u32>,
     pub mmap: Option<bool>,
     pub mlock: Option<bool>,
     pub parallel: Option<u32>,
@@ -1341,6 +1363,7 @@ impl Default for ModelProfile {
             main_gpu: Default::default(),
             ctx_size: Default::default(),
             context_mode: Default::default(),
+            recommended_min_context: None,
             threads: Default::default(),
             mmproj: Default::default(),
             vision: Default::default(),
@@ -1352,6 +1375,9 @@ impl Default for ModelProfile {
             batch_size: Default::default(),
             ubatch_size: Default::default(),
             seed: Default::default(),
+            lookup_table_placement: None,
+            lookup_cache_ram_mib: None,
+            lookup_cache_gpu_mib: None,
             mmap: Some(DEFAULT_MMAP),
             mlock: Default::default(),
             parallel: Default::default(),
@@ -1503,6 +1529,16 @@ pub struct RuntimeLayerSplit {
     pub devices: BTreeMap<String, u32>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeLookupCacheTier {
+    pub device: String,
+    pub requested_bytes: u64,
+    pub payload_bytes: u64,
+    pub tag_bytes: u64,
+    pub rows: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimePlacementReport {
@@ -1510,6 +1546,12 @@ pub struct RuntimePlacementReport {
     pub layer_split_not_applicable: bool,
     pub pipeline_parallelism: Option<bool>,
     pub model_buffers_mib: BTreeMap<String, f64>,
+    #[serde(skip)]
+    model_buffer_reports: BTreeMap<String, usize>,
+    pub file_backed_model_bytes: Option<u64>,
+    pub file_backed_lookup_bytes: u64,
+    pub ram_lookup_bytes: u64,
+    pub lookup_cache: BTreeMap<String, RuntimeLookupCacheTier>,
     pub effective_mmap: Option<bool>,
     pub partial_ram_offload: Option<bool>,
     pub total_context: Option<u32>,
@@ -1531,6 +1573,17 @@ pub struct RuntimePlacementReport {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeMtpContextReport {
+    pub shared_weights: bool,
+    pub layer_split: Option<RuntimeLayerSplit>,
+    pub model_buffers_mib: BTreeMap<String, f64>,
+    #[serde(skip)]
+    model_buffer_reports: BTreeMap<String, usize>,
+    pub file_backed_model_bytes: Option<u64>,
+    pub file_backed_lookup_bytes: u64,
+    pub ram_lookup_bytes: u64,
+    pub lookup_cache: BTreeMap<String, RuntimeLookupCacheTier>,
+    #[serde(skip)]
+    draft_model_path: Option<String>,
     pub total_context: Option<u32>,
     pub context_per_sequence: Option<u32>,
     pub parallel_slots: Option<u32>,
@@ -1622,10 +1675,95 @@ impl RuntimePlacementReport {
         Ok(())
     }
 
+    // Native load_tensors logs each buffer to two decimal places. Adding
+    // those rounded values can differ from rounding the exact byte total.
+    // The only allowance here is the accumulated reporting precision;
+    // actual allocation admission remains independently PCI/byte checked.
+    fn model_buffer_totals_match(&self, expected_host:Option<f64>, expected_gpu:&[f64], split:&[u32])->bool {
+        let buffers=self.combined_model_buffers_mib();
+        let mut counts=self.model_buffer_reports.clone();
+        if let Some(m)=self.mtp.as_ref().filter(|m|!m.shared_weights) {
+            for (name,count) in &m.model_buffer_reports {*counts.entry(name.clone()).or_default()+=count;}
+        }
+        let matches=|expected:f64,observed:f64,count:usize| {
+            if !expected.is_finite() || !observed.is_finite() || expected<0. || observed<0. {return false;}
+            if count==0 {return expected==0. && observed==0.;}
+            // Bound floating-point arithmetic separately from logger precision.
+            let fp=f64::EPSILON*expected.max(observed).max(1.)*(count as f64+2.);
+            (expected-observed).abs()<=0.005*count as f64+fp
+        };
+        let is_host=|name:&str|name.starts_with("CPU") || matches!(name,"CUDA_Host"|"Host");
+        let host_mib=buffers.iter().filter(|(name,_)|is_host(name)).map(|(_,m)|m).sum();
+        let host_count=counts.iter().filter(|(name,_)|is_host(name)).map(|(_,n)|n).sum();
+        expected_host.is_some_and(|m|matches(m,host_mib,host_count))
+            && expected_gpu.len()==split.len()
+            && expected_gpu.iter().enumerate().all(|(i,&m)|{
+                let name=format!("CUDA{i}");
+                let actual=buffers.get(&name).copied().unwrap_or(0.);
+                matches(m,actual,counts.get(&name).copied().unwrap_or(0))
+                    && (split[i]==0 || actual>0.)
+            })
+    }
+
+    // Native exact byte attestation must agree with every mapped buffer log
+    // to its stated rounding precision. Missing legacy evidence is not a discount.
+    pub(crate) fn verified_file_backed_model_bytes(&self)->Option<u64> {
+        let verify=|bytes:Option<u64>,buffers:&BTreeMap<String,f64>,counts:&BTreeMap<String,usize>| {
+            let bytes=bytes?;
+            let actual=buffers.get("CPU_Mapped").copied().unwrap_or(0.);
+            let count=counts.get("CPU_Mapped").copied().unwrap_or(0);
+            let exact=bytes as f64/1048576.;
+            let fp=f64::EPSILON*exact.max(actual).max(1.)*(count as f64+2.);
+            (actual.is_finite() && actual>=0. && (exact-actual).abs()<=0.005*count as f64+fp).then_some(bytes)
+        };
+        let target=verify(self.file_backed_model_bytes,&self.model_buffers_mib,&self.model_buffer_reports)?;
+        if let Some(draft)=self.mtp.as_ref().filter(|m|!m.shared_weights) {
+            target.checked_add(verify(draft.file_backed_model_bytes,&draft.model_buffers_mib,&draft.model_buffer_reports)?)
+        } else {Some(target)}
+    }
+
+    pub(crate) fn combined_model_buffers_mib(&self)->BTreeMap<String,f64> {
+        let mut buffers=self.model_buffers_mib.clone();
+        if let Some(m)=self.mtp.as_ref().filter(|m|!m.shared_weights) {
+            for (device,mib) in &m.model_buffers_mib {*buffers.entry(device.clone()).or_default()+=mib;}
+        }
+        buffers
+    }
+
+    pub(crate) fn verified_lookup_placement(&self,args:&[String])->bool {
+        let mode=args.windows(2).find(|p|p[0]=="--lazy-mode").map(|p|p[1].as_str());
+        let draft=self.mtp.as_ref().filter(|m|!m.shared_weights);
+        match mode {
+            Some("ram") => self.file_backed_lookup_bytes==0 && draft.is_none_or(|m|m.file_backed_lookup_bytes==0),
+            Some("ssd") => self.ram_lookup_bytes==0 && draft.is_none_or(|m|m.ram_lookup_bytes==0),
+            Some("hybrid") => {
+                let budget = |flag: &str| args.windows(2).find(|p|p[0]==flag).map_or(Some(0), |p|p[1].parse::<u32>().ok());
+                let (Some(ram), Some(gpu)) = (budget("--lookup-cache-ram-mib"),budget("--lookup-cache-gpu-mib")) else {return false;};
+                let matches = |tiers: &BTreeMap<String,RuntimeLookupCacheTier>, buffers: &BTreeMap<String,f64>| {
+                    (ram > 0 || gpu > 0) && [("ram",ram),("gpu",gpu)].iter().all(|(tier,mib)| {
+                        if *mib==0 {return !tiers.contains_key(*tier);}
+                        tiers.get(*tier).is_some_and(|v|v.requested_bytes==u64::from(*mib)*1048576 && v.payload_bytes>0
+                            && v.payload_bytes<=v.requested_bytes && v.tag_bytes>0 && v.rows>0
+                            && buffers.get(&v.device).is_some_and(|b|*b+0.01>=v.payload_bytes as f64/1048576.0))
+                    })
+                };
+                self.file_backed_lookup_bytes>0 && self.ram_lookup_bytes==0
+                    && matches(&self.lookup_cache,&self.model_buffers_mib)
+                    && draft.is_none_or(|m|m.ram_lookup_bytes==0 && if m.file_backed_lookup_bytes==0 {m.lookup_cache.is_empty()} else {matches(&m.lookup_cache,&m.model_buffers_mib)})
+            },
+            _=>true,
+        }
+    }
+
     pub(crate) fn verified_mtp(&self,args:&[String])->bool {
         let arg=|flag:&str|args.windows(2).rev().find(|p|p[0]==flag).map(|p|p[1].as_str());
         if !arg("--spec-type").is_some_and(|v|v.split(',').any(|t|t=="draft-mtp")) {return true;}
-        self.mtp.as_ref().is_some_and(|m|m.initialized && m.total_context.is_some()
+        self.mtp.as_ref().is_some_and(|m|m.initialized && match arg("--spec-draft-model") {
+            Some(path)=>!m.shared_weights && m.draft_model_path.as_deref()==Some(path)
+                && m.layer_split.as_ref().is_some_and(|s|s.devices.get("CPU")==Some(&0) && s.total>0)
+                && !m.model_buffers_mib.is_empty(),
+            None=>m.shared_weights,
+        } && m.total_context.is_some()
             && m.total_context==self.total_context && m.context_per_sequence==self.context_per_sequence
             && m.parallel_slots==self.parallel_slots && m.kv_unified==self.kv_unified
             && m.pipeline_parallelism.is_some() && !m.cache_precisions.is_empty()
@@ -1791,20 +1929,37 @@ impl RuntimePlacementObserver {
         if !self.target_model_seen {
             if line.contains("load_tensors: loading model tensors") {
                 self.report.model_buffers_mib.clear();
+                self.report.model_buffer_reports.clear();
+                self.report.file_backed_lookup_bytes = 0;
+                self.report.file_backed_model_bytes = None;
+                self.report.ram_lookup_bytes = 0;
+                self.report.lookup_cache.clear();
                 self.report.effective_mmap = if line.contains("(load_mode = none)") {
                     Some(false)
                 } else if line.contains("(load_mode = mmap)") {
                     Some(true)
                 } else { None };
             }
+            if let Some(bytes)=parse_file_backed_model_line(line) {self.report.file_backed_model_bytes=Some(bytes);}
+            if let Some((mode,bytes)) = parse_lookup_placement_line(line) {
+                if mode == "ssd" { self.report.file_backed_lookup_bytes = self.report.file_backed_lookup_bytes.saturating_add(bytes); }
+                else { self.report.ram_lookup_bytes = self.report.ram_lookup_bytes.saturating_add(bytes); }
+            }
+            if let Some((tier,cache)) = parse_lookup_cache_line(line) { self.report.lookup_cache.insert(tier,cache); }
             if let Some((device, mib)) = parse_load_tensors_line(line) {
+                *self.report.model_buffer_reports.entry(device.clone()).or_default() += 1;
                 *self.report.model_buffers_mib.entry(device).or_default() += mib;
             }
         }
         if let Some(value) = line.split_once("load_tensors: actual layer split: ").map(|(_, v)| v.trim()) {
-            // Metadata-only fitting does not emit the native report. The
-            // first real model is the target; a subsequent draft is not.
-            if self.target_model_seen { return; }
+            // The first real model is the target. An external MTP model has
+            // independent weights and a separate native layer report.
+            if self.target_model_seen {
+                if let Some(m)=self.report.mtp.as_mut().filter(|m|!m.shared_weights && m.layer_split.is_none()) {
+                    m.layer_split=parse_runtime_layer_split(value);
+                }
+                return;
+            }
             if value == "not_applicable" {
                 self.report.layer_split_not_applicable = true;
                 self.target_model_seen = true;
@@ -1819,10 +1974,33 @@ impl RuntimePlacementObserver {
         }
         if !self.target_model_seen { return; }
         if line.contains("creating MTP draft context against the target model") {
-            self.report.mtp=Some(RuntimeMtpContextReport::default());
+            self.report.mtp=Some(RuntimeMtpContextReport{shared_weights:true,..Default::default()});
+            self.mtp_context=None;
+        } else if let Some(path)=line.split_once("common_speculative_init_result: loading draft model '").and_then(|(_,p)|p.strip_suffix("'")) {
+            self.report.mtp=Some(RuntimeMtpContextReport{draft_model_path:Some(path.to_owned()),..Default::default()});
             self.mtp_context=None;
         }
         if let Some(mtp)=self.report.mtp.as_mut() {
+            if !mtp.shared_weights && mtp.layer_split.is_none() {
+                if line.contains("load_tensors: loading model tensors") {
+                    mtp.model_buffers_mib.clear();
+                    mtp.model_buffer_reports.clear();
+                    mtp.file_backed_lookup_bytes = 0;
+                    mtp.file_backed_model_bytes = None;
+                    mtp.ram_lookup_bytes = 0;
+                    mtp.lookup_cache.clear();
+                }
+                if let Some(bytes)=parse_file_backed_model_line(line) {mtp.file_backed_model_bytes=Some(bytes);}
+                if let Some((mode,bytes)) = parse_lookup_placement_line(line) {
+                    if mode == "ssd" { mtp.file_backed_lookup_bytes = mtp.file_backed_lookup_bytes.saturating_add(bytes); }
+                    else { mtp.ram_lookup_bytes = mtp.ram_lookup_bytes.saturating_add(bytes); }
+                }
+                if let Some((tier,cache)) = parse_lookup_cache_line(line) { mtp.lookup_cache.insert(tier,cache); }
+                if let Some((device,mib))=parse_load_tensors_line(line) {
+                    *mtp.model_buffer_reports.entry(device.clone()).or_default()+=1;
+                    *mtp.model_buffers_mib.entry(device).or_default()+=mib;
+                }
+            }
             if self.mtp_context.is_none() {
                 if let Some((field,value))=line.split_once("llama_context: ").and_then(|(_,text)|text.split_once('=')) {
                     match field.trim() {
@@ -2766,13 +2944,18 @@ pub async fn plan_fit_print(
     let executable_path = plan.executable_path.clone();
     let current_dir = plan.current_dir.clone();
     let cuda_visible_devices = runtime.cuda_visible_devices.clone();
-    let args_hi = build_args(sample_ctx_hi);
-    let args_lo = build_args(sample_ctx_lo);
+    let mut args_hi = build_args(sample_ctx_hi);
+    let mut args_lo = build_args(sample_ctx_lo);
+    append_lookup_placement(&mut args_hi, &profile, Some(&plan))?;
+    append_lookup_placement(&mut args_lo, &profile, Some(&plan))?;
 
     let run_fit_print = move |args: Vec<String>| {
         let mut command = StdCommand::new(&executable_path);
         crate::windows_spawn::mark_no_window(&mut command);
         command.args(&args).current_dir(&current_dir);
+        if let Some(prefix) = rocm_kpack_path_prefix(&current_dir) {
+            command.env("ROCM_KPACK_PATH_PREFIX", prefix);
+        }
         if let Some(path_env) = path_env.as_ref() {
             command.env("PATH", path_env);
         }
@@ -3006,12 +3189,22 @@ async fn load_model_inner(
     )?;
     let recommended_context = profile.context_mode.as_deref() == Some("recommended")
         && matches!(kind, SidecarKind::Inference) && profile.repair_load != Some(true);
-    if recommended_context && (profile.gpu_layers_mode.as_deref()!=Some("adaptive")
+    if recommended_context && (!profile.is_adaptive()
         || !resolved.runtime_lane.starts_with("cuda") || resolved.command_plan.is_none()) {
         return Err(CommandError::ModelLoadFailed("Recommended context requires compatible CUDA adaptive placement. Select Custom to retain explicit placement.".into()));
     }
+    let recommended_minimum = if recommended_context {
+        let requested = profile.recommended_min_context.unwrap_or(0);
+        let slots = if matches!(profile.kv_mode, KvCacheMode::Reserved) {
+            resolved.args.windows(2).find(|a|a[0]=="--parallel")
+                .and_then(|a|a[1].parse::<u32>().ok()).filter(|n|*n>0)
+                .ok_or_else(||CommandError::ModelLoadFailed("Missing resolved parallel setting".into()))?
+        } else { 1 };
+        requested.checked_mul(slots).ok_or_else(|| CommandError::ModelLoadFailed(
+            "Recommended minimum context exceeds supported slot geometry".into()))?
+    } else { 0 };
     let placement_report = (matches!(kind, SidecarKind::Inference)
-        && profile.gpu_layers_mode.as_deref() == Some("adaptive")
+        && profile.is_adaptive()
         && profile.repair_load != Some(true))
         .then(|| crate::placement_management::AttemptHandle::try_start(&paths.cache.join("placement-management-v1"), &model_id))
         .transpose().map_err(|error| CommandError::ModelLoadFailed(format!("Cannot record placement attempt: {error}")))?;
@@ -3041,8 +3234,10 @@ async fn load_model_inner(
                 error
             })?;
         let ram_policy = profile.effective_adaptive_ram_mode();
+        let direct_policy = format!("direct:{ram_policy}");
+        let search_policy = if profile.gpu_layers_mode.as_deref()==Some("adaptive_ram") {direct_policy.as_str()} else {ram_policy};
         Some(crate::placement_management::prepare_adaptive(
-            &launch, report, recommended_context, ram_policy, &seeds, &rejected_placements, cancelled,
+            &launch, report, recommended_context, recommended_minimum, search_policy, &seeds, &rejected_placements, cancelled,
             || sidecar.contention_snapshot(),
         ).await.map_err(|reason| CommandError::ModelLoadFailed(
             if cancelled() { LOAD_CANCELLED_MESSAGE.to_string() } else { reason }
@@ -3073,6 +3268,11 @@ async fn load_model_inner(
             return Err(CommandError::ModelLoadFailed(reason));
         }
         if let Some(total)=prepared.recommended_context(){
+            if total < recommended_minimum {
+                let reason = format!("No verified placement meets the requested minimum of {recommended_minimum} total tokens");
+                if let Some(report) = &placement_report { report.reason("no_feasible_placement", &reason); }
+                return Err(CommandError::ModelLoadFailed(reason));
+            }
             let parallel=args.windows(2).find(|a|a[0]=="--parallel").and_then(|a|a[1].parse::<u32>().ok()).filter(|n|*n>0).ok_or_else(||CommandError::ModelLoadFailed("Missing verified parallel setting".into()))?;
             if matches!(profile.kv_mode,KvCacheMode::Reserved){
                 if total%parallel!=0{return Err(CommandError::ModelLoadFailed("Verified context is not divisible by slot count".into()));}
@@ -3094,6 +3294,9 @@ async fn load_model_inner(
             })?
     }
     .args(args.clone());
+    if let Some(prefix) = resolved.command_plan.as_ref().and_then(|plan| rocm_kpack_path_prefix(&plan.current_dir)) {
+        command = command.env("ROCM_KPACK_PATH_PREFIX", prefix);
+    }
     if let Some(cuda_visible_devices) = &resolved.cuda_visible_devices {
         command = command.env("CUDA_VISIBLE_DEVICES", cuda_visible_devices);
     }
@@ -3866,14 +4069,14 @@ fn auto_locate_mmproj(model_path: &Path) -> Option<PathBuf> {
 /// be emitted at all — not even as `auto`, which still counts as the user
 /// having spoken. Every other mode is an explicit placement by definition.
 fn gpu_layers_is_auto_fit(profile: &ModelProfile) -> bool {
-    matches!(profile.gpu_layers_mode.as_deref(), Some("auto" | "adaptive"))
+    matches!(profile.gpu_layers_mode.as_deref(), Some("auto" | "adaptive" | "adaptive_ram"))
 }
 
 /// The `--n-gpu-layers` value, or `None` when placement belongs to the fitter
 /// and the flag must be left off the command line entirely.
 fn gpu_layers_arg(profile: &ModelProfile) -> Option<String> {
     match profile.gpu_layers_mode.as_deref() {
-        Some("auto" | "adaptive") => None,
+        Some("auto" | "adaptive" | "adaptive_ram") => None,
         Some("all") => Some("all".to_string()),
         _ => Some(profile.n_gpu_layers.unwrap_or(0).max(0).to_string()),
     }
@@ -3882,7 +4085,7 @@ fn gpu_layers_arg(profile: &ModelProfile) -> Option<String> {
 pub(crate) fn split_mode_arg(profile: &ModelProfile) -> &str {
     // Adaptive placement distributes whole layers; saved manual split settings
     // remain available when the user exits Adaptive mode.
-    if profile.gpu_layers_mode.as_deref() == Some("adaptive") {
+    if profile.is_adaptive() {
         return "layer";
     }
     match profile.split_mode.as_deref() {
@@ -3891,6 +4094,66 @@ pub(crate) fn split_mode_arg(profile: &ModelProfile) -> &str {
         Some("tensor") => "tensor",
         _ => DEFAULT_SPLIT_MODE,
     }
+}
+
+// The installed native package advertises this capability in its verified manifest.
+// Polling MCC reads only the small marker; explicit mode launches check its binary hashes.
+fn lookup_placement_marker(dir: &Path) -> Option<Value> {
+    let path = dir.join("context-calibration.json");
+    if fs::metadata(&path).ok()?.len() > 65536 { return None; }
+    let marker: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (marker.get("lookupTablePlacement").and_then(Value::as_bool) == Some(true)
+        && marker.get("protocol").and_then(Value::as_str) == Some("context-calibration-v8"))
+        .then_some(marker)
+}
+
+pub(crate) fn lookup_placement_architectures(app: &AppHandle, lane: runtime_lanes::RuntimeLane) -> Vec<String> {
+    resolve_runtime_command_plan(app, lane, RuntimeBinary::Server)
+        .and_then(|p| lookup_placement_marker(&p.current_dir))
+        .and_then(|m| serde_json::from_value(m.get("lookupTableArchitectures")?.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn lookup_hybrid_architectures(app: &AppHandle, lane: runtime_lanes::RuntimeLane) -> Vec<String> {
+    resolve_runtime_command_plan(app, lane, RuntimeBinary::Server)
+        .and_then(|p| lookup_placement_marker(&p.current_dir))
+        .and_then(|m| serde_json::from_value(m.get("lookupTableHybridArchitectures")?.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn append_lookup_placement(args: &mut Vec<String>, profile: &ModelProfile, plan: Option<&RuntimeCommandPlan>) -> CommandResult<()> {
+    let mode = profile.lookup_table_placement.as_deref().unwrap_or("auto");
+    if mode == "auto" { return Ok(()); }
+    if !matches!(mode, "ram" | "ssd" | "hybrid") {
+        return Err(CommandError::ModelLoadFailed(format!("Unknown lookup table placement: {mode}")));
+    }
+    let ram = profile.lookup_cache_ram_mib.unwrap_or(0);
+    let gpu = profile.lookup_cache_gpu_mib.unwrap_or(0);
+    if mode=="hybrid" && ((ram==0 && gpu==0) || ram>i32::MAX as u32 || gpu>i32::MAX as u32) {
+        return Err(CommandError::ModelLoadFailed("Hybrid lookup requires at least one positive cache budget in MiB (maximum 2147483647 per tier).".into()));
+    }
+    let verified = plan.and_then(|p| {
+        let marker = lookup_placement_marker(&p.current_dir)?;
+        let mut names = vec!["llama.dll", "llama-common.dll", "llama-calibrate-context.exe"];
+        if mode=="hybrid" {
+            let archs = marker.get("lookupTableHybridArchitectures")?.as_array()?;
+            let model=args.windows(2).find(|p|p[0]=="--model")?.get(1)?;
+            let architecture=crate::gguf::read_model_info(Path::new(model))?.architecture?;
+            if !archs.iter().any(|a|a.as_str()==Some(architecture.as_str())) {return None;}
+            names.extend(["llama-server-impl.dll","mtmd.dll","llama-fit-params-impl.dll"]);
+        }
+        for name in names {
+            let expected = marker.get("files")?.get(name)?.as_str()?;
+            if crate::placement_management::hash_file(&p.current_dir.join(name)).as_deref() != Some(expected) { return None; }
+        }
+        Some(())
+    }).is_some();
+    if !verified {
+        return Err(CommandError::ModelLoadFailed("The installed runtime does not provide verified independent lookup-table placement. Select Auto or install a compatible runtime.".into()));
+    }
+    args.extend(["--lazy-mode".into(), mode.into()]);
+    if mode=="hybrid" {args.extend(["--lookup-cache-ram-mib".into(),ram.to_string(),"--lookup-cache-gpu-mib".into(),gpu.to_string()]);}
+    Ok(())
 }
 
 fn load_mode_arg(profile: &ModelProfile) -> &str {
@@ -4175,6 +4438,7 @@ fn resolve_launch(
         args.extend(["--seed".to_string(), seed.to_string()]);
     }
     args.extend(["--load-mode".to_string(), load_mode_arg(profile).to_string()]);
+    append_lookup_placement(&mut args, profile, command_plan.as_ref())?;
     // Several speculative implementations can run at once: llama.cpp documents
     // --spec-type as a comma-separated list and APPENDS each value
     // (common/arg.cpp, `params.speculative.types.insert(...)`), and it is the one
@@ -4342,6 +4606,34 @@ fn spawn_sidecar_watcher(
     });
 }
 
+// The vendor loader accepts direct archive filenames, not a directory.
+// Keep the wheel's kernel data lane-local; never change the global environment.
+fn rocm_kpack_path_prefix(runtime_dir: &Path) -> Option<String> {
+    if !runtime_dir.join("ggml-hip.dll").is_file() {
+        return None;
+    }
+    let mut archives: Vec<PathBuf> = std::fs::read_dir(runtime_dir.join(".kpack"))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("blas_lib_gfx"))
+                .and_then(|name| name.strip_suffix(".kpack"))
+                .is_some_and(|arch| !arch.is_empty() && arch.bytes().all(|c| c.is_ascii_hexdigit()))
+        })
+        .collect();
+    archives.sort();
+    if archives.is_empty() {
+        return None;
+    }
+    if let Some(prefix) = env::var_os("ROCM_KPACK_PATH_PREFIX") {
+        archives.extend(env::split_paths(&prefix));
+    }
+    env::join_paths(archives).ok().map(|paths| paths.to_string_lossy().into_owned())
+}
+
 fn sidecar_process_path(
     app: &AppHandle,
     path_prepend: Option<&Path>,
@@ -4469,6 +4761,9 @@ pub(crate) fn probe_runtime_lane(
     if let Some(path_env) = sidecar_process_path(app, Some(&plan.path_prepend))
         .map_err(|error| format!("configure runtime probe DLL PATH: {error:?}"))? {
         command.env("PATH", path_env);
+    }
+    if let Some(prefix) = rocm_kpack_path_prefix(&plan.current_dir) {
+        command.env("ROCM_KPACK_PATH_PREFIX", prefix);
     }
     let outcome = (|| -> Result<(), String> {
         let mut child = command.spawn().map_err(|error| format!("launch backend probe: {error}"))?;
@@ -4721,7 +5016,15 @@ pub(crate) fn runtime_build_signature(
     hardware_signature: &str,
 ) -> String {
     let server = resolve_runtime_command_plan(app, lane, RuntimeBinary::Server)
-        .map(|plan| runtime_binary_fingerprint(&plan.executable_path))
+        .map(|plan| {
+            // DLL-only native upgrades must invalidate the placement preview as well.
+            let mut signature = runtime_binary_fingerprint(&plan.executable_path);
+            for name in ["llama.dll", "llama-common.dll", "llama-calibrate-context.exe", "context-calibration.json"] {
+                signature.push('|');
+                signature.push_str(&runtime_binary_fingerprint(&plan.current_dir.join(name)));
+            }
+            signature
+        })
         .unwrap_or_else(|| "server-missing".to_string());
     let fit_params = resolve_fit_print_command_plan(app, lane)
         .map(|plan| runtime_binary_fingerprint(&plan.executable_path))
@@ -4991,6 +5294,12 @@ async fn validate_adaptive_server_execution(sidecar:&LlamaSidecarState,pid:u32,p
     let prompt=crate::placement_management::interactive_prompt_tokens(&phrase,&suffix).map_err(fail)?;
     let response=run(request("/completion",Some(json!({"prompt":prompt,"n_predict":64,"temperature":0,"seed":12345,"ignore_eos":true,"cache_prompt":false,"return_tokens":true,"id_slot":0})))).await?;
     let rates=crate::placement_management::validated_completion_rates(&response,[256,64]).map_err(fail)?;
+    let draft_counts=if arg("--spec-type").is_some_and(|v|v.split(',').any(|t|t=="draft-mtp")) {
+        let proposed=response["timings"]["draft_n"].as_u64().ok_or_else(||fail("Missing final-server MTP proposal count".into()))?;
+        let accepted=response["timings"]["draft_n_accepted"].as_u64().ok_or_else(||fail("Missing final-server MTP acceptance count".into()))?;
+        if proposed==0 || accepted>proposed {return Err(fail("Invalid final-server MTP draft counts".into()));}
+        Some([proposed,accepted])
+    }else{None};
     // Erase before the next request can archive the synthetic text in RAM cache.
     let erased_text=validate_validation_erase(&run(request("/slots/0?action=erase",Some(json!({})))).await?).map_err(fail)?;
     let mut erased_image=None;
@@ -5019,7 +5328,7 @@ async fn validate_adaptive_server_execution(sidecar:&LlamaSidecarState,pid:u32,p
     if remaining!=0 {return Err(fail("Synthetic validation prompt survived cleanup".into()));}
     let after=sidecar.inner.lock().unwrap().runtime_placement.report.clone();
     let bound=attempt.verify_actual_gpu_allocation(&after,prepared.allocation_pci(),&candidate,free,"final_execution").map_err(fail)?;
-    attempt.record_trial(&json!({"status":"final_server_execution","candidate":candidate,"shape":[256,64],"prefillTps":rates.0,"decodeTps":rates.1,"visionProbeSize":image_size,"validationCleanup":{"slot":0,"textErased":erased_text,"imageErased":erased_image,"remaining":remaining},"allocatedGpuMiBLowerBound":bound})).map_err(fail)?;
+    attempt.record_trial(&json!({"status":"final_server_execution","candidate":candidate,"shape":[256,64],"prefillTps":rates.0,"decodeTps":rates.1,"draftCounts":draft_counts,"visionProbeSize":image_size,"validationCleanup":{"slot":0,"textErased":erased_text,"imageErased":erased_image,"remaining":remaining},"allocatedGpuMiBLowerBound":bound})).map_err(fail)?;
     Ok(())
 }
 
@@ -5064,6 +5373,7 @@ async fn wait_for_ready(
                     _ => true,
                 };
                 let mtp_matches=observed.verified_mtp(&inner.last_args);
+                let lookup_matches=observed.verified_lookup_placement(&inner.last_args);
                 let candidate = placement.selected_candidate(&inner.last_args);
                 let report = &mut inner.runtime_placement.report;
                 if report.layer_split_not_applicable {
@@ -5071,25 +5381,16 @@ async fn wait_for_ready(
                 }
                 if let (Some(split), Some(pipeline)) = (&report.layer_split, report.pipeline_parallelism) {
                     if total != report.total_context || slots != report.parallel_slots || Some(unified) != report.kv_unified
-                        || context_per_sequence != report.context_per_sequence || !cache_matches || !mmap_matches || !mtp_matches {
+                        || context_per_sequence != report.context_per_sequence || !cache_matches || !mmap_matches || !mtp_matches || !lookup_matches {
                         return Err(CommandError::ModelLoadFailed(format!("Runtime context or KV allocation differs from the verified launch: {report:?}")));
                     }
                     let expected = placement.selected_split();
-                    let host_mib: f64 = report.model_buffers_mib.iter()
-                        .filter(|(name, _)| name.starts_with("CPU") || name.as_str() == "CUDA_Host" || name.as_str() == "Host")
-                        .map(|(_, mib)| mib).sum();
-                    // Compare at the precision used by native buffer reports.
-                    let same_mib = |a: f64, b: f64| (a * 100.0).round() == (b * 100.0).round();
-                    let host_matches = placement.host_model_mib().is_some_and(|mib| same_mib(mib, host_mib));
-                    let gpu_buffers = placement.expected_gpu_model_mib();
-                    let gpu_matches = gpu_buffers.len() == expected.len() && gpu_buffers.iter().enumerate().all(|(i, &mib)| {
-                        let actual = report.model_buffers_mib.get(&format!("CUDA{i}")).copied().unwrap_or(0.0);
-                        same_mib(mib, actual) && (expected[i] == 0 || actual > 0.0)
-                    });
+                    let buffers_match=report.model_buffer_totals_match(placement.host_model_mib(),placement.expected_gpu_model_mib(),expected)
+                        && placement.file_backed_model_bytes().is_none_or(|b|report.verified_file_backed_model_bytes()==Some(b));
                     if split.devices.keys().filter(|name| name.starts_with("CUDA")).count() != expected.len()
                         || expected.iter().enumerate().any(|(i, n)| split.devices.get(&format!("CUDA{i}")) != Some(n))
                         || split.devices.get("CPU") != Some(&placement.expected_cpu_layers())
-                        || !gpu_matches || !host_matches || placement.expected_pipeline() != Some(pipeline) {
+                        || !buffers_match || placement.expected_pipeline() != Some(pipeline) {
                         return Err(CommandError::ModelLoadFailed(format!(
                             "Runtime allocation differs from calibration. Expected GPU layers {expected:?}, CPU layers {}, pipeline {:?}, host model {:?} MiB. Observed layers {:?}, pipeline {pipeline}, model buffers {:?} MiB.",
                             placement.expected_cpu_layers(), placement.expected_pipeline(), placement.host_model_mib(),
@@ -5108,7 +5409,11 @@ async fn wait_for_ready(
                     return Ok(());
                 }
             } else {
-                return Ok(());
+                let inner=sidecar.inner.lock().unwrap();
+                if !inner.last_args.windows(2).any(|p|p[0]=="--lazy-mode" && p[1]=="hybrid")
+                    || inner.runtime_placement.report.verified_lookup_placement(&inner.last_args) {
+                    return Ok(());
+                }
             }
         }
         delay(Duration::from_millis(HEALTH_INTERVAL_MS)).await;
@@ -5449,7 +5754,7 @@ fn build_measured_placement(
             })
         });
 
-        if let Some(plan) = fit_print_plan.filter(|_| profile.gpu_layers_mode.as_deref() != Some("adaptive")) {
+        if let Some(plan) = fit_print_plan.filter(|_| !profile.is_adaptive()) {
             kv_per_token_mi_b = plan.kv_per_token_mi_b;
             for device in devices.iter_mut() {
                 if let (Some(plan_dev), Some(plan_ctx_size)) = (
@@ -5648,6 +5953,31 @@ fn parse_breakdown_line(
     None
 }
 
+fn parse_lookup_placement_line(line: &str) -> Option<(&str,u64)> {
+    let (_, detail) = line.split_once("load_tensors: lookup table placement: mode=")?;
+    let (mode,bytes) = detail.trim().split_once(" bytes=")?;
+    if !matches!(mode,"ssd"|"ram") {return None;}
+    Some((mode,bytes.parse().ok()?))
+}
+
+fn parse_lookup_cache_line(line: &str) -> Option<(String,RuntimeLookupCacheTier)> {
+    let (_, detail)=line.split_once("operator (): lookup cache: tier=")?;
+    let mut fields=detail.split_ascii_whitespace();
+    let tier=fields.next()?;
+    let device=fields.next()?.strip_prefix("device=")?;
+    let requested_bytes=fields.next()?.strip_prefix("requested=")?.parse::<u64>().ok()?;
+    let payload_bytes=fields.next()?.strip_prefix("payload=")?.parse::<u64>().ok()?;
+    let tag_bytes=fields.next()?.strip_prefix("tags=")?.parse::<u64>().ok()?;
+    let rows=fields.next()?.strip_prefix("rows=")?.parse::<u64>().ok()?;
+    if fields.next().is_some() || payload_bytes==0 || payload_bytes>requested_bytes || tag_bytes==0 || rows==0
+        || !match tier {"ram"=>device=="CPU","gpu"=>device.strip_prefix("CUDA").is_some_and(|n|n.parse::<u32>().is_ok()),_=>false} {return None;}
+    Some((tier.into(),RuntimeLookupCacheTier{device:device.into(),requested_bytes,payload_bytes,tag_bytes,rows}))
+}
+
+fn parse_file_backed_model_line(line:&str)->Option<u64> {
+    line.split_once("load_tensors: file-backed ordinary model bytes = ")?.1.trim().parse().ok()
+}
+
 fn parse_load_tensors_line(line: &str) -> Option<(String, f64)> {
     if !line.contains("load_tensors:") || !line.contains("model buffer size") {
         return None;
@@ -5661,11 +5991,7 @@ fn parse_load_tensors_line(line: &str) -> Option<(String, f64)> {
 
     let name = if let Some(idx) = left.find("load_tensors:") {
         let device_part = left[idx + "load_tensors:".len()..].trim();
-        if device_part.contains("CPU_Mapped") {
-            "Host".to_string()
-        } else {
-            device_part.to_string()
-        }
+        device_part.to_string()
     } else {
         return None;
     };
@@ -6086,7 +6412,16 @@ fn placement_profile_value(profile: &ModelProfile) -> Value {
     value.insert("adaptiveRamOffload".to_string(), json!(profile.effective_adaptive_ram_mode() != "off"));
     value.insert("adaptiveRamMode".to_string(), json!(profile.effective_adaptive_ram_mode()));
     value.insert("pipelineParallelism".into(), json!(profile.pipeline_parallelism));
+    value.insert("lookupTablePlacement".into(), json!(profile.lookup_table_placement.as_deref().unwrap_or("auto")));
+    let hybrid=profile.lookup_table_placement.as_deref()==Some("hybrid");
+    value.insert("lookupCacheRamMib".into(),json!(if hybrid {profile.lookup_cache_ram_mib.unwrap_or(0)} else {0}));
+    value.insert("lookupCacheGpuMib".into(),json!(if hybrid {profile.lookup_cache_gpu_mib.unwrap_or(0)} else {0}));
     value.insert("contextMode".to_string(), json!(profile.context_mode.as_deref().unwrap_or("custom")));
+    if profile.context_mode.as_deref()==Some("recommended") && profile.is_adaptive() {
+        if let Some(n)=profile.recommended_min_context.filter(|n|*n>0) {
+            value.insert("recommendedMinContext".into(),json!(n));
+        }
+    }
     value.insert("tensorSplit".to_string(), json!(profile.tensor_split));
     value.insert(
         "splitMode".to_string(),
@@ -6094,7 +6429,7 @@ fn placement_profile_value(profile: &ModelProfile) -> Value {
     );
     value.insert(
         "mainGpu".to_string(),
-        json!(if profile.gpu_layers_mode.as_deref() == Some("adaptive") { DEFAULT_MAIN_GPU } else { profile.main_gpu.unwrap_or(DEFAULT_MAIN_GPU) }),
+        json!(if profile.is_adaptive() { DEFAULT_MAIN_GPU } else { profile.main_gpu.unwrap_or(DEFAULT_MAIN_GPU) }),
     );
     value.insert(
         "ctxSize".to_string(),
@@ -6597,6 +6932,29 @@ mod tests {
     }
 
     #[test]
+    fn native_mapped_model_attestation_matches_logs_and_external_draft() {
+        let mut o=RuntimePlacementObserver::default();
+        for line in [
+            "load_tensors: loading model tensors, this can take a while... (load_mode = mmap)",
+            "load_tensors: CPU_Mapped model buffer size = 48.00 MiB",
+            "load_tensors: CPU model buffer size = 1.00 MiB",
+            "load_tensors: file-backed ordinary model bytes = 50331648",
+            "load_tensors: actual layer split: total=3 CPU=1 CUDA0=2",
+        ] {o.line(line);}
+        assert_eq!(o.report.verified_file_backed_model_bytes(),Some(50331648));
+        assert_eq!(o.report.model_buffers_mib.get("CPU_Mapped"),Some(&48.));
+        assert!(o.report.model_buffer_totals_match(Some(49.),&[0.],&[0]));
+        o.line("common_speculative_init_result: loading draft model 'draft.gguf'");
+        o.line("load_tensors: loading model tensors, this can take a while... (load_mode = mmap)");
+        o.line("load_tensors: CPU_Mapped model buffer size = 2.00 MiB");
+        assert_eq!(o.report.verified_file_backed_model_bytes(),None);
+        o.line("load_tensors: file-backed ordinary model bytes = 2097152");
+        assert_eq!(o.report.verified_file_backed_model_bytes(),Some(52428800));
+        o.line("load_tensors: file-backed ordinary model bytes = 3145728");
+        assert_eq!(o.report.verified_file_backed_model_bytes(),None);
+    }
+
+    #[test]
     fn native_gpu_allocation_proves_mtp_spill_and_deduplicates_scheduler_reservations() {
         let mut o = RuntimePlacementObserver::default();
         for line in [
@@ -6678,12 +7036,73 @@ mod tests {
     }
 
     #[test]
+    fn final_model_buffer_validation_respects_individual_native_rounding() {
+        let mut observer=RuntimePlacementObserver::default();
+        for line in [
+            "load_tensors: CUDA0 model buffer size = 14239.13 MiB",
+            "load_tensors: CUDA1 model buffer size = 8229.53 MiB",
+            "load_tensors: CUDA_Host model buffer size = 9133.84 MiB",
+            "load_tensors: CPU model buffer size = 16.00 MiB",
+            "load_tensors: CPU model buffer size = 0.71 MiB",
+            "load_tensors: CUDA0 model buffer size = 4.00 MiB",
+            "load_tensors: CPU model buffer size = 0.18 MiB",
+            "load_tensors: actual layer split: total=49 CPU=13 CUDA0=23 CUDA1=13",
+        ] {observer.line(line);}
+        let gpu=[14243.134765625,8229.534912109375];
+        let host=9150.724578857422;
+        assert!(observer.report.model_buffer_totals_match(Some(host),&gpu,&[23,13]));
+        assert!(!observer.report.model_buffer_totals_match(Some(host+0.05),&gpu,&[23,13]));
+        assert!(!observer.report.model_buffer_totals_match(Some(host),&[gpu[0]+0.05,gpu[1]],&[23,13]));
+        assert!(!observer.report.model_buffer_totals_match(None,&gpu,&[23,13]));
+        let mut draft=observer.report.clone();
+        draft.mtp=Some(RuntimeMtpContextReport{shared_weights:false,
+            model_buffers_mib:BTreeMap::from([("CUDA0".into(),0.71),("CPU".into(),0.71)]),
+            model_buffer_reports:BTreeMap::from([("CUDA0".into(),1),("CPU".into(),1)]),..Default::default()});
+        assert!(draft.model_buffer_totals_match(Some(host+0.713),&[gpu[0]+0.713,gpu[1]],&[23,13]));
+        draft.mtp.as_mut().unwrap().shared_weights=true;
+        assert!(draft.model_buffer_totals_match(Some(host),&gpu,&[23,13]));
+    }
+
+    #[test]
+    fn hybrid_lookup_requires_reported_tiers_and_budgets() {
+        let mut o=RuntimePlacementObserver::default();
+        let args:Vec<String>=["--lazy-mode","hybrid","--lookup-cache-ram-mib","16","--lookup-cache-gpu-mib","4"].iter().map(|s|s.to_string()).collect();
+        for line in [
+            "load_tensors: lookup table placement: mode=ssd bytes=14080315392",
+            "operator (): lookup cache: tier=ram device=CPU requested=16777216 payload=16777216 tags=762624 rows=190650",
+            "load_tensors: CPU model buffer size = 16.00 MiB",
+            "load_tensors: CPU model buffer size = 0.73 MiB",
+        ] {o.line(line);}
+        assert!(!o.report.verified_lookup_placement(&args));
+        o.line("operator (): lookup cache: tier=gpu device=CUDA0 requested=4194304 payload=4194304 tags=190656 rows=47662");
+        o.line("load_tensors: CUDA0 model buffer size = 12539.49 MiB");
+        o.line("load_tensors: CUDA0 model buffer size = 4.00 MiB");
+        o.line("load_tensors: CPU model buffer size = 0.18 MiB");
+        o.line("load_tensors: actual layer split: total=41 CPU=0 CUDA0=25 CUDA1=16");
+        assert!(o.report.verified_lookup_placement(&args));
+        assert_eq!(o.report.lookup_cache["gpu"].payload_bytes,4194304);
+        assert_eq!(o.report.model_buffers_mib["CUDA0"],12543.49);
+        let mut wrong=args.clone();wrong[5]="8".into();
+        assert!(!o.report.verified_lookup_placement(&wrong));
+        assert!(parse_lookup_cache_line("operator (): lookup cache: tier=gpu device=CPU requested=4 payload=4 tags=4 rows=1").is_none());
+    }
+
+    #[test]
     fn runtime_placement_reports_actual_target_and_final_scheduler_not_fit_estimates_or_draft() {
         let mut observer = RuntimePlacementObserver::default();
         observer.line("common_fit_graph_placement: graph placement baseline 16:9");
         observer.line("llama_context: pipeline parallelism enabled");
         assert!(observer.report.layer_split.is_none());
         assert!(observer.report.pipeline_parallelism.is_none());
+        observer.line("load_tensors: lookup table placement: mode=ssd bytes=14080315392");
+        observer.line("load_tensors: CPU_Mapped file-backed lookup buffer size = 13428.04 MiB");
+        observer.line("load_tensors: CPU model buffer size = 788.12 MiB");
+        assert_eq!(observer.report.file_backed_lookup_bytes,14080315392);
+        assert_eq!(observer.report.ram_lookup_bytes,0);
+        assert_eq!(observer.report.model_buffers_mib.len(),1);
+        assert_eq!(observer.report.model_buffers_mib["CPU"],788.12);
+        assert!(observer.report.verified_lookup_placement(&["--lazy-mode".into(),"ssd".into()]));
+        assert!(!observer.report.verified_lookup_placement(&["--lazy-mode".into(),"ram".into()]));
         observer.line("load_tensors: actual layer split: total=25 CPU=0 CUDA0=15 CUDA1=10");
         observer.line("llama_context: pipeline parallelism enabled");
         observer.line("sched_reserve: compute buffer allocation failed, retrying without pipeline parallelism");
@@ -7340,6 +7759,24 @@ mod tests {
             tensor_split_for_launch(Some(&[1.0, f32::NAN]), RuntimeLane::CudaModern, 2, false),
             "finite non-negative",
         );
+    }
+
+    #[test]
+    fn rocm_kpack_prefix_uses_only_lane_local_blas_archives() {
+        let root = std::env::temp_dir().join(format!("cd-kpack-{}", uuid::Uuid::new_v4()));
+        let data = root.join(".kpack");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("blas_lib_gfx1100.kpack"), b"fixture").unwrap();
+        std::fs::write(data.join("blas_lib_gfx1201.kpack"), b"fixture").unwrap();
+        std::fs::write(data.join("unrelated.kpack"), b"fixture").unwrap();
+        assert!(rocm_kpack_path_prefix(&root).is_none());
+        std::fs::write(root.join("ggml-hip.dll"), b"fixture").unwrap();
+        let prefix = rocm_kpack_path_prefix(&root).unwrap();
+        let paths: Vec<_> = env::split_paths(&prefix).collect();
+        assert_eq!(paths[0], data.join("blas_lib_gfx1100.kpack"));
+        assert_eq!(paths[1], data.join("blas_lib_gfx1201.kpack"));
+        assert!(!paths.contains(&data.join("unrelated.kpack")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

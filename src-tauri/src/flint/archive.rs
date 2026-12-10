@@ -848,11 +848,15 @@ pub fn hash_sum(
     } else {
         files.iter().copied().map(Some).collect()
     };
+    let mut remaining_stdin = stdin;
     for source in sources {
         // The line ends in the operand EXACTLY as written, so `/dev/stdin`
         // labels itself `/dev/stdin` rather than being normalised to `-`.
         let label = source.unwrap_or("-");
-        match read_one_input(source, stdin, context)? {
+        let input = if matches!(source, None | Some("-") | Some("/dev/stdin")) {
+            std::mem::take(&mut remaining_stdin)
+        } else { stdin };
+        match read_one_input(source, input, context)? {
             InputRead::Bytes(bytes) => out.push_str(&format!("{}  {label}\n", digest_of(&bytes))),
             InputRead::Failed { name, failure } => {
                 let reported = operand_failure(algorithm, &name, &failure);
