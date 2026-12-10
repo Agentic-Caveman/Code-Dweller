@@ -2953,6 +2953,9 @@ pub async fn plan_fit_print(
         let mut command = StdCommand::new(&executable_path);
         crate::windows_spawn::mark_no_window(&mut command);
         command.args(&args).current_dir(&current_dir);
+        if let Some(prefix) = rocm_kpack_path_prefix(&current_dir) {
+            command.env("ROCM_KPACK_PATH_PREFIX", prefix);
+        }
         if let Some(path_env) = path_env.as_ref() {
             command.env("PATH", path_env);
         }
@@ -3291,6 +3294,9 @@ async fn load_model_inner(
             })?
     }
     .args(args.clone());
+    if let Some(prefix) = resolved.command_plan.as_ref().and_then(|plan| rocm_kpack_path_prefix(&plan.current_dir)) {
+        command = command.env("ROCM_KPACK_PATH_PREFIX", prefix);
+    }
     if let Some(cuda_visible_devices) = &resolved.cuda_visible_devices {
         command = command.env("CUDA_VISIBLE_DEVICES", cuda_visible_devices);
     }
@@ -4600,6 +4606,34 @@ fn spawn_sidecar_watcher(
     });
 }
 
+// The vendor loader accepts direct archive filenames, not a directory.
+// Keep the wheel's kernel data lane-local; never change the global environment.
+fn rocm_kpack_path_prefix(runtime_dir: &Path) -> Option<String> {
+    if !runtime_dir.join("ggml-hip.dll").is_file() {
+        return None;
+    }
+    let mut archives: Vec<PathBuf> = std::fs::read_dir(runtime_dir.join(".kpack"))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("blas_lib_gfx"))
+                .and_then(|name| name.strip_suffix(".kpack"))
+                .is_some_and(|arch| !arch.is_empty() && arch.bytes().all(|c| c.is_ascii_hexdigit()))
+        })
+        .collect();
+    archives.sort();
+    if archives.is_empty() {
+        return None;
+    }
+    if let Some(prefix) = env::var_os("ROCM_KPACK_PATH_PREFIX") {
+        archives.extend(env::split_paths(&prefix));
+    }
+    env::join_paths(archives).ok().map(|paths| paths.to_string_lossy().into_owned())
+}
+
 fn sidecar_process_path(
     app: &AppHandle,
     path_prepend: Option<&Path>,
@@ -4727,6 +4761,9 @@ pub(crate) fn probe_runtime_lane(
     if let Some(path_env) = sidecar_process_path(app, Some(&plan.path_prepend))
         .map_err(|error| format!("configure runtime probe DLL PATH: {error:?}"))? {
         command.env("PATH", path_env);
+    }
+    if let Some(prefix) = rocm_kpack_path_prefix(&plan.current_dir) {
+        command.env("ROCM_KPACK_PATH_PREFIX", prefix);
     }
     let outcome = (|| -> Result<(), String> {
         let mut child = command.spawn().map_err(|error| format!("launch backend probe: {error}"))?;
@@ -7722,6 +7759,24 @@ mod tests {
             tensor_split_for_launch(Some(&[1.0, f32::NAN]), RuntimeLane::CudaModern, 2, false),
             "finite non-negative",
         );
+    }
+
+    #[test]
+    fn rocm_kpack_prefix_uses_only_lane_local_blas_archives() {
+        let root = std::env::temp_dir().join(format!("cd-kpack-{}", uuid::Uuid::new_v4()));
+        let data = root.join(".kpack");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("blas_lib_gfx1100.kpack"), b"fixture").unwrap();
+        std::fs::write(data.join("blas_lib_gfx1201.kpack"), b"fixture").unwrap();
+        std::fs::write(data.join("unrelated.kpack"), b"fixture").unwrap();
+        assert!(rocm_kpack_path_prefix(&root).is_none());
+        std::fs::write(root.join("ggml-hip.dll"), b"fixture").unwrap();
+        let prefix = rocm_kpack_path_prefix(&root).unwrap();
+        let paths: Vec<_> = env::split_paths(&prefix).collect();
+        assert_eq!(paths[0], data.join("blas_lib_gfx1100.kpack"));
+        assert_eq!(paths[1], data.join("blas_lib_gfx1201.kpack"));
+        assert!(!paths.contains(&data.join("unrelated.kpack")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

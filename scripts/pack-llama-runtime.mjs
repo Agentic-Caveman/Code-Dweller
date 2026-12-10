@@ -126,13 +126,14 @@ const ALLOWED_PATTERNS = [
   /^LICENSE-LLVM-OpenMP$/,
   /^LICENSE-NVIDIA-(CUDA|CCCL|NVTX)$/,
   /^(?:LICENSE|NOTICE)-(?:MICROSOFT|INTEL|AMD|HWLOC|LEVEL-ZERO)[A-Z0-9-]*\.txt$/,
+  /^LICENSE-INTEL-(?:ONEAPI|ONEMKL)-ORIGINAL\.rtf$/,
   /^THIRD-PARTY-RUNTIME-NOTICES\.txt$/,
   /^placement-management\.json$/,
   /^context-calibration\.json$/,
   // Intel oneAPI runtime shipped in upstream's SYCL bundle. These are the
   // backend's dependencies, not optional extras -- dropping them was how an
   // earlier allow-list silently broke the SYCL lane.
-  /^(sycl[0-9]+|sycl-ls|dnnl|libmmd|libimalloc|libiomp5md|libhwloc-15|svml_dispmd|pi_.*|ur_.*)\.(dll|exe)$/,
+  /^(sycl[0-9]+|dnnl|libmmd|libimalloc|libiomp5md|libhwloc-15|svml_dispmd|pi_.*|ur_.*)\.(dll|exe)$/,
   /^mkl_[a-z0-9_.]+\.dll$/,
   /^(tbb12|tbbmalloc|tbbbind[a-z0-9_]*|tcm|tcmalloc|umf)\.dll$/,
   /^libsycl-[a-z0-9-]+\.spv$/,
@@ -142,7 +143,9 @@ const ALLOWED_PATTERNS = [
   // guessed: shipping a spare DLL costs disk, dropping a needed one costs a
   // user their GPU on hardware we cannot test.
   /^(amdhip64|amd_comgr|hiprtc|hipblas|rocblas|hipblaslt|rocsolver|rocm_kpack|msvcp140.*|hsa-runtime64)[a-z0-9_.-]*\.dll$/i,
-  /^rocblas\/.*/,
+  /^(?:libhipblaslt|origami)\.dll$/i,
+  /^\.kpack\/blas_lib_gfx[0-9a-f]+\.kpack$/,
+  /^(?:rocblas|hipblaslt)\/library\/(?:gfx[0-9a-f]+\/)?[A-Za-z0-9_.+-]+\.(?:hsaco|co|dat|dat\.zlib)$/,
 ];
 
 let files;

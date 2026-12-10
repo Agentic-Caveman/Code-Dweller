@@ -16,7 +16,7 @@ export function requiredRuntimeNotices(lane, names) {
     // The oneAPI archive must retain the compiler redistributable terms and
     // notices, MKL terms and notices, and each embedded open-source component's
     // applicable terms. Do not substitute a generic oneAPI license.
-    for (const name of ["LICENSE-INTEL-ONEAPI-REDIST.txt", "NOTICE-INTEL-ONEAPI.txt", "LICENSE-INTEL-ONEMKL.txt", "NOTICE-INTEL-ONEMKL.txt"]) required.add(name);
+    for (const name of ["LICENSE-INTEL-ONEAPI-REDIST.txt", "LICENSE-INTEL-ONEAPI-ORIGINAL.rtf", "NOTICE-INTEL-REDIST-DESIGNATION.txt", "NOTICE-INTEL-ONEAPI.txt", "LICENSE-INTEL-ONEMKL.txt", "LICENSE-INTEL-ONEMKL-ORIGINAL.rtf", "NOTICE-INTEL-ONEMKL.txt"]) required.add(name);
     for (const [pattern, name] of [
       [/^dnnl\.dll$/, "LICENSE-INTEL-ONEDNN.txt"],
       [/^tbb.*\.dll$/, "LICENSE-INTEL-ONETBB.txt"],
@@ -39,6 +39,7 @@ export function requiredRuntimeNotices(lane, names) {
       [/^origami\.dll$/, "LICENSE-AMD-ORIGAMI.txt"],
       [/^(?:\.kpack\/|(?:hipblaslt|rocblas)\/library\/)/, "NOTICE-AMD-BLAS-KERNELS.txt"],
     ]) if (has(pattern)) required.add(name);
+    if (has(/^rocm_kpack.*\.dll$/)) required.add("NOTICE-AMD-STATIC-DEPENDENCIES.txt");
   }
   return [...required].sort();
 }
