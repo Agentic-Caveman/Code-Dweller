@@ -4558,37 +4558,7 @@ pub fn purge_orphaned_snapshots(paths: &CodeDwellerPaths) {
 
 #[cfg(windows)]
 fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
-    }
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let target = target
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let replaced = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if replaced == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    crate::worker_filesystem::publish_synced_metadata(source, target)
 }
 
 #[cfg(not(windows))]
@@ -5754,10 +5724,13 @@ line three
 
     #[test]
     fn host_git_accepts_linked_worktree_when_worktree_config_is_enabled_but_file_is_absent() {
-        let root = temp_repo("host-git-linked-no-worktree-config");
+        // Git for Windows still cannot discover some linked-worktree admin
+        // directories beyond MAX_PATH, even with core.longpaths. Keep the
+        // setup names compact; this test is about optional config authority.
+        let root = temp_repo("wt-no-cfg");
         git(&root, &["config", "extensions.worktreeConfig", "true"]);
 
-        let linked = temp_dir("host-git-linked-checkout");
+        let linked = temp_dir("wt-nc");
         fs::remove_dir_all(&linked).unwrap();
         let linked_arg = strip_verbatim(&linked).to_string_lossy().into_owned();
         git(&root, &["worktree", "add", "-b", "linked-test", &linked_arg]);
@@ -5801,9 +5774,9 @@ line three
 
     #[test]
     fn host_git_accepts_worktree_hooks_path_but_still_rejects_unsafe_config() {
-        let root = temp_repo("host-git-linked-worktree-config");
+        let root = temp_repo("wt-cfg");
         git(&root, &["config", "extensions.worktreeConfig", "true"]);
-        let linked = temp_dir("host-git-linked-config-checkout");
+        let linked = temp_dir("wt-c");
         fs::remove_dir_all(&linked).unwrap();
         let linked_arg = strip_verbatim(&linked).to_string_lossy().into_owned();
         git(&root, &["worktree", "add", "-b", "linked-config-test", &linked_arg]);

@@ -1418,32 +1418,7 @@ fn replace_workspace_environment_record(
 ) -> Result<(), std::io::Error> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let source: Vec<u16> = crate::paths::strip_windows_verbatim_prefix(source.to_path_buf())
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let destination: Vec<u16> =
-            crate::paths::strip_windows_verbatim_prefix(destination.to_path_buf())
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-        if unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } != 0
-        {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        crate::worker_filesystem::publish_synced_metadata(source, destination)
     }
     #[cfg(not(windows))]
     {
@@ -2508,16 +2483,8 @@ fn rename_if_absent(staging: &Path, destination: &Path) -> Result<(), std::io::E
             MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH,
         };
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-        let from: Vec<u16> = crate::paths::strip_windows_verbatim_prefix(staging.to_path_buf())
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let to: Vec<u16> = crate::paths::strip_windows_verbatim_prefix(destination.to_path_buf())
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let from = crate::paths::windows_filesystem_wide(staging)?;
+        let to = crate::paths::windows_filesystem_wide(destination)?;
         // Deliberately WITHOUT MOVEFILE_REPLACE_EXISTING.
         let flags = MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED;
         if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags & !MOVEFILE_REPLACE_EXISTING) } != 0 {

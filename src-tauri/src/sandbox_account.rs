@@ -4713,13 +4713,8 @@ fn read_dacl_snapshot(
     use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
     use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 
-    let path_wide: Vec<u16> = {
-        use std::os::windows::ffi::OsStrExt;
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
+    let path_wide = crate::paths::windows_filesystem_wide(path)
+        .map_err(|error| SandboxProvisionError::OsError(error.to_string()))?;
     unsafe {
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -4999,13 +4994,12 @@ fn create_locked_elevated_request(
         )));
     }
 
-    let path_wide: Vec<u16> = {
-        use std::os::windows::ffi::OsStrExt;
-        request_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+    let path_wide = match crate::paths::windows_filesystem_wide(&request_path) {
+        Ok(path) => path,
+        Err(error) => {
+            zeroize_bytes(&mut bytes);
+            return Err(SandboxProvisionError::OsError(format!("encode elevated request path: {error}")));
+        }
     };
     let mut attributes: SECURITY_ATTRIBUTES = unsafe { std::mem::zeroed() };
     attributes.nLength = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
@@ -6747,6 +6741,8 @@ pub(crate) fn grant_access_mask(
     inheritance: u32,
 ) -> Result<(), SandboxProvisionError> {
     assert_disposable_probe_path(path)?;
+    let path_wide = crate::paths::windows_filesystem_wide(path)
+        .map_err(|error| SandboxProvisionError::OsError(error.to_string()))?;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
         SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_W,
@@ -6775,13 +6771,7 @@ pub(crate) fn grant_access_mask(
         // a DACL containing ONLY the new ACE and SetNamedSecurityInfoW
         // would REPLACE the object's DACL — destroying the owner's own
         // access (this exact bug locked the caller out of ~/.cargo).
-        let path_wide: Vec<u16> = {
-            use std::os::windows::ffi::OsStrExt;
-            path.as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        };
+
         let mut existing_dacl: *mut ACL = std::ptr::null_mut();
         let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut path_mut = path_wide.clone();
@@ -6845,13 +6835,8 @@ pub(crate) fn named_security_info(path: &std::path::Path) -> Result<String, Sand
     };
 
     unsafe {
-        let path_wide: Vec<u16> = {
-            use std::os::windows::ffi::OsStrExt;
-            path.as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        };
+        let path_wide = crate::paths::windows_filesystem_wide(path)
+            .map_err(|error| SandboxProvisionError::OsError(error.to_string()))?;
         use windows_sys::Win32::Security::{PSID, PSECURITY_DESCRIPTOR, ACL};
         let mut owner: PSID = std::ptr::null_mut();
         let mut group: PSID = std::ptr::null_mut();
@@ -7542,13 +7527,8 @@ fn lock_credential_blob(
     assert_credential_blob_path(path)?;
     let (sddl, owner) = credential_blob_sddl(owner_sid)?;
     let descriptor = build_security_descriptor(&sddl)?;
-    let mut path_wide: Vec<u16> = {
-        use std::os::windows::ffi::OsStrExt;
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
+    let mut path_wide = crate::paths::windows_filesystem_wide(path)
+        .map_err(|error| SandboxProvisionError::OsError(error.to_string()))?;
     unsafe {
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut present = 0i32;
@@ -9574,6 +9554,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+
+    #[cfg(windows)]
+    #[test]
+    fn named_acl_inspection_supports_paths_over_max_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::paths::strip_windows_verbatim_prefix(temp.path().canonicalize().unwrap())
+            .join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(root.to_string_lossy().encode_utf16().count() > 260);
+        let raw = super::named_security_info(&root).unwrap();
+        let canonical = super::named_security_info(&root.canonicalize().unwrap()).unwrap();
+        assert_eq!(raw, canonical);
+        assert!(!raw.is_empty());
+    }
 
     #[cfg(windows)]
     #[test]

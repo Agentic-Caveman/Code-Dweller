@@ -23897,6 +23897,9 @@ mod tests {
             if let Some(owner) = found {
                 break owner;
             }
+            if worker.is_finished() {
+                panic!("background process exited before durable ownership transfer: {:?}", worker.join().unwrap());
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "production background registration never transferred the real process to BackgroundOwned"
