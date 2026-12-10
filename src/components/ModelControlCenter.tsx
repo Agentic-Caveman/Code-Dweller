@@ -3355,7 +3355,7 @@ function IntegrationsPanel({
                   description="Code Dweller's patched llama.cpp build for local model inference. Fresh installs ship logic only; this downloads the vetted runtime into app data."
                   downloadLabel="~697 MB download"
                   icon={<Cpu size={15} />}
-                  attribution={depAttributions.find((entry) => entry.component === "llama-runtime")}
+                  attributions={depAttributions.filter((entry) => entry.component === "llama-runtime")}
                 />
                 <ExecutionCapacityIntegrationsCard />
               </div>
@@ -3997,7 +3997,7 @@ function DependencyInstallCard({
   description,
   downloadLabel,
   icon,
-  attribution,
+  attributions = [],
   inUse = false,
 }: {
   componentId: string;
@@ -4005,10 +4005,13 @@ function DependencyInstallCard({
   description: string;
   downloadLabel: string;
   icon: ReactNode;
-  attribution?: DepAttribution;
+  attributions?: DepAttribution[];
   inUse?: boolean;
 }) {
   const dep = useDependencyInstall(componentId);
+  const requiresVendorTerms = componentId === "llama-runtime";
+  const [acceptedVendorTerms, setAcceptedVendorTerms] = useState(false);
+  const installBlocked = dep.installing || (requiresVendorTerms && (!acceptedVendorTerms || attributions.length === 0));
   const stateKnown = dep.installed !== null && !dep.stateLoading;
   const tone: Tone = dep.installed === true ? "green" : "muted";
   // Ask whether a newer build is published once the card is actually on screen.
@@ -4020,7 +4023,13 @@ function DependencyInstallCard({
     if (depInstalled === true) void checkUpdate();
   }, [depInstalled, checkUpdate]);
   const handleInstall = () => {
-    void dep.install().catch(() => undefined);
+    if (installBlocked) return;
+    if (requiresVendorTerms) {
+      setAcceptedVendorTerms(false);
+      void dep.install(true).catch(() => undefined);
+    } else {
+      void dep.install().catch(() => undefined);
+    }
   };
   const handleRemove = () => {
     void dep.uninstall().catch(() => undefined);
@@ -4081,18 +4090,36 @@ function DependencyInstallCard({
               {dep.progress.message ?? "Install failed."}
             </div>
           )}
-          {attribution && <AttributionLine attribution={attribution} />}
+          {componentId === "llama-runtime" && (
+            <p className="mt-2 text-meta text-[var(--text-secondary)]" data-runtime-license-notice="true">
+              The selected runtime may include separately licensed vendor libraries. Review the applicable terms below before installing or upgrading. Their terms apply to those libraries, not to Code Dweller's AGPL-licensed application. NVIDIA redistributables are provided for use with this application's runtime, not as a standalone SDK.
+            </p>
+          )}
+          {attributions.map((entry) => <AttributionLine key={entry.name} attribution={entry} />)}
+          {requiresVendorTerms && (
+            <div className="mt-2 flex flex-wrap gap-2 text-meta text-[var(--mode-accent)]">
+              <button type="button" className="underline" onClick={() => void openUrl("https://www.intel.com/content/www/us/en/content-details/777700/intel-end-user-license-agreement-for-developer-tools-august-2024.html").catch(() => undefined)}>Intel Developer Tools EULA</button>
+              <button type="button" className="underline" onClick={() => void openUrl("https://www.intel.com/content/www/us/en/content-details/749362/intel-simplified-software-license-version-october-2022.html").catch(() => undefined)}>Intel Simplified Software License</button>
+            </div>
+          )}
+          {requiresVendorTerms && (
+            <label className="mt-3 flex items-start gap-2 text-meta text-[var(--text-secondary)]">
+              <input type="checkbox" checked={acceptedVendorTerms} disabled={dep.installing || attributions.length === 0}
+                data-runtime-vendor-terms-acceptance="true" onChange={(event) => setAcceptedVendorTerms(event.target.checked)} />
+              <span>I agree to the applicable vendor terms linked above for the separately licensed runtime libraries, including preservation of notices, redistribution restrictions, applicable proprietary-library reverse-engineering restrictions, and vendor limitations of liability. This agreement does not limit my rights under the AGPL or MIT licenses.</span>
+            </label>
+          )}
         </div>
         <div className="flex max-w-full shrink-0 flex-wrap gap-1">
           {!stateKnown ? null : dep.installed ? (
             <>
               {dep.updateAvailable && (
-                <SmallButton tone="gold" disabled={dep.installing} onClick={handleInstall}>
+                <SmallButton tone="gold" disabled={installBlocked} onClick={handleInstall}>
                   {dep.installing ? "Upgrading…" : dep.update?.status === "lane-changed" ? "Reinstall" : "Upgrade"}
                 </SmallButton>
               )}
               {!dep.updateAvailable && (
-                <SmallButton tone="muted" disabled={dep.installing} onClick={handleInstall}>
+                <SmallButton tone="muted" disabled={installBlocked} onClick={handleInstall}>
                   {dep.installing ? "Reinstalling…" : "Reinstall"}
                 </SmallButton>
               )}
@@ -4103,7 +4130,7 @@ function DependencyInstallCard({
               )}
             </>
           ) : (
-            <SmallButton tone="gold" disabled={dep.installing} onClick={handleInstall}>
+            <SmallButton tone="gold" disabled={installBlocked} onClick={handleInstall}>
               {dep.installing ? "Installing…" : "Install"}
             </SmallButton>
           )}

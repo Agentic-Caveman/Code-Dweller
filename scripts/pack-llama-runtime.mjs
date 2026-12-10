@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join, relative, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertRuntimeNotices, requiredRuntimeNotices } from "./runtime-license-policy.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, "..");
@@ -124,6 +125,8 @@ const ALLOWED_PATTERNS = [
   /^LICENSE\.llama\.cpp\.txt$/,
   /^LICENSE-LLVM-OpenMP$/,
   /^LICENSE-NVIDIA-(CUDA|CCCL|NVTX)$/,
+  /^(?:LICENSE|NOTICE)-(?:MICROSOFT|INTEL|AMD|HWLOC|LEVEL-ZERO)[A-Z0-9-]*\.txt$/,
+  /^THIRD-PARTY-RUNTIME-NOTICES\.txt$/,
   /^placement-management\.json$/,
   /^context-calibration\.json$/,
   // Intel oneAPI runtime shipped in upstream's SYCL bundle. These are the
@@ -170,6 +173,14 @@ try {
     console.error("Add them to ALLOWED_PATTERNS if they belong, or remove them.");
     process.exit(1);
   }
+}
+
+// License inventories are checked for every upstream version and every lane.
+// Full, applicable vendor texts must be reviewed before populating the staging tree.
+const noticeNames = files.map((f) => relative(SOURCE, f).split("\\").join("/"));
+assertRuntimeNotices(LANE, noticeNames);
+for (const name of requiredRuntimeNotices(LANE, noticeNames)) {
+  if (!readFileSync(join(SOURCE, name), "utf8").trim()) throw new Error("empty runtime license notice: " + name);
 }
 
 // Source identity comes from the assembled lane, not a CLI version override.

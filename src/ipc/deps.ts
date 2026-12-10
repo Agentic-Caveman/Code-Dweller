@@ -126,8 +126,11 @@ export async function dependencyState(id: string): Promise<DependencyState> {
 
 /** Start a manifest-backed install (llama-runtime). Progress
  * arrives on the `deps-install:progress` event. */
-export async function installDependency(id: string): Promise<void> {
-  if (hasTauriRuntime()) return invoke<void>(DEPS_COMMANDS.install, { id });
+export async function installDependency(id: string, runtimeVendorTermsAccepted?: boolean): Promise<void> {
+  if (hasTauriRuntime()) return invoke<void>(DEPS_COMMANDS.install, {
+    id,
+    ...(runtimeVendorTermsAccepted === undefined ? {} : { runtimeVendorTermsAccepted }),
+  });
 }
 
 export async function uninstallDependency(id: string): Promise<void> {

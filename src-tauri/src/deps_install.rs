@@ -1284,6 +1284,51 @@ pub const ATTRIBUTIONS: &[DepAttribution] = &[
         source_kind: "self-hosted",
         license: "MIT",
     },
+    DepAttribution {
+        component: "llama-runtime",
+        name: "NVIDIA CUDA Runtime and cuBLAS (CUDA backend)",
+        author: "NVIDIA Corporation",
+        repo_url: "https://docs.nvidia.com/cuda/eula/index.html",
+        sponsor_url: None,
+        source_kind: "self-hosted",
+        license: "CUDA Toolkit EULA; separate vendor terms",
+    },
+    DepAttribution {
+        component: "llama-runtime",
+        name: "AMD ROCm (ROCm backend)",
+        author: "AMD and component contributors",
+        repo_url: "https://rocm.docs.amd.com/en/latest/about/license.html",
+        sponsor_url: None,
+        source_kind: "self-hosted",
+        license: "Component-specific licenses",
+    },
+    DepAttribution {
+        component: "llama-runtime",
+        name: "Intel oneAPI runtimes (SYCL backend)",
+        author: "Intel and component contributors",
+        repo_url: "https://www.intel.com/content/www/us/en/developer/articles/tool/onemkl-license-faq.html",
+        sponsor_url: None,
+        source_kind: "self-hosted",
+        license: "Intel and component-specific licenses",
+    },
+    DepAttribution {
+        component: "llama-runtime",
+        name: "Microsoft Visual C++ Runtime",
+        author: "Microsoft Corporation",
+        repo_url: "https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/",
+        sponsor_url: None,
+        source_kind: "self-hosted",
+        license: "Microsoft runtime terms",
+    },
+    DepAttribution {
+        component: "llama-runtime",
+        name: "LLVM OpenMP (where bundled)",
+        author: "LLVM contributors",
+        repo_url: "https://llvm.org/docs/DeveloperPolicy.html#new-llvm-project-license-framework",
+        sponsor_url: None,
+        source_kind: "self-hosted",
+        license: "Applicable LLVM OpenMP license and exceptions",
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1699,6 +1744,15 @@ pub(crate) fn install_voice_component(
     result
 }
 
+fn require_runtime_vendor_terms(component: ManagedDependency, accepted: Option<bool>) -> CommandResult<()> {
+    if component == ManagedDependency::LlamaRuntime && accepted != Some(true) {
+        return Err(CommandError::ModelControlFailed(
+            "Review and accept the applicable third-party runtime license terms before installation. Code Dweller's AGPL rights are unchanged.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Kick off an install for a registered managed dependency. Returns
 /// immediately; watch `deps-install:progress`.
 #[tauri::command]
@@ -1706,8 +1760,10 @@ pub fn install_dependency(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     id: String,
+    runtime_vendor_terms_accepted: Option<bool>,
 ) -> CommandResult<()> {
     let component = registered_dependency(&id)?;
+    require_runtime_vendor_terms(component, runtime_vendor_terms_accepted)?;
     if component.install_mode() == "reviewed" {
         return Err(CommandError::ModelControlFailed(
             "Flint LSP installation requires the existing operator-reviewed plan/apply flow".into(),
@@ -2104,6 +2160,27 @@ mod tests {
         let after = component_files(dir).unwrap();
         assert_ne!(component_file_stamp(&after), stamp_before);
         assert_ne!(hash_component_files(&after).unwrap(), identity_before);
+    }
+
+    #[test]
+    fn runtime_install_requires_explicit_vendor_terms_acceptance() {
+        for accepted in [None, Some(false)] {
+            assert!(require_runtime_vendor_terms(ManagedDependency::LlamaRuntime, accepted).is_err());
+            assert!(require_runtime_vendor_terms(ManagedDependency::MessagingBridge, accepted).is_ok());
+            assert!(require_runtime_vendor_terms(ManagedDependency::Parakeet, accepted).is_ok());
+            assert!(require_runtime_vendor_terms(ManagedDependency::LspRust, accepted).is_ok());
+        }
+        assert!(require_runtime_vendor_terms(ManagedDependency::LlamaRuntime, Some(true)).is_ok());
+    }
+
+    #[test]
+    fn runtime_attributions_distinguish_each_vendor_from_mit() {
+        let runtime: Vec<_> = ATTRIBUTIONS.iter().filter(|entry| entry.component == "llama-runtime").collect();
+        assert_eq!(runtime.len(), 6);
+        assert_eq!(runtime.iter().filter(|entry| entry.license == "MIT").count(), 1);
+        for vendor in ["NVIDIA", "AMD", "Intel", "Microsoft", "LLVM"] {
+            assert!(runtime.iter().any(|entry| entry.name.starts_with(vendor)));
+        }
     }
 
     #[test]

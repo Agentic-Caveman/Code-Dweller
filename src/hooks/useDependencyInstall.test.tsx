@@ -25,8 +25,8 @@ let current: ReturnType<typeof useDependencyInstall>;
 let renderer: TestRenderer.ReactTestRenderer | null = null;
 let progressHandler: ((event: { payload: DepInstallProgress }) => void) | null = null;
 
-function Harness() {
-  current = useDependencyInstall(id);
+function Harness({ componentId = id }: { componentId?: string }) {
+  current = useDependencyInstall(componentId);
   return <div />;
 }
 
@@ -61,8 +61,8 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function mount() {
-  await act(async () => { renderer = TestRenderer.create(<Harness />); });
+async function mount(componentId = id) {
+  await act(async () => { renderer = TestRenderer.create(<Harness componentId={componentId} />); });
 }
 
 test("every managed dependency uses the shared installer and update checker", async () => {
@@ -110,4 +110,11 @@ test("uninstall calls the shared backend and refreshes state", async () => {
   expect(mocks.uninstall).toHaveBeenCalledWith(id);
   expect(current.installed).toBe(false);
   expect(current.update).toBeNull();
+});
+
+
+test("runtime license agreement is explicitly conveyed to the native installer", async () => {
+  await mount("llama-runtime");
+  await act(async () => { await current.install(true); });
+  expect(mocks.install).toHaveBeenCalledExactlyOnceWith("llama-runtime", true);
 });

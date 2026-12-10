@@ -1,13 +1,26 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { requiredRuntimeNotices } from "../scripts/runtime-license-policy.mjs";
 import { LANES, LOCK, ORIGIN, validateRuntimeLock, verifyPinnedManifest, verifyPublishedRuntime } from
   "../scripts/verify-published-llama-runtime.mjs";
 
 // Local contract tests. Never fetch, rebuild or re-hash a published binary.
-function fixture(lane: string) {
+function fixture(lane: string, includeNotices = false) {
   const pin = structuredClone(LOCK);
   const published = pin.lanes[lane];
   const prefix = "llama/" + lane + "/";
+  if (includeNotices) {
+    const names = published.files.map((file: { path: string }) => file.path.startsWith(prefix) ? file.path.slice(prefix.length) : file.path);
+    for (const name of requiredRuntimeNotices(lane, names)) {
+      const path = name === "LICENSE.llama.cpp.txt" ? name : prefix + name;
+      if (!published.files.some((file: { path: string }) => file.path === path)) {
+        published.files.push({ path, bytes: 16, sha256: createHash("sha256").update("fixture-only:" + name).digest("hex") });
+      }
+    }
+    published.componentSha256 = createHash("sha256").update([...published.files]
+      .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+      .map((file) => file.path + "\n" + file.sha256 + "\n").join("")).digest("hex");
+  }
   const files = published.files.map((file: { path: string; sha256: string }) => ({
     dest: file.path,
     sha256: file.sha256,
@@ -85,7 +98,7 @@ describe("published runtime verifier (offline)", () => {
   });
 
   test("release gate reads five manifests only: never HEADs or GETs binaries", async () => {
-    const examples = new Map(LANES.map((lane) => [lane, fixture(lane)]));
+    const examples = new Map(LANES.map((lane) => [lane, fixture(lane, true)]));
     const lock = structuredClone(LOCK);
     for (const lane of LANES) lock.lanes[lane] = examples.get(lane)!.pin.lanes[lane];
     const requests: string[] = [];

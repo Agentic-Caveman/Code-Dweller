@@ -185,6 +185,8 @@ function gitStatusClean(porcelain) {
 async function preflight() {
   const { validateRuntimeLock, LOCK } = await import("./verify-published-llama-runtime.mjs");
   validateRuntimeLock(LOCK);
+  const { validateRuntimeLicenseLock } = await import("./runtime-license-policy.mjs");
+  validateRuntimeLicenseLock(LOCK);
   assert(process.platform === "win32" && process.arch === "x64", "release gate needs a native Windows x64 host");
   assert(existsSync(join(ROOT, "bun.lock")), "bun.lock is missing; lockfile is required");
   assert(existsSync(join(TAURI, "Cargo.lock")), "Cargo.lock is missing");

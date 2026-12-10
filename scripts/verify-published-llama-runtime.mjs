@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { validateRuntimeLicenseLock } from "./runtime-license-policy.mjs";
 
 export const ORIGIN = "https://dl.agenticcaveman.com";
 export const LANES = Object.freeze(["cuda", "cpu", "vulkan", "sycl", "rocm"]);
@@ -129,6 +130,7 @@ export function verifyPinnedManifest(bytes, lane, lock = LOCK) {
 export async function verifyPublishedRuntime({ lock = LOCK, fetchImpl = fetch,
   output = console } = {}) {
   validateRuntimeLock(lock);
+  validateRuntimeLicenseLock(lock);
   const result = [];
   for (const lane of LANES) {
     const url = ORIGIN + "/llama/" + lane + "/manifest.json";
