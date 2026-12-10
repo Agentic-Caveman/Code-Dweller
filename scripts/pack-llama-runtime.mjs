@@ -129,7 +129,7 @@ const ALLOWED_PATTERNS = [
   // Intel oneAPI runtime shipped in upstream's SYCL bundle. These are the
   // backend's dependencies, not optional extras -- dropping them was how an
   // earlier allow-list silently broke the SYCL lane.
-  /^(sycl[0-9]+|sycl-ls|dnnl|libmmd|libiomp5md|libhwloc-15|svml_dispmd|pi_.*|ur_.*)\.(dll|exe)$/,
+  /^(sycl[0-9]+|sycl-ls|dnnl|libmmd|libimalloc|libiomp5md|libhwloc-15|svml_dispmd|pi_.*|ur_.*)\.(dll|exe)$/,
   /^mkl_[a-z0-9_.]+\.dll$/,
   /^(tbb12|tbbmalloc|tbbbind[a-z0-9_]*|tcm|tcmalloc|umf)\.dll$/,
   /^libsycl-[a-z0-9-]+\.spv$/,
@@ -229,8 +229,8 @@ if (LANE === "cuda" && upstreamTag === "b12815") {
     process.exit(1);
   }
 }
-// Keys are namespaced per lane so lanes are published and rolled back
-// independently: llama/<lane>/<artifact-id>/...
+// Keys are namespaced per lane for independent downloads. Release activation
+// requires a complete same-upstream five-lane lock: llama/<lane>/<artifact-id>/...
 const keyPrefix = `llama/${LANE}/${version}`;
 
 // wrangler `r2 object put` rejects files > 300 MiB, so anything larger is split
@@ -318,8 +318,8 @@ console.log(
   // Per-lane key. A flat llama/manifest.json here would have each lane's
   // publish overwrite the previous one -- last lane wins, and every per-lane URL
   // the installer requests 404s.
-  `bunx wrangler r2 object put ${BUCKET}/llama/${LANE}/manifest.json --file="${manifestPath}" --remote`,
+  `bunx wrangler r2 object put ${BUCKET}/${keyPrefix}/manifest.json --file="${manifestPath}" --remote`,
 );
 console.log(
-  `\nManifest will be live at: ${BASE_URL}/llama/${LANE}/manifest.json (read by the app when it resolves to the ${LANE} lane)\n`,
+  `\nVersioned manifest: ${BASE_URL}/${keyPrefix}/manifest.json. Do not activate individual live manifests until the complete five-lane release passes parity verification.\n`,
 );

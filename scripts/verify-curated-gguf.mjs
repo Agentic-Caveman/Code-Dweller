@@ -114,8 +114,8 @@ export async function loadPinnedArchitectures(fetchImpl = fetch, lock = publishe
   return new Set([...sets[0]].filter((arch) => sets.every((set) => set.has(arch))));
 }
 
-// Catalog discovery requires at least one managed runtime, not every backend.
-// Keep the per-lane map so output never implies support on an older runtime.
+// Keep per-lane architecture reporting, but require one upstream revision for all lanes.
+// Source recognition is not proof of model execution on a particular backend.
 export async function loadCatalogArchitectures(fetchImpl = fetch, lock = publishedLock) {
   return loadPinnedArchitectureMap(fetchImpl, lock);
 }

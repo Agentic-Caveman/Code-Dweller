@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { LANES, LOCK, ORIGIN, verifyPinnedManifest, verifyPublishedRuntime } from
+import { LANES, LOCK, ORIGIN, validateRuntimeLock, verifyPinnedManifest, verifyPublishedRuntime } from
   "../scripts/verify-published-llama-runtime.mjs";
 
 // Local contract tests. Never fetch, rebuild or re-hash a published binary.
@@ -28,6 +28,7 @@ describe("published runtime verifier (offline)", () => {
   test("all five release locks have complete, distinct published identities", () => {
     expect(LANES.every((lane) => /^[a-f0-9]{40}$/.test(LOCK.lanes[lane].upstreamCommit))).toBe(true);
     expect(Object.keys(LOCK.lanes).sort()).toEqual([...LANES].sort());
+    expect(() => validateRuntimeLock(LOCK)).not.toThrow();
     expect(LANES.every((lane) => /^[a-f0-9]{64}$/.test(LOCK.lanes[lane].manifestSha256))).toBe(true);
     expect(new Set(LANES.map((lane) => LOCK.lanes[lane].manifestSha256)).size).toBe(5);
   });
@@ -48,14 +49,31 @@ describe("published runtime verifier (offline)", () => {
       .toThrow(/unpinned file URL/);
   });
 
-  test("accepts independently pinned source revisions but rejects cross-lane source substitution", () => {
+  test("rejects mixed upstream tags, commits and architecture maps before contacting the network", async () => {
+    for (const lane of LANES.filter((name) => name !== "cuda")) {
+      for (const change of [
+        { upstreamTag: "v999.0.0" },
+        { upstreamCommit: "f".repeat(40) },
+        { sourceArchitectureSha256: "f".repeat(64) },
+        { sourceArchitectureCount: LOCK.lanes.cuda.sourceArchitectureCount + 1 },
+      ]) {
+        const lock = structuredClone(LOCK);
+        Object.assign(lock.lanes[lane], change);
+        expect(() => validateRuntimeLock(lock)).toThrow(/upstream version parity violation/);
+        let fetched = false;
+        await expect(verifyPublishedRuntime({ lock, fetchImpl: async () => {
+          fetched = true;
+          throw new Error("unexpected network request");
+        } })).rejects.toThrow(/upstream version parity violation/);
+        expect(fetched).toBe(false);
+      }
+    }
+  });
+
+  test("rejects cross-lane source substitution even with a repinned manifest hash", () => {
     const { pin, manifest, serialize } = fixture("cuda");
-    pin.lanes.cuda.upstreamTag = manifest.upstreamTag = "b12815";
-    pin.lanes.cuda.upstreamCommit = manifest.upstreamCommit = "2a8bf0f593472159d8805e9c2a6efb482634db05";
-    pin.lanes.cuda.manifestSha256 = createHash("sha256").update(serialize()).digest("hex");
-    expect(verifyPinnedManifest(serialize(), "cuda", pin)).toHaveLength(pin.lanes.cuda.files.length);
-    manifest.upstreamTag = pin.lanes.cpu.upstreamTag;
-    manifest.upstreamCommit = pin.lanes.cpu.upstreamCommit;
+    manifest.upstreamTag = "v999.0.0";
+    manifest.upstreamCommit = "f".repeat(40);
     pin.lanes.cuda.manifestSha256 = createHash("sha256").update(serialize()).digest("hex");
     expect(() => verifyPinnedManifest(serialize(), "cuda", pin)).toThrow(/wrong source/);
   });
