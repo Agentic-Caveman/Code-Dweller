@@ -580,6 +580,7 @@ mod windows {
     }
 
     pub(super) fn apply_protected_dacl(path: &Path, reader_sid: &str) -> Result<(), String> {
+        let path_wide = crate::paths::windows_filesystem_wide(path).map_err(|error| error.to_string())?;
         let host_sid = crate::sandbox_account::current_process_user_sid()
             .map_err(|error| format!("resolve host user SID: {error}"))?;
         let host_wide = wide_str(&host_sid);
@@ -631,7 +632,6 @@ mod windows {
                 LocalFree(reader_psid as HLOCAL);
                 return Err(format!("SetEntriesInAclW failed with Win32 error {result}"));
             }
-            let path_wide = wide(path.as_os_str());
             let result = SetNamedSecurityInfoW(
                 path_wide.as_ptr() as *mut u16,
                 SE_FILE_OBJECT,

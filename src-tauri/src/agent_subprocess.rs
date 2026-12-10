@@ -1550,20 +1550,11 @@ fn project_agent_executable_on_host(
     let runner_sid = windows::load_or_create_runner_sid(None)?;
     windows::protect_projected_executable(&temp_path, &runner_sid)?;
 
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
-    let src_w: Vec<u16> = temp_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dst_w: Vec<u16> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let src_w = crate::paths::windows_filesystem_wide(&temp_path).map_err(|error| error.to_string())?;
+    let dst_w = crate::paths::windows_filesystem_wide(destination).map_err(|error| error.to_string())?;
     let ok = unsafe {
         MoveFileExW(
             src_w.as_ptr(),
@@ -3364,6 +3355,7 @@ pub mod windows {
         file_path: &Path,
         desired: u32,
     ) -> Result<(bool, u32), String> {
+        let mut path_w = filesystem_wide(file_path)?;
         let mut impersonation: HANDLE = null_mut();
         if DuplicateToken(token, SecurityImpersonation, &mut impersonation) == 0 {
             return Err(format!(
@@ -3371,7 +3363,6 @@ pub mod windows {
                 last_error()
             ));
         }
-        let mut path_w = wide_mut(file_path.to_string_lossy().as_ref());
         let mut security_descriptor: *mut c_void = null_mut();
         let mut dacl: *mut ACL = null_mut();
         let code = GetNamedSecurityInfoW(
@@ -3771,7 +3762,7 @@ pub mod windows {
     unsafe fn append_deny_write_ace(path: &Path, psid: *mut c_void) -> Result<(), String> {
         let mut p_sd: *mut c_void = null_mut();
         let mut p_dacl: *mut ACL = null_mut();
-        let mut path_w = wide_mut(&path.to_string_lossy());
+        let mut path_w = filesystem_wide(path)?;
         let code = GetNamedSecurityInfoW(
             path_w.as_mut_ptr(),
             SE_FILE_OBJECT,
@@ -3908,7 +3899,7 @@ pub mod windows {
     unsafe fn path_has_deny_ace_for_sid(path: &Path, expected: PSID) -> Result<bool, String> {
         let mut p_sd: *mut c_void = null_mut();
         let mut p_dacl: *mut ACL = null_mut();
-        let mut path_w = wide_mut(&path.to_string_lossy());
+        let mut path_w = filesystem_wide(path)?;
         let code = GetNamedSecurityInfoW(
             path_w.as_mut_ptr(),
             SE_FILE_OBJECT,
@@ -4459,6 +4450,11 @@ pub mod windows {
             .collect()
     }
 
+    fn filesystem_wide(path: &Path) -> Result<Vec<u16>, String> {
+        crate::paths::windows_filesystem_wide(path)
+            .map_err(|error| format!("encode filesystem path {}: {error}", path.display()))
+    }
+
     fn wide_mut(value: &str) -> Vec<u16> {
         OsStr::new(value)
             .encode_wide()
@@ -4538,7 +4534,7 @@ pub mod windows {
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(format!("isolated ACL boundary must be a real directory: {}", path.display()));
         }
-        let mut name = wide_mut(&path.to_string_lossy());
+        let mut name = filesystem_wide(path)?;
         unsafe {
             let mut descriptor = null_mut();
             let mut dacl: *mut ACL = null_mut();
@@ -4628,8 +4624,15 @@ pub mod windows {
         grant_path: &str,
         authorization: &crate::workspace_assignment::WorkspaceGrantAuthorization,
     ) -> Result<(), String> {
+        authorization.authorize_path(grant_path)
+            .map_err(|refusal| format!("workspace grant refused for {grant_path}: {refusal}"))?;
+        crate::flint::host::check_reparse_safe(Path::new(grant_path))?;
+        let grant_identity = crate::path_safety::resolve_for_containment(Path::new(grant_path));
         for barrier in protected_barriers_for_ancestor_grant(grant_path, authorization) {
-            if crate::path_safety::is_within(grant_path, &barrier.to_string_lossy()) {
+            crate::flint::host::check_reparse_safe(&barrier)
+                .map_err(|error| format!("unsafe isolated ACL boundary {}: {error}", barrier.display()))?;
+            let barrier_identity = crate::path_safety::resolve_for_containment(&barrier);
+            if crate::path_safety::is_within(&grant_identity, &barrier_identity) {
                 return Err(format!(
                     "write grant {} overlaps a private checkout container {} itself; only its external parent/siblings may be writable",
                     grant_path, barrier.display()
@@ -4639,7 +4642,7 @@ pub mod windows {
             // private checkouts. Reserve/seal it before a parent SID can
             // propagate into a workspace allocated later.
             if authorization.checkout_containers_beneath(grant_path).iter().any(|root| {
-                crate::path_safety::is_within(root, &barrier.to_string_lossy())
+                crate::path_safety::is_within(root, &barrier_identity)
             }) {
                 std::fs::create_dir_all(&barrier)
                     .map_err(|error| format!("reserve isolated worker container {}: {error}", barrier.display()))?;
@@ -4928,7 +4931,7 @@ pub mod windows {
     }
 
     unsafe fn sid_ace_observations(psid: PSID, file_path: &str) -> Result<Vec<SidAceObservation>, String> {
-        let mut path_w = wide_mut(file_path);
+        let mut path_w = filesystem_wide(Path::new(file_path))?;
         let mut p_sd: *mut c_void = null_mut();
         let mut p_dacl: *mut ACL = null_mut();
         let code = GetNamedSecurityInfoW(
@@ -5203,7 +5206,7 @@ pub mod windows {
                 if add {
                     let mut descriptor = null_mut();
                     let mut dacl: *mut ACL = null_mut();
-                    let code = GetNamedSecurityInfoW(wide_mut(path).as_mut_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                    let code = GetNamedSecurityInfoW(filesystem_wide(Path::new(path))?.as_mut_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
                         null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor);
                     if code != 0 || dacl.is_null() {
                         if !descriptor.is_null() { LocalFree(descriptor); }
@@ -5243,7 +5246,7 @@ pub mod windows {
     unsafe fn set_metadata_dacl_without_propagation(principal: PSID, path: &str, add: bool) -> Result<(), String> {
         use windows_sys::Win32::Security::{GetSecurityDescriptorControl, InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetKernelObjectSecurity, SECURITY_DESCRIPTOR};
         use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
-        let handle = CreateFileW(wide_null_str(path).as_ptr(), 0x60000, 7, null(), OPEN_EXISTING, 0x02200000, null_mut());
+        let handle = CreateFileW(filesystem_wide(Path::new(path))?.as_ptr(), 0x60000, 7, null(), OPEN_EXISTING, 0x02200000, null_mut());
         if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE { return Err(format!("open metadata directory ACL {path}: {}", last_error())); }
         let handle = OwnedHandle(handle);
         let mut descriptor = null_mut();
@@ -5487,7 +5490,7 @@ pub mod windows {
                             _ => return Err(format!("shared RX refresh refused conflicting descendant ACL: {path}")),
                         }
                     }
-                    let mut name = wide_mut(&path);
+                    let mut name = filesystem_wide(Path::new(path.as_ref()))?;
                     let mut descriptor = null_mut();
                     let mut dacl = null_mut();
                     let status = GetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
@@ -5607,6 +5610,7 @@ pub mod windows {
         path: &str,
     ) -> Result<super::SandboxOrdinaryAccessPreflight, String> {
         let candidate = std::path::Path::new(path);
+        crate::flint::host::check_reparse_safe(candidate)?;
         if !candidate.is_absolute() || !candidate.is_dir() {
             return Err(format!(
                 "sandbox ordinary-access inspection requires an existing absolute directory: {path}"
@@ -6124,6 +6128,7 @@ pub mod windows {
         access_mask: u32,
         inherit_to_descendants: bool,
     ) -> Result<(), String> {
+        crate::flint::host::check_reparse_safe(Path::new(file_path))?;
         let metadata = std::fs::symlink_metadata(file_path)
             .map_err(|error| format!("inspect grant target {file_path}: {error}"))?;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -6131,7 +6136,7 @@ pub mod windows {
                 "grant target {file_path} is a reparse point; refusing ACL mutation"
             ));
         }
-        let mut path_w = wide_mut(file_path);
+        let mut path_w = filesystem_wide(Path::new(file_path))?;
         let mut p_sd: *mut c_void = null_mut();
         let mut p_dacl: *mut ACL = null_mut();
         let code = GetNamedSecurityInfoW(
@@ -6207,7 +6212,8 @@ pub mod windows {
     /// revocation primitive: it never restores a historical DACL and never
     /// touches ACEs owned by anyone else (including later user changes).
     unsafe fn revoke_file_grant(psid: PSID, file_path: &str) -> Result<(), String> {
-        let mut path_w = wide_mut(file_path);
+        crate::flint::host::check_reparse_safe(Path::new(file_path))?;
+        let mut path_w = filesystem_wide(Path::new(file_path))?;
         let mut p_sd: *mut c_void = null_mut();
         let mut p_dacl: *mut ACL = null_mut();
         let code = GetNamedSecurityInfoW(
@@ -6288,7 +6294,7 @@ pub mod windows {
     ///   authority flowing from a parent grant;
     /// - deny-only or read/execute-only ACEs for this SID are not grants.
     unsafe fn sid_grant_matches(psid: PSID, file_path: &str, conservative_on_error: bool) -> bool {
-        let mut path_w = wide_mut(file_path);
+        let Ok(mut path_w) = filesystem_wide(Path::new(file_path)) else { return conservative_on_error; };
         let mut p_sd: *mut c_void = null_mut();
         let mut p_dacl: *mut ACL = null_mut();
         if GetNamedSecurityInfoW(
@@ -10101,16 +10107,31 @@ mod tests {
         let source = temp.path().join("source.exe");
         std::fs::write(&source, b"approved-runtime").unwrap();
 
+        let target = temp.path().join("physical");
+        let alias = temp.path().join("link_dir");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("existing.exe"), b"original").unwrap();
         #[cfg(windows)]
-        let symlink_res = std::os::windows::fs::symlink_dir(temp.path(), temp.path().join("link_dir"));
-        #[cfg(not(windows))]
-        let symlink_res = std::os::unix::fs::symlink(temp.path(), temp.path().join("link_dir"));
-
-        if let Ok(()) = symlink_res {
-            let destination = temp.path().join("link_dir").join("flint-bin").join("runtime.exe");
-            let err = project_agent_executable(&source, &destination).unwrap_err();
-            assert!(err.contains("reparse"), "{err}");
+        {
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&alias).arg(&target).status().unwrap();
+            assert!(status.success(), "junction fixture must actually be created");
         }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        for candidate in [alias.clone(), alias.join("existing.exe"), alias.join("missing").join("runtime.exe")] {
+            assert!(crate::flint::host::check_reparse_safe(&candidate).is_err(), "{candidate:?}");
+        }
+        let destination = alias.join("flint-bin").join("runtime.exe");
+        let err = project_agent_executable(&source, &destination).unwrap_err();
+        assert!(err.contains("reparse") || err.contains("symlink"), "{err}");
+        assert!(!target.join("flint-bin").exists());
+        assert_eq!(std::fs::read(target.join("existing.exe")).unwrap(), b"original");
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).unwrap();
+        #[cfg(not(windows))]
+        std::fs::remove_file(&alias).unwrap();
     }
 
     #[cfg(windows)]
@@ -10529,6 +10550,35 @@ mod tests {
                 .authorize_path("C:\\Users\\x\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup")
                 .is_err());
             assert!(auth.authorize_path("C:\\Windows\\System32").is_err());
+        }
+
+        #[test]
+        fn workspace_acl_grant_and_revocation_support_paths_over_max_path() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = crate::paths::strip_windows_verbatim_prefix(temp.path().canonicalize().unwrap())
+                .join("a".repeat(120)).join("b".repeat(120));
+            let child = root.join("child");
+            std::fs::create_dir_all(&child).unwrap();
+            let root_text = root.to_string_lossy().into_owned();
+            assert!(root_text.encode_utf16().count() > 260);
+            let authorization = WorkspaceGrantAuthorization::for_owned_or_disposable_state(
+                temp.path(), "long-path-acl", &[root_text.clone()],
+            ).unwrap();
+            let sid = windows::generate_workspace_sid();
+            let applied = windows::apply_workspace_grants_checked(
+                &sid, &[root_text.clone()], &authorization,
+            ).unwrap();
+            assert!(applied.failures.is_empty(), "{:#?}", applied.failures);
+            unsafe {
+                assert!(windows::sid_has_broad_write_authority_for_test(&sid, &root_text).unwrap());
+                assert!(windows::sid_has_broad_write_authority_for_test(&sid, &child.to_string_lossy()).unwrap());
+            }
+            let revoked = windows::revoke_workspace_grants_checked(&sid, &[root_text.clone()]).unwrap();
+            assert!(revoked.failures.is_empty(), "{:#?}", revoked.failures);
+            unsafe {
+                assert!(!windows::sid_has_broad_write_authority_for_test(&sid, &root_text).unwrap());
+                assert!(!windows::sid_has_broad_write_authority_for_test(&sid, &child.to_string_lossy()).unwrap());
+            }
         }
 
         #[test]

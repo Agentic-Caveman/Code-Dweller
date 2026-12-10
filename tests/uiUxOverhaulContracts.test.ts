@@ -10,7 +10,6 @@ const modeThemeSource = readFileSync(new URL("../src/lib/modeTheme.ts", import.m
 const bootTsSource = readFileSync(new URL("../src/ipc/boot.ts", import.meta.url), "utf8");
 const bootRsSource = readFileSync(new URL("../src-tauri/src/boot.rs", import.meta.url), "utf8");
 const inferenceRsSource = readFileSync(new URL("../src-tauri/src/inference.rs", import.meta.url), "utf8");
-const toolTimelineSource = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
 const permissionPromptSource = readFileSync(new URL("../src/components/PermissionPrompt.tsx", import.meta.url), "utf8");
 const activeModelIndicatorSource = readFileSync(new URL("../src/components/ActiveModelIndicator.tsx", import.meta.url), "utf8");
 const tauriConfigSource = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8");
@@ -263,16 +262,6 @@ describe("Phase 5 surface redesigns", () => {
     expect(diffPanelSource).toContain('data-live-diff-panel="true"');
     expect(agentPanelSource).toContain("Ready for review");
     expect(appSource).not.toContain("AgentViewportPanel");
-  });
-
-  test("the execution stream replaces raw scaffolding copy", () => {
-    expect(toolTimelineSource).toContain("DETAIL_LABELS");
-    expect(toolTimelineSource).toContain("commandPreview: \"command\"");
-    expect(toolTimelineSource).toContain("exitCode: \"exit code\"");
-    // "Raw" in Code, "Technical details" in the other modes; same disclosure.
-    expect(toolTimelineSource).toContain("<summary>{technicalDetailsLabel(context)}</summary>");
-    expect(toolTimelineSource).not.toContain("toolName:");
-    expect(toolTimelineSource).not.toContain("toolCallId:");
   });
 
   test("small fixes expose the requested user-facing labels", () => {

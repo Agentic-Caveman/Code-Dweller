@@ -58,17 +58,11 @@ fn relativize_target(target: &mut SymbolTarget, root: &str) -> Result<(), Symbol
 
 fn relativize_path(path: &Path, root: &str) -> Result<PathBuf, SymbolError> {
     if !path.is_absolute() { return Ok(path.to_path_buf()); }
-    let normalized_root = crate::path_safety::normalize(root);
-    let normalized = crate::path_safety::normalize(&path.to_string_lossy());
-    if !crate::path_safety::is_within(&normalized, &normalized_root) {
-        return Err(SymbolError::new(SymbolErrorCode::ToolsDisabled, format!(
+    crate::path_safety::resolved_relative(Path::new(root), path).ok_or_else(|| {
+        SymbolError::new(SymbolErrorCode::ToolsDisabled, format!(
             "semantic path is outside the project workspace: {}", path.display()
-        )));
-    }
-    let rest = normalized.strip_prefix(&normalized_root)
-        .expect("contained normalized path starts with its root")
-        .trim_start_matches(['\\', '/']);
-    Ok(PathBuf::from(rest.replace('\\', std::path::MAIN_SEPARATOR_STR)))
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -76,13 +70,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn project_root() -> PathBuf {
-        std::env::temp_dir().join("cd-lsp-path-test-project")
+    fn project_root() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
     #[test]
     fn absolute_paths_must_be_inside_the_assigned_workspace() {
-        let root = project_root();
+        let fixture = project_root();
+        let root = fixture.path();
         let root_text = root.to_string_lossy();
         assert_eq!(relativize_path(Path::new("src/lib.rs"), &root_text).unwrap(), PathBuf::from("src/lib.rs"));
         assert_eq!(relativize_path(&root.join("src/lib.rs"), &root_text).unwrap(), PathBuf::from("src/lib.rs"));
@@ -93,7 +88,8 @@ mod tests {
 
     #[test]
     fn reference_target_and_scope_are_both_authorized_and_relativized() {
-        let root = project_root();
+        let fixture = project_root();
+        let root = fixture.path();
         let root_text = root.to_string_lossy();
         let mut request = crate::project_lsp_tools::decode("find_references", json!({
             "queries": [{ "target": { "path": root.join("src/lib.rs"), "line": 1, "column": 1 },

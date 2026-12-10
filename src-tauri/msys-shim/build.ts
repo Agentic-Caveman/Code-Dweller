@@ -14,9 +14,9 @@ function run(args: string[], cwd = repo) {
   return result.stdout.toString().trim();
 }
 if (!(await Bun.file(join(detours, '.git/HEAD')).exists())) {
-  run(['rtk', 'git', 'clone', '--depth', '1', '--branch', 'v4.0.1', 'https://github.com/microsoft/Detours.git', detours]);
+  run(['git', 'clone', '--depth', '1', '--branch', 'v4.0.1', 'https://github.com/microsoft/Detours.git', detours]);
 }
-if (run(['rtk', 'proxy', 'git', '-C', detours, 'rev-parse', 'HEAD']) !== revision) {
+if (run(['git', '-C', detours, 'rev-parse', 'HEAD']) !== revision) {
   throw new Error('Unexpected Detours revision; refusing to build the diagnostic');
 }
 const installer = join(process.env['ProgramFiles(x86)']!, 'Microsoft Visual Studio/Installer');
@@ -30,15 +30,15 @@ writeFileSync(script, [
   `call "${join(installation, 'VC/Auxiliary/Build/vcvars64.bat')}" >nul`,
   'if errorlevel 1 exit /b 1',
   'cd /d "%~dp0detours\\src"',
-  'rtk proxy nmake /nologo',
+  'nmake /nologo',
   'if errorlevel 1 exit /b 1',
   'cd /d "%~dp0"',
-  `rtk proxy cl /nologo /std:c++17 /EHsc /O2 /MT /DPIPE_COMPAT_DLL /LD /Idetours\\include "${source}" detours\\lib.X64\\detours.lib advapi32.lib /link /Brepro /OUT:pipe-compat.dll`,
+  `cl /nologo /std:c++17 /EHsc /O2 /MT /DPIPE_COMPAT_DLL /LD /Idetours\\include "${source}" detours\\lib.X64\\detours.lib advapi32.lib /link /Brepro /OUT:pipe-compat.dll`,
   'if errorlevel 1 exit /b 1',
-  `rtk proxy cl /nologo /std:c++17 /EHsc /O2 /MT /DPIPE_COMPAT_DLL /DCDW_MSYS_SHIM_PRODUCTION /LD /Idetours\\include "${source}" detours\\lib.X64\\detours.lib advapi32.lib /link /Brepro /OUT:cdw-msys-shim.dll`,
+  `cl /nologo /std:c++17 /EHsc /O2 /MT /DPIPE_COMPAT_DLL /DCDW_MSYS_SHIM_PRODUCTION /LD /Idetours\\include "${source}" detours\\lib.X64\\detours.lib advapi32.lib /link /Brepro /OUT:cdw-msys-shim.dll`,
   'if errorlevel 1 exit /b 1',
-  `rtk proxy cl /nologo /std:c++17 /EHsc /O2 /MT /Idetours\\include "${source}" detours\\lib.X64\\detours.lib advapi32.lib /link /Brepro /OUT:pipe-compat-probe.exe`,
+  `cl /nologo /std:c++17 /EHsc /O2 /MT /Idetours\\include "${source}" detours\\lib.X64\\detours.lib advapi32.lib /link /Brepro /OUT:pipe-compat-probe.exe`,
   'exit /b %errorlevel%',
 ].join('\r\n'));
-run(['rtk', 'proxy', 'cmd', '/c', script]);
+run(['cmd', '/c', script]);
 console.log(`Built controlled x64 pipe experiment in ${output}`);

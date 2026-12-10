@@ -1055,6 +1055,9 @@ pub struct ToolExecutionMetadata {
     /// chat. `None` for non-chat (agent/autonomous) execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Backend-only posture override for trusted internal execution (e.g. delegated runs).
+    /// IPC requests must inherit the authoritative session mode, never choose it.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub autonomous_mode: Option<AutonomousMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_permission_granted: Option<bool>,
@@ -12561,12 +12564,10 @@ fn preflight_run_command_cwd(
     requested_cwd: Option<&str>,
 ) -> Result<(), String> {
     let workspace_root = metadata_working_root(paths, metadata);
-    let mut authorized_roots = vec![crate::path_safety::normalize(
-        &workspace_root.to_string_lossy(),
-    )];
+    let mut authorized_roots = vec![crate::path_safety::resolve_for_containment(&workspace_root)];
     authorized_roots.extend(effective_additional_roots_for_metadata(paths, metadata)?);
     if let Some(root) = metadata.trusted_artifact_execution_root.as_ref() {
-        authorized_roots.push(crate::path_safety::normalize(&root.to_string_lossy()));
+        authorized_roots.push(crate::path_safety::resolve_for_containment(root));
     }
     let identity =
         crate::path_safety::resolve_with_execution_path(resolved_cwd).comparison_identity;
@@ -23896,6 +23897,9 @@ mod tests {
             if let Some(owner) = found {
                 break owner;
             }
+            if worker.is_finished() {
+                panic!("background process exited before durable ownership transfer: {:?}", worker.join().unwrap());
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "production background registration never transferred the real process to BackgroundOwned"
@@ -24165,7 +24169,12 @@ mod tests {
             restricted
         };
         assert!(output.stdout.contains(&host_sid));
-        assert!(output.stdout.contains(&assignment.effective_root), "{output:?}");
+        let observed_root = output.stdout.lines().nth(1).expect("PowerShell reported its working directory").trim();
+        assert_eq!(
+            crate::path_safety::resolve_for_containment(Path::new(observed_root)),
+            crate::path_safety::resolve_for_containment(Path::new(&assignment.effective_root)),
+            "{output:?}"
+        );
         let security = output.execution_security.unwrap();
         assert_eq!(security["accountSid"], host_sid);
         assert_eq!(security["tokenRestricted"], host_token_restricted);
@@ -28582,6 +28591,33 @@ mod tests {
             metadata_origin(&metadata).is_agent_originated(),
             "an unprovable renderer invocation must fail safe to an agent origin"
         );
+    }
+
+    #[test]
+    fn renderer_invocation_cannot_override_session_autonomy_mode() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root);
+        let state = AutonomousState::for_posture_tests(&paths);
+        let session = "sess-wire-posture";
+        state.seed_posture(session, false, false, false);
+        for wire_mode in ["manual", "autonomous", "fafo"] {
+            let request: ToolExecuteRequest = serde_json::from_value(json!({
+                "call": { "id": "c", "name": "run_command", "arguments": {}, "source": "native" },
+                "metadata": { "sessionId": session, "autonomousMode": wire_mode },
+            }))
+            .expect("request deserializes");
+            let metadata = request.metadata.expect("metadata");
+            assert_eq!(metadata.session_id.as_deref(), Some(session));
+            assert_eq!(metadata.autonomous_mode, None);
+            assert_eq!(refinement_mode_for(&metadata, &state), AutonomousMode::Manual);
+        }
+        let internal = ToolExecutionMetadata {
+            session_id: Some(session.to_string()),
+            autonomous_mode: Some(AutonomousMode::Fafo),
+            ..ToolExecutionMetadata::default()
+        };
+        assert_eq!(refinement_mode_for(&internal, &state), AutonomousMode::Fafo);
     }
 
     // SEC-ORIGIN-001: an agent/tool action cannot obtain `UserUi`. The agent loop builds

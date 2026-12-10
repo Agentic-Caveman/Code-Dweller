@@ -1439,7 +1439,7 @@ fn authorized_added_citation_target(
     if !requested.is_absolute() {
         return Err(CommandError::ToolFailed("Citation needs an absolute path in an added folder".to_string()));
     }
-    let requested_identity = crate::path_safety::normalize(&path);
+    let requested_identity = crate::path_safety::resolve_for_containment(&requested);
     let mut authorized = roots.iter().filter(|root| {
         crate::path_safety::is_within(&requested_identity, &crate::path_safety::normalize(&root.path))
     }).collect::<Vec<_>>();
@@ -3210,27 +3210,10 @@ fn canonical_existing_dir(path: &str) -> CommandResult<PathBuf> {
 
 pub(crate) fn path_inside_root(root: &Path, relative: &str) -> CommandResult<PathBuf> {
     let candidate = root.join(relative);
-    let mut existing = candidate.parent().unwrap_or(root);
-    while !existing.exists() {
-        existing = existing.parent().unwrap_or(root);
-        if existing == root {
-            break;
-        }
-    }
-    let canonical_parent = existing
-        .canonicalize()
-        .map_err(|error| CommandError::ToolFailed(format!("resolve parent: {error}")))?;
-    // Containment comparison is owned by the shared path-safety primitive
-    // (SEC-PATHSAFE-001): normalize both canonicalized paths (verbatim-strip,
-    // case-fold, separator-anchor) instead of a raw `Path::starts_with`, which
-    // only matched correctly because both sides happened to be canonicalized.
-    if !crate::path_safety::is_within(
-        &crate::path_safety::normalize(&canonical_parent.to_string_lossy()),
-        &crate::path_safety::normalize(&root.to_string_lossy()),
-    ) {
-        return Err(CommandError::ToolFailed(
-            "path outside workspace root".to_string(),
-        ));
+    // Prove the complete target against the existing physical root, including
+    // the final component and any existing ancestor of a new target.
+    if !crate::path_safety::contains(root, &candidate) {
+        return Err(CommandError::ToolFailed("path outside workspace root".to_string()));
     }
     Ok(candidate)
 }
@@ -3253,10 +3236,11 @@ fn strip_extended_prefix(path: &Path) -> PathBuf {
 pub(crate) fn normalize_relative(root: &Path, path: &Path) -> String {
     let root = strip_extended_prefix(root);
     let path = strip_extended_prefix(path);
-    path.strip_prefix(&root)
-        .unwrap_or(&path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    // Preserve logical entry spelling for directory listings; only use the
+    // physical identity fallback when the same root has another spelling.
+    let relative = path.strip_prefix(&root).map(Path::to_path_buf).ok()
+        .or_else(|| crate::path_safety::resolved_relative(&root, &path));
+    relative.as_deref().unwrap_or(&path).to_string_lossy().replace('\\', "/")
 }
 
 fn write_workspace_config(paths: &CodeDwellerPaths, root: &Path) -> CommandResult<()> {
@@ -3415,10 +3399,7 @@ pub(crate) fn build_directory_listing(
     let canonical_target = target
         .canonicalize()
         .map_err(|error| CommandError::ToolFailed(format!("resolve workspace directory: {error}")))?;
-    if !crate::path_safety::is_within(
-        &crate::path_safety::normalize(&canonical_target.to_string_lossy()),
-        &crate::path_safety::normalize(&root.to_string_lossy()),
-    ) {
+    if !crate::path_safety::contains(root, &canonical_target) {
         return Err(CommandError::ToolFailed(
             "workspace directory resolves outside workspace root".to_string(),
         ));
@@ -4577,37 +4558,7 @@ pub fn purge_orphaned_snapshots(paths: &CodeDwellerPaths) {
 
 #[cfg(windows)]
 fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
-    }
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let target = target
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let replaced = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if replaced == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    crate::worker_filesystem::publish_synced_metadata(source, target)
 }
 
 #[cfg(not(windows))]
@@ -5773,10 +5724,13 @@ line three
 
     #[test]
     fn host_git_accepts_linked_worktree_when_worktree_config_is_enabled_but_file_is_absent() {
-        let root = temp_repo("host-git-linked-no-worktree-config");
+        // Git for Windows still cannot discover some linked-worktree admin
+        // directories beyond MAX_PATH, even with core.longpaths. Keep the
+        // setup names compact; this test is about optional config authority.
+        let root = temp_repo("wt-no-cfg");
         git(&root, &["config", "extensions.worktreeConfig", "true"]);
 
-        let linked = temp_dir("host-git-linked-checkout");
+        let linked = temp_dir("wt-nc");
         fs::remove_dir_all(&linked).unwrap();
         let linked_arg = strip_verbatim(&linked).to_string_lossy().into_owned();
         git(&root, &["worktree", "add", "-b", "linked-test", &linked_arg]);
@@ -5820,9 +5774,9 @@ line three
 
     #[test]
     fn host_git_accepts_worktree_hooks_path_but_still_rejects_unsafe_config() {
-        let root = temp_repo("host-git-linked-worktree-config");
+        let root = temp_repo("wt-cfg");
         git(&root, &["config", "extensions.worktreeConfig", "true"]);
-        let linked = temp_dir("host-git-linked-config-checkout");
+        let linked = temp_dir("wt-c");
         fs::remove_dir_all(&linked).unwrap();
         let linked_arg = strip_verbatim(&linked).to_string_lossy().into_owned();
         git(&root, &["worktree", "add", "-b", "linked-config-test", &linked_arg]);
@@ -8358,10 +8312,7 @@ fn validate_scope_path(root: &Path, raw: &str) -> CommandResult<String> {
     // canonicalize hardens against symlinks resolving out of the root. The
     // containment comparison is routed through the shared path-safety primitive.
     if let Ok(canonical) = root.join(&normalized).canonicalize() {
-        if !crate::path_safety::is_within(
-            &crate::path_safety::normalize(&canonical.to_string_lossy()),
-            &crate::path_safety::normalize(&root.to_string_lossy()),
-        ) {
+        if !crate::path_safety::contains(root, &canonical) {
             return Err(CommandError::GitFailed(
                 "diff scope path escapes the project root".to_string(),
             ));
@@ -10063,7 +10014,15 @@ pub(crate) fn session_commit_scope(
     let mut session_ids = BTreeSet::from([session_id.to_string()]);
     let mut accepted_private_runs = Vec::new();
     let mut queue = vec![session_id.to_string()];
-    let root_identity = crate::path_safety::normalize(&root.to_string_lossy());
+    let root_identity = crate::path_safety::resolve_for_containment(root);
+    let matches_root = |recorded: &str| {
+        let path = crate::path_safety::native_path_spelling(Path::new(recorded));
+        path.is_absolute()
+            && crate::flint::host::check_reparse_safe(&path).is_ok()
+            && path.canonicalize().ok().is_some_and(|resolved| {
+                crate::path_safety::normalize(&resolved.to_string_lossy()) == root_identity
+            })
+    };
 
     while let Some(parent) = queue.pop() {
         for (run_id, run) in crate::sessions::agent_runs_for_parent(paths, &parent)? {
@@ -10094,11 +10053,11 @@ pub(crate) fn session_commit_scope(
             let Ok(source) = crate::worker_results::WorkerResultStore::source_disposition_checked(&result)
                 else { continue };
             let in_shared_root = source == crate::worker_results::WorkerResultSourceDisposition::AlreadyInEffectiveWorkspace
-                && crate::path_safety::normalize(&result.target.effective_workspace_root) == root_identity;
+                && matches_root(&result.target.effective_workspace_root);
             let in_integrated_root = source == crate::worker_results::WorkerResultSourceDisposition::PendingPrivateIntegration
                 && disposition.git == crate::worker_results::WorkerResultPortionDisposition::Accepted
                 && result.target.integration_target.as_ref().is_some_and(|target|
-                    crate::path_safety::normalize(&target.effective_root) == root_identity);
+                    matches_root(&target.effective_root));
             if !in_shared_root && !in_integrated_root { continue; }
             if session_ids.insert(run_id.clone()) {
                 queue.push(run_id.clone());
@@ -10154,7 +10113,7 @@ pub(crate) fn session_commit_scope(
             .is_some_and(|meta| {
                 matches!(meta.state, crate::worker_workspace::WorkspaceState::Integrated
                     | crate::worker_workspace::WorkspaceState::Released)
-                    && crate::path_safety::normalize(&meta.repo_root) == root_identity
+                    && matches_root(&meta.repo_root)
                     && meta.run_session_id == run_id
             });
         let raw = match run_git_checked(

@@ -99,33 +99,7 @@ fn write_config(paths: &CodeDwellerPaths, config: &StorageConfig) -> CommandResu
         .map_err(|err| error(format!("write model storage settings: {err}")))?;
     // Never remove the existing settings before a replacement is ready.
     #[cfg(windows)]
-    let result = {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let wide = |path: &Path| {
-            path.as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect::<Vec<_>>()
-        };
-        let from = wide(&temporary);
-        let to = wide(&file);
-        let ok = unsafe {
-            MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    };
+    let result = crate::worker_filesystem::publish_synced_metadata(&temporary, &file);
     #[cfg(not(windows))]
     let result = fs::rename(&temporary, &file);
     if let Err(err) = result {

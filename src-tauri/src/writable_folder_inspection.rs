@@ -15,7 +15,11 @@ use crate::{
 fn authorized_root(paths: &CodeDwellerPaths, session_id: &str, supplied: &str) -> CommandResult<PathBuf> {
     commands::verify_writable_locations_owner(paths, session_id)
         .map_err(CommandError::PermissionFailed)?;
-    let requested = crate::path_safety::normalize(supplied);
+    let supplied_path = Path::new(supplied);
+    if !supplied_path.is_absolute() {
+        return Err(CommandError::PermissionFailed("Folder must be an absolute active write grant".into()));
+    }
+    let requested = crate::path_safety::resolve_for_containment(supplied_path);
     let granted = crate::path_authority::list_additional_roots(session_id)
         .into_iter().find(|item| crate::path_safety::normalize(&item.path) == requested)
         .ok_or_else(|| CommandError::PermissionFailed("Folder is not an active write grant for this session".into()))?;
@@ -38,10 +42,7 @@ fn resolve_granted_path(allowed: &Path, relative: &str) -> CommandResult<PathBuf
     };
     let canonical = target.canonicalize()
         .map_err(|error| CommandError::ToolFailed(format!("Write-folder path unavailable: {error}")))?;
-    if !crate::path_safety::is_within(
-        &crate::path_safety::normalize(&canonical.to_string_lossy()),
-        &crate::path_safety::normalize(&allowed.to_string_lossy()),
-    ) {
+    if !crate::path_safety::contains(allowed, &canonical) {
         return Err(CommandError::PermissionFailed("Path is outside the granted folder".into()));
     }
     Ok(canonical)
@@ -127,10 +128,7 @@ fn preview_file(allowed: &Path, path: &str) -> CommandResult<WritableFolderFileC
     }
     let file = code_mode::path_inside_root(allowed, path)?;
     let canonical = file.canonicalize().map_err(|error| CommandError::ToolFailed(error.to_string()))?;
-    if !crate::path_safety::is_within(
-        &crate::path_safety::normalize(&canonical.to_string_lossy()),
-        &crate::path_safety::normalize(&allowed.to_string_lossy()),
-    ) {
+    if !crate::path_safety::contains(allowed, &canonical) {
         return Err(CommandError::PermissionFailed("File is outside the granted folder".into()));
     }
     let meta = std::fs::metadata(&canonical).map_err(|error| CommandError::ToolFailed(error.to_string()))?;
@@ -170,10 +168,7 @@ fn inspect_git(
         return Ok(WritableFolderGitView { branch: None, folder_prefix: String::new(), added: 0, removed: 0, diff: None });
     }
     let repository = crate::host_git::repository_root(folder).map_err(CommandError::GitFailed)?;
-    if !crate::path_safety::is_within(
-        &crate::path_safety::normalize(&folder.to_string_lossy()),
-        &crate::path_safety::normalize(&repository.to_string_lossy()),
-    ) {
+    if !crate::path_safety::contains(&repository, folder) {
         return Err(CommandError::GitFailed("Write folder is outside the Git worktree".into()));
     }
     let repo_relative = code_mode::normalize_relative(&repository, folder);

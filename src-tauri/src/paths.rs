@@ -289,6 +289,60 @@ pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Encode a filesystem path for legacy Win32 APIs, not for a child process.
+/// Keep ordinary short-path semantics and existing verbatim paths unchanged.
+/// For long paths use an absolute DOS/UNC spelling without opening the
+/// filesystem (in particular, do not resolve a junction into its target).
+#[cfg(windows)]
+pub(crate) fn windows_filesystem_wide(path: &std::path::Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    use std::io::{Error, ErrorKind};
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.contains(&0) {
+        return Err(Error::new(ErrorKind::InvalidInput, "NUL in filesystem path"));
+    }
+    let absolute = std::path::absolute(path)?;
+    let absolute_wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    if absolute_wide.len() < 248 || raw.starts_with(&[92, 92, 63, 92]) {
+        return Ok(raw.into_iter().chain(Some(0)).collect());
+    }
+    // A verbatim prefix changes interpretation of trailing dots/spaces and
+    // DOS device names. Refuse those ambiguous long spellings rather than
+    // accidentally opening a different object.
+    for component in path.components().chain(absolute.components()) {
+        match component {
+            Component::Normal(name) => {
+                let units: Vec<u16> = name.encode_wide().collect();
+                let stem = name.to_string_lossy().split('.').next().unwrap_or("")
+                    .trim_end_matches(' ').to_ascii_uppercase();
+                let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+                    || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(*prefix).is_some_and(|suffix|
+                        matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")));
+                if units.last().is_some_and(|unit| *unit == 32 || *unit == 46)
+                    || units.contains(&58) || device {
+                    return Err(Error::new(ErrorKind::InvalidInput, "ambiguous long-path component"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if absolute.components().any(|component| matches!(component, Component::ParentDir | Component::CurDir)) {
+        return Err(Error::new(ErrorKind::InvalidInput, "unresolved long-path traversal"));
+    }
+    let mut wide: Vec<u16> = match absolute.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => r"\\?\".encode_utf16().chain(absolute_wide).collect(),
+            Prefix::UNC(_, _) => r"\\?\UNC\".encode_utf16().chain(absolute_wide.into_iter().skip(2)).collect(),
+            Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _) => absolute_wide,
+            _ => return Err(Error::new(ErrorKind::InvalidInput, "unsupported long filesystem path prefix")),
+        },
+        _ => return Err(Error::new(ErrorKind::InvalidInput, "absolute filesystem path required")),
+    };
+    wide.push(0);
+    Ok(wide)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

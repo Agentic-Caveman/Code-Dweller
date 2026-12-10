@@ -106,6 +106,116 @@ pub(crate) fn is_within(target: &str, root: &str) -> bool {
     target == root || target.starts_with(&format!("{root}{SEP}"))
 }
 
+/// Adapt separators for native filesystem calls without lexical traversal
+/// collapse, case folding, or loss of Windows UTF-16 path spelling.
+pub(crate) fn native_path_spelling(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide()
+            .map(|unit| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit })
+            .collect();
+        PathBuf::from(OsString::from_wide(&wide))
+    }
+    #[cfg(not(windows))]
+    { path.to_path_buf() }
+}
+
+/// Resolve an existing target or the genuinely absent suffix of a new target.
+/// Unlike intent classification, an inaccessible object, broken redirect, or
+/// unresolved volume is never treated as an absent component.
+fn resolve_checked(path: &Path) -> std::io::Result<ContainmentResolution> {
+    use std::ffi::OsString;
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+
+    fn missing_only(path: &Path, error: std::io::Error) -> std::io::Result<()> {
+        if error.kind() != ErrorKind::NotFound {
+            return Err(error);
+        }
+        match std::fs::symlink_metadata(path) {
+            Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(()),
+            Err(other) => Err(other),
+            Ok(_) => Err(error), // e.g. a dangling symlink or junction
+        }
+    }
+
+    let spelling = native_path_spelling(path);
+    let absolute = if spelling.is_absolute() {
+        spelling
+    } else {
+        std::env::current_dir()?.join(spelling)
+    };
+    let mut cursor = absolute.as_path();
+    let mut suffix = Vec::<OsString>::new();
+    let mut resolved = loop {
+        match cursor.canonicalize() {
+            Ok(canonical) => break canonical,
+            Err(error) => missing_only(cursor, error)?,
+        }
+        match cursor.components().next_back() {
+            Some(Component::Normal(name)) => suffix.push(name.to_os_string()),
+            Some(Component::ParentDir) => suffix.push("..".into()),
+            Some(Component::CurDir) => {}
+            _ => return Err(Error::new(ErrorKind::NotFound, "no resolvable target ancestor")),
+        }
+        cursor = cursor.parent().ok_or_else(||
+            Error::new(ErrorKind::NotFound, "no resolvable target ancestor"))?;
+    };
+
+    let mut pending = Vec::<OsString>::new();
+    for component in suffix.into_iter().rev() {
+        if component == ".." {
+            if pending.pop().is_none() && !resolved.pop() {
+                return Err(Error::new(ErrorKind::InvalidInput, "target escapes volume root"));
+            }
+        } else if pending.is_empty() {
+            let next = resolved.join(&component);
+            match next.canonicalize() {
+                Ok(canonical) => resolved = canonical,
+                Err(error) => {
+                    missing_only(&next, error)?;
+                    pending.push(component);
+                }
+            }
+        } else {
+            pending.push(component);
+        }
+    }
+    for component in pending {
+        resolved.push(component);
+    }
+    Ok(ContainmentResolution {
+        comparison_identity: normalize(&resolved.to_string_lossy()),
+        execution_path: resolved,
+    })
+}
+
+/// Return a relative physical path only after proving containment in an
+/// existing root. Keep actual component spelling for Git and display.
+pub(crate) fn resolved_relative(root: &Path, target: &Path) -> Option<PathBuf> {
+    let root = native_path_spelling(root).canonicalize().ok()?;
+    let target = resolve_checked(target).ok()?;
+    let root_identity = normalize(&root.to_string_lossy());
+    if !is_within(&target.comparison_identity, &root_identity) {
+        return None;
+    }
+    if let Ok(relative) = target.execution_path.strip_prefix(&root) {
+        return Some(relative.to_path_buf());
+    }
+    // The normalized identities have already proved a component boundary.
+    // Canonical Windows spelling may differ in case for a missing tail.
+    #[cfg(windows)]
+    {
+        let relative: PathBuf = target.execution_path.components()
+            .skip(root.components().count()).collect();
+        Some(relative)
+    }
+    #[cfg(not(windows))]
+    { None }
+}
+
 /// Resolve a path for containment comparison against a *real* filesystem root,
 /// for gates that act on actual files (data import/export/clear, model load,
 /// git-scope). Unlike [`normalize`], this performs on-disk resolution:
@@ -127,6 +237,8 @@ pub(crate) struct ContainmentResolution {
 }
 
 pub(crate) fn resolve_with_execution_path(path: &Path) -> ContainmentResolution {
+    let spelling = native_path_spelling(path);
+    let path = spelling.as_path();
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -228,11 +340,11 @@ pub(crate) fn resolve_for_containment(path: &Path) -> String {
 /// non-existent *remainder of the target* is allowed to resolve lexically — the
 /// root never is.
 pub(crate) fn contains(root: &Path, target: &Path) -> bool {
-    let Ok(root_canonical) = root.canonicalize() else {
+    let Ok(root_canonical) = native_path_spelling(root).canonicalize() else {
         return false;
     };
     let root_norm = normalize(&root_canonical.to_string_lossy());
-    is_within(&resolve_for_containment(target), &root_norm)
+    resolve_checked(target).is_ok_and(|resolved| is_within(&resolved.comparison_identity, &root_norm))
 }
 
 /// Collapse `.` / `..` path segments on an already slash-unified, case-folded,
@@ -479,6 +591,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cd-pathsafe-{label}-{unique}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_alias_identity_and_ancestor_reparse_are_distinct_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let physical = tmp.path().join("PhysicalDirectory");
+        let alias = tmp.path().join("AlternateDirectory");
+        let sibling = tmp.path().join("PhysicalDirectorySibling");
+        fs::create_dir(&physical).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let existing = physical.join("MixedCase.txt");
+        fs::write(&existing, b"original").unwrap();
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&alias).arg(&physical).status().unwrap();
+        assert!(status.success(), "junction fixture must actually be created");
+        assert!(contains(&alias, &existing));
+        assert!(contains(&physical, &alias.join("missing.txt")));
+        assert_eq!(resolved_relative(&alias, &existing), Some(PathBuf::from("MixedCase.txt")));
+        assert!(!contains(&alias, &sibling.join("missing.txt")));
+        assert!(crate::flint::host::check_reparse_safe(&existing).is_ok());
+        assert!(crate::flint::host::check_reparse_safe(&alias.join("MixedCase.txt")).is_err());
+        assert!(crate::flint::host::check_reparse_safe(&alias.join("missing.txt")).is_err());
+        fs::remove_dir(&alias).unwrap();
     }
 
     #[test]

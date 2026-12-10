@@ -604,36 +604,35 @@ impl FlintHost for StandaloneHost {
 }
 
 pub(crate) fn check_reparse_safe(path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        match std::fs::symlink_metadata(path) {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| format!("cannot resolve current directory: {e}"))?.join(path)
+    };
+    // Inspect parents BEFORE their children. A metadata check of a leaf
+    // follows ancestor junctions; even a missing leaf can hide a redirect.
+    let ancestors: Vec<_> = absolute.ancestors().filter(|part| part.is_absolute()).collect();
+    for component in ancestors.into_iter().rev() {
+        match std::fs::symlink_metadata(component) {
             Ok(meta) => {
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    Err(format!("reparse point detected on {}", path.display()))
-                } else {
-                    Ok(())
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err(format!("reparse point detected on {}", component.display()));
+                    }
                 }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("cannot verify path safety for {}: {e}", path.display())),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
+                #[cfg(not(windows))]
                 if meta.file_type().is_symlink() {
-                    Err(format!("symlink detected on {}", path.display()))
-                } else {
-                    Ok(())
+                    return Err(format!("symlink detected on {}", component.display()));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("cannot verify path safety for {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot verify path safety for {}: {e}", component.display())),
         }
     }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -856,6 +855,17 @@ fn validated_executable_candidate(path: &Path) -> Option<PathBuf> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn path_identity_standalone(path: &Path) -> String {
+    #[cfg(windows)]
+    let spelling = {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide()
+            .map(|unit| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit })
+            .collect();
+        PathBuf::from(OsString::from_wide(&wide))
+    };
+    #[cfg(windows)]
+    let path = spelling.as_path();
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {

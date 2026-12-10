@@ -1159,15 +1159,22 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("../real.txt", root2.join("link.txt")).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file("../real.txt", root2.join("link.txt")).ok();
-        let package = validate_package(&root2).unwrap();
-        assert!(
-            package.errors.iter().any(|e| e.message.contains("symlink"))
-                || package.files.iter().all(|f| f.path != "link.txt"),
-            "symlinked file must never enter the inventory: {:?} / {:?}",
-            package.errors,
-            package.files
-        );
+        {
+            // CI runs elevated; ordinary Windows hosts may lack symlink
+            // privilege. Do not claim that a failed creation tested a link.
+            std::os::windows::fs::symlink_file("../real.txt", root2.join("link.txt"))
+                .expect("create Windows package symlink fixture");
+        }
+        match validate_package(&root2) {
+            Err(error) => assert!(error.contains("symlink"), "{error}"),
+            Ok(package) => assert!(
+                package.errors.iter().any(|e| e.message.contains("symlink"))
+                    || package.files.iter().all(|f| f.path != "link.txt"),
+                "symlinked file must never enter the inventory: {:?} / {:?}",
+                package.errors,
+                package.files
+            ),
+        }
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
     }

@@ -310,17 +310,31 @@ This starts Code Dweller in development mode. It is not the recommended installa
 ### Contributor verification
 
 ```powershell
-# Frontend contracts and regression suite
-bun test tests
-
-# Types and production frontend
-bun x tsc --noEmit
-bun run build
-
-# Rust backend (internal Flint oracle corpus is not included in public mirrors)
-cd src-tauri
-cargo test
+bun run verify:public
 ```
+
+This Windows x64 verification command uses the locked dependencies, complete
+frontend suite, production frontend build, native shim and debug app runner,
+ordinary Rust tests, and the 23-case [public Flint differential subset](src-tauri/flint-public-fixtures/differential-v1.json).
+Install Git for Windows (including Bash), Bun 1.4.0, Rust 1.98.0 MSVC, and the
+Windows C++/Tauri prerequisites. Run the command on an elevated clean Windows
+machine or disposable VM with no existing Code Dweller sandbox account. The
+harness provisions its own sandbox binding and credentials, installs ripgrep
+if missing, and verifies SID-bound cleanup. It does not adopt an existing
+installation. The same command runs in Windows CI.
+
+For independent live authorization verification, from a clean committed checkout:
+
+```powershell
+bun run verify:public --ipc
+```
+
+This builds separate unsigned release-profile executables and runs the existing
+WebView2/Tauri acceptance harness with disposable app data. The test-only CDP
+binary is never a distributed installer. Public verification does not require
+private signing keys or the internal Flint oracle corpus and is **not** full
+production release certification. The internal release gate retains all its
+existing acceptance and signing requirements.
 
 ## Licensing, Contributing, and the Code Dweller Ecosystem
 

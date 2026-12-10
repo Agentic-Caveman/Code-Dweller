@@ -1108,7 +1108,7 @@ fn archive_released_workspace(paths: &CodeDwellerPaths, meta: &WorkerWorkspaceMe
     }
     let source = workspaces_root(paths).join(&meta.run_session_id);
     let checkout = PathBuf::from(&meta.worktree_path);
-    if checkout.starts_with(&source) || path_exists_without_following(&checkout)? {
+    if crate::path_safety::contains(&source, &checkout) || path_exists_without_following(&checkout)? {
         return Ok(());
     }
     let repo = PathBuf::from(&meta.repo_root);

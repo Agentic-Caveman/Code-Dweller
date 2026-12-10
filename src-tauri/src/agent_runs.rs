@@ -13067,7 +13067,7 @@ mod tests {
         let logical = repo.join("the_cave").join("test.txt");
         assert_eq!(
             classified.resolved_paths,
-            vec![crate::path_safety::normalize(&logical.to_string_lossy())],
+            vec![crate::path_safety::resolve_for_containment(&logical)],
             "permission is decided on the logical project cave path"
         );
         let written = written.expect("the backend-routed cave write executes");
@@ -14125,7 +14125,7 @@ mod tests {
 
             let parent = format!("sess-f8-four-mode-{tag}-parent");
             sessions::ensure_session(&paths, &parent, "Parent").unwrap();
-            let repo_text = repo.to_string_lossy().to_string();
+            let repo_text = crate::worker_workspace::canonical_root_str_strict(&repo.to_string_lossy()).unwrap();
             sessions::set_session_workspace_root_raw(&paths, &parent, Some(repo_text.clone()))
                 .unwrap();
             crate::workspace_assignment::update_session_workspace_policy(
@@ -14615,7 +14615,7 @@ mod tests {
 
             let parent = format!("sess-f7-four-mode-{tag}-parent");
             sessions::ensure_session(&paths, &parent, "Parent").unwrap();
-            let repo_text = repo.to_string_lossy().to_string();
+            let repo_text = crate::worker_workspace::canonical_root_str_strict(&repo.to_string_lossy()).unwrap();
             sessions::set_session_workspace_root_raw(&paths, &parent, Some(repo_text.clone()))
                 .unwrap();
             crate::workspace_assignment::update_session_workspace_policy(
@@ -14928,7 +14928,7 @@ mod tests {
 
         let parent = "sess-f6-private-takeover-main-parent";
         sessions::ensure_session(&paths, parent, "Parent").unwrap();
-        let repo_text = repo.to_string_lossy().to_string();
+        let repo_text = crate::worker_workspace::canonical_root_str_strict(&repo.to_string_lossy()).unwrap();
         sessions::set_session_workspace_root_raw(&paths, parent, Some(repo_text.clone())).unwrap();
         crate::workspace_assignment::update_session_workspace_policy(&paths, parent, 1, true, false)
             .unwrap();

@@ -18,12 +18,11 @@ const WORKTREE_OWNER_MARKER_VERSION: &str = "code-dweller-worktree-owner-v1";
 /// durable across abrupt shutdown. Keep the old record until publication.
 #[cfg(windows)]
 pub(crate) fn publish_synced_metadata(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+    let source = crate::paths::windows_filesystem_wide(source)?;
+    let destination = crate::paths::windows_filesystem_wide(destination)?;
     if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(),
         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
         return Err(std::io::Error::last_os_error());
@@ -595,6 +594,26 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"new complete metadata");
         assert!(publish_synced_metadata(&staged, &target).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"new complete metadata");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn synced_metadata_publication_supports_paths_over_max_path() {
+        let temp = TempDir::new().unwrap();
+        let root = crate::paths::strip_windows_verbatim_prefix(temp.path().canonicalize().unwrap())
+            .join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("workspace.json");
+        let staged = root.join(".workspace.json.tmp");
+        assert!(target.to_string_lossy().encode_utf16().count() > 260);
+        fs::write(&target, b"old").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        fs::OpenOptions::new().write(true).open(&staged).unwrap().sync_all().unwrap();
+        publish_synced_metadata(&staged, &target).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(publish_synced_metadata(&staged, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
     }
 
     #[cfg(windows)]

@@ -800,9 +800,7 @@ fn read_snapshot(paths: &CodeDwellerPaths, snapshot: &SnapshotRef) -> Result<Vec
     }
     let path = evidence_root(paths).join(relative);
     let root = blobs_root(paths);
-    let normalized_path = crate::path_safety::normalize(&path.to_string_lossy());
-    let normalized_root = crate::path_safety::normalize(&root.to_string_lossy());
-    if !crate::path_safety::is_within(&normalized_path, &normalized_root) {
+    if !crate::path_safety::contains(&root, &path) {
         return Err("evidence snapshot artifact is outside the private blob store".to_string());
     }
     let bytes = read_bounded_bytes(&path, "read evidence snapshot")?;
@@ -913,7 +911,7 @@ pub(crate) fn context_for_metadata(
         }
     };
     if crate::path_safety::normalize(&assigned.effective_root)
-        != crate::path_safety::normalize(&root.to_string_lossy())
+        != normalized_root_identity(root)
     {
         return Err(
             "turn edit evidence root does not match the authoritative workspace assignment"
@@ -1586,7 +1584,7 @@ fn git_checkpoint_path(root: &Path, target: &Path, recorded: &str) -> Option<Str
     // Recover spelling only when Windows resolves the recorded name to the same path.
     if !fs::symlink_metadata(target).ok()?.is_file() { return None; }
     let actual = target.canonicalize().ok()?;
-    let relative = actual.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+    let relative = crate::path_safety::resolved_relative(root, &actual)?.to_str()?.replace('\\', "/");
     relative.eq_ignore_ascii_case(recorded).then_some(relative)
 }
 
@@ -1602,7 +1600,7 @@ pub(crate) fn git_attributed_files_for_sessions(
     root: &Path,
     allowed: &BTreeSet<String>,
 ) -> Result<GitCheckpointScope, String> {
-    let root_id = crate::path_safety::normalize(&root.to_string_lossy());
+    let root_id = normalized_root_identity(root);
     #[cfg(windows)]
     let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
     let mut by_file = BTreeMap::<String, Vec<GitAttributionCheckpoint>>::new();
@@ -2461,7 +2459,7 @@ pub(crate) fn undo_evidence(
             if current.effective_workspace.workspace_id == record.workspace.workspace_id
                 && current.effective_workspace.incarnation == record.workspace.incarnation
                 && crate::path_safety::normalize(&current.effective_root)
-                    == crate::path_safety::normalize(&root.to_string_lossy()) => {}
+                    == normalized_root_identity(&root) => {}
         Ok(crate::workspace_assignment::EffectiveWorkspace::Unassigned(
             crate::workspace_assignment::UnassignedReason::NoSessionRecord,
         )) if workspace_test_bypass(&record) => {
