@@ -26,7 +26,15 @@ const MSYS_PRODUCTION_REQUIRED = [
   "contained_production_msys_shim_cancellation_reaps_process_tree",
   "contained_production_msys_shim_concurrent_workspaces",
 ];
-export function createNativeQualification({ run, assert, TAURI }) {
+export function createNativeQualification({ run: runChild, assert, TAURI }) {
+// Internal qualification must not depend on the developer-only Cargo config.
+// Scope the opt-in to these native commands, including discovery and real-host
+// runs. Do not mutate process.env or leak private-oracle mode into packaging.
+const run = (label, command, args, options = {}) => runChild(label, command, args,
+  command === "cargo"
+    ? { ...options, env: { ...process.env, ...options.env, CODE_DWELLER_INTERNAL_FLINT_ORACLE: "1" } }
+    : options);
+
 async function discoverSmoke() {
   const result = await run(
     "compile/list Windows host smoke",
@@ -205,5 +213,5 @@ async function runNativeQualification(smoke) {
   await verifyHeavyCases();
   return { executed, msys };
 }
-return { discoverSmoke, runNativeQualification, listedTests, testSummary };
+return { discoverSmoke, runNativeQualification, verifyHeavyCases, listedTests, testSummary };
 }

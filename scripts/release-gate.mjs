@@ -385,6 +385,7 @@ async function main() {
   const buildId = randomUUID();
   const releaseEnv = {
     ...process.env,
+    CODE_DWELLER_INTERNAL_FLINT_ORACLE: "0", // Private corpus is for qualification, not shipped builds.
     CODE_DWELLER_RELEASE_COMMIT: commit,
     CODE_DWELLER_RELEASE_BUILD_ID: buildId,
   };

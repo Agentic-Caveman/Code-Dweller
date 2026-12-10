@@ -35,6 +35,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # Cargo features -- including `--all-features` -- cannot re-enable references to
 # files the public tree does not contain.
 #
+# Internal qualification scripts explicitly set the oracle environment flag.
+# For manual runs, set CODE_DWELLER_INTERNAL_FLINT_ORACLE=1 before executing:
 #     cargo test --lib --features flint-heavy      # the full bank
 #
 # See `heavy_flint_acceptance_stays_out_of_the_default_test_gate`, which fails

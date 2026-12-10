@@ -88,6 +88,34 @@ describe("verification tiers remain separate and fail closed", () => {
     expect(q.calls.find(c => c.label === "production MSYS shim integration tests")?.args).toContain("msys-compat-shim");
     expect(q.calls.find(c => c.label === "MSYS section ACL probe build")?.args).toEqual(["run", "src-tauri/msys-shim/section-probe/build.ts"]);
     for (const name of requiredHeavy) expect(q.calls.find(c => c.label === `heavyweight Flint acceptance ${name}`)?.args).toContain("flint-heavy");
+    for (const call of q.calls.filter(c => c.command === "cargo")) {
+      expect(call.options.env.CODE_DWELLER_INTERNAL_FLINT_ORACLE).toBe("1");
+    }
+    for (const call of q.calls.filter(c => c.command !== "cargo")) {
+      expect(call.options.env?.CODE_DWELLER_INTERNAL_FLINT_ORACLE).toBeUndefined();
+    }
+  });
+  test("private Flint discovery and execution explicitly opt in even without local Cargo configuration", async () => {
+    const original = process.env.CODE_DWELLER_INTERNAL_FLINT_ORACLE;
+    try {
+      for (const value of [undefined, "0"]) {
+        if (value === undefined) delete process.env.CODE_DWELLER_INTERNAL_FLINT_ORACLE;
+        else process.env.CODE_DWELLER_INTERNAL_FLINT_ORACLE = value;
+        const q = mockQualification();
+        await q.verifyHeavyCases();
+        expect(q.calls.length).toBe(requiredHeavy.length * 2);
+        for (const call of q.calls) {
+          expect(call.options.env.CODE_DWELLER_INTERNAL_FLINT_ORACLE).toBe("1");
+          expect(call.args).toContain("flint-heavy");
+        }
+        expect(process.env.CODE_DWELLER_INTERNAL_FLINT_ORACLE).toBe(value);
+      }
+      expect(read("scripts/verify-public.mjs")).toContain('CODE_DWELLER_INTERNAL_FLINT_ORACLE: "0"');
+      expect(read("scripts/release-gate.mjs")).toContain('CODE_DWELLER_INTERNAL_FLINT_ORACLE: "0"');
+    } finally {
+      if (original === undefined) delete process.env.CODE_DWELLER_INTERNAL_FLINT_ORACLE;
+      else process.env.CODE_DWELLER_INTERNAL_FLINT_ORACLE = original;
+    }
   });
   test("a failed native section ACL probe build blocks qualification before MSYS tests", async () => {
     const q = mockQualification(undefined, true);
